@@ -1,0 +1,10 @@
+Package {
+    name: "typebt"
+    version: "0.1.0"
+    entry: "typebt.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "storage", source: .Path { path: "../storage" }, caps: [.Fs] }
+        Dep { name: "torrent", source: .Path { path: "../torrent" }, caps: [] }
+    ]
+}

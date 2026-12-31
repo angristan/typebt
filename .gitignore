@@ -1,0 +1,6 @@
+/.tools/
+/.cache/
+/.blood/
+/build/
+**/__pycache__/
+.DS_Store

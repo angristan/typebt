@@ -1,0 +1,26 @@
+namespace torrent
+
+@derive(Copy, Eq)
+pub struct Span {
+    pub file: u64
+    pub offset: u64
+    pub length: u64
+}
+
+/// First nonempty file covering a byte in the concatenated payload. Zero-sized
+/// files can share an offset, including at a piece boundary.
+pub fn Meta.span(m: Meta, absolute: u64, length: u64) -> Option<Span> {
+    if length == 0 || absolute >= m.total || length > m.total - absolute { return .None }
+    let low: u64 = 0
+    let high = m.files.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if m.files[mid].offset + m.files[mid].length <= absolute {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    let offset = absolute - m.files[low].offset
+    .Some(Span { file: low, offset, length: std.num.min(length, m.files[low].length - offset) })
+}

@@ -1,0 +1,16 @@
+namespace torrent
+
+test "piece spans skip empty files and stop at file boundaries" {
+    let a = "d6:lengthi98317e4:pathl1:Aee"
+    let z = "d6:lengthi0e4:pathl1:Zee"
+    let b = "d6:lengthi98291e4:pathl1:Bee"
+    let c = "d6:lengthi32775e4:pathl1:Cee"
+    let hashes = std.text.repeat("x", 80)
+    let src = "d4:infod5:filesl$a$z$b${c}e4:name1:X12:piece lengthi65536e6:pieces80:${hashes}ee"
+    let m = inspect(src)?
+    assert m.span(98304, 16384) == .Some(Span { file: 0, offset: 98304, length: 13 })
+    assert m.span(98317, 16371) == .Some(Span { file: 2, offset: 0, length: 16371 })
+    assert m.span(229376, 7) == .Some(Span { file: 3, offset: 32768, length: 7 })
+    assert m.span(229376, 8).is_none() && m.span(1, std.u64.MAX).is_none()
+    assert m.span(std.u64.MAX, 1).is_none() && m.span(0, 0).is_none()
+}

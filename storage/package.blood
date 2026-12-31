@@ -1,0 +1,7 @@
+Package {
+    name: "storage"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "torrent", source: .Path { path: "../torrent" }, caps: [] }
+    ]
+}

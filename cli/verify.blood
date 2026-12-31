@@ -1,0 +1,41 @@
+namespace typebt
+
+priv fn verify(args: [str]) -> u8
+    needs { std.os.Libc, std.sys.Fs, std.sys.Stdio }
+    fails { Usage, std.sys.IoError, torrent.Error } {
+    if args.len() < 3 { fail Usage {} }
+    let options = storage.Options {}
+    let json = false
+    let i: u64 = 3
+    while i < args.len() {
+        match args[i] {
+            "--checkpoint" if i + 1 < args.len() && options.checkpoint.is_empty() => {
+                i += 1
+                if args[i].is_empty() { fail Usage {} }
+                options.checkpoint = args[i].clone()
+            }
+            "--limit-pieces" if i + 1 < args.len() => {
+                i += 1
+                options.limit = std.num.parse_u64(args[i]) catch { _ => fail Usage {} }
+                if options.limit == 0 { fail Usage {} }
+            }
+            "--trust-stat" => options.trust = .FileGeneration
+            "--json" => json = true
+            _ => fail Usage {}
+        }
+        i += 1
+    }
+    if options.trust == .FileGeneration && options.checkpoint.is_empty() { fail Usage {} }
+    let meta = load(args[1])?
+    let result = storage.verify(meta, args[2], options)?
+    if json {
+        std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
+    } else {
+        std.sys.Stdio.write_out("${result.verified} verified, ${result.failed} failed, ${result.unchecked} unchecked, ${result.reused} reused\n")?
+        if result.first_failed is .Some(piece) { std.sys.Stdio.write_out("First mismatch: piece $piece\n")? }
+        std.sys.Stdio.write_out("${result.verified_bytes}/${meta.total} bytes verified; ${result.bytes_read} bytes hashed\n")?
+    }
+    if result.failed != 0 { return 1 }
+    if result.unchecked != 0 { return 3 }
+    0
+}

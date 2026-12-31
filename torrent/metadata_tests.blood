@@ -1,0 +1,57 @@
+namespace torrent
+
+priv fn example_info() -> str {
+    "d6:lengthi7e4:name1:X12:piece lengthi7e6:pieces20:abcdefghijklmnopqrst1:xi3ee"
+}
+
+test "v1 identity covers the exact original info, including unknown fields" {
+    let info = example_info()
+    let src = "d8:announce8:http://a4:info${info}e"
+    let m = inspect(src)?
+    assert !m.multi && m.total == 7 && m.piece_count() == 1 && m.piece_size(0) == 7
+    assert m.matches(0, "abcdefghijklmnopqrst") && !m.matches(1, "")
+    assert std.bytes.eq(m.info_hash, std.crypto.sha1(info))
+    assert src[m.info_start..m.info_end] == info
+    assert m.tiers.len() == 1 && m.tiers[0][0] == "http://a"
+}
+
+test "portable relative names only" {
+    let unsafe_names: Vec<str> = ["", ".", "..", "/a", "C:", "a/b", "a\\b", "foo.", "AUX", "com2.txt", "a ", "B\n"]
+    for part in unsafe_names { assert !safe_component(part) }
+    assert safe_component("Tête-à-tête.mkv") && safe_component("com12")
+}
+
+test "metadata rejects impossible piece geometry and identity ambiguity" {
+    let info = example_info()
+    let bad: Vec<str> = [
+        info.replace("i7e4:", "i0e4:"), info.replace("i7e4:", "i-1e4:"),
+        info.replace("i7e6:", "i0e6:"), info.replace("i7e6:", "i6e6:"),
+        info.replace("1:X", "2:.."), info.replace("d6:length", "d5:filesle6:length"),
+        info.replace("4:name", "12:meta versioni2e4:name"),
+        info.replace("1:xi3e", "7:privatei2e"), info.replace("1:X", "i1e"),
+        info.replace("i7e4:", "i9223372036854775807e4:"),
+    ]
+    for item in bad { assert (try inspect("d4:info${item}e")).is_err() }
+}
+
+test "duplicate and file-directory collisions are rejected even with other paths between" {
+    let first = "d6:lengthi2e4:pathl1:aee"
+    let middle = "d6:lengthi2e4:pathl3:a-bee"
+    let last: Vec<str> = ["1:a", "1:A", "1:a1:b", "2:..", "3:x/y", ""]
+    for path in last {
+        let files = "$first${middle}d6:lengthi2e4:pathl${path}ee"
+        let info = example_info().replace("6:lengthi7e", "5:filesl${files}e")
+        assert (try inspect("d4:info${info}e")).is_err()
+    }
+}
+
+test "multi-file layout offsets, virtual padding and private tier precedence" {
+    let a = "d6:lengthi2e4:pathl1:Aee"
+    let b = "d4:attr1:p6:lengthi1e4:pathl4:.pad1:1ee"
+    let c = "d6:lengthi3e4:pathl1:d1:Cee"
+    let info = example_info().replace("6:lengthi7e", "5:filesl$a$b$b${c}e").replace("1:xi3e", "7:privatei1e")
+    let m = inspect("d8:announce1:z13:announce-listll1:a1:bel1:cee4:info${info}e")?
+    assert m.multi && m.files.len() == 4 && m.files[1].padding && m.files[3].offset == 4
+    assert m.total == 7 && m.piece_size(1) == 0 && m.relative_path(3) == "X/d/C"
+    assert m.private_torrent && m.tracker_count() == 3 && m.tiers.len() == 2
+}

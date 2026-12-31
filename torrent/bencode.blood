@@ -1,0 +1,165 @@
+namespace torrent
+
+/// Limits apply before allocating for any lengths supplied in the input.
+pub const META_LIMIT: u64 = 32 * 1024 * 1024
+priv const TOKEN_LIMIT: u64 = 1_048_576
+priv const DEPTH_LIMIT: u64 = 48
+
+pub struct Error {
+    pub at: u64
+    pub reason: str
+}
+
+@derive(Copy, Eq)
+priv enum Kind { String, Integer, List, Dict }
+
+// Flat preorder index. The entire subtree is [index, next); no ownership of
+// the input, per-key strings or recursive objects even for unknown extensions.
+@derive(Copy)
+priv struct Token {
+    start: u32
+    payload: u32
+    end: u32
+    next: u32
+    kind: Kind
+}
+
+priv struct Index {
+    tokens: Vec<Token> = []
+}
+
+priv fn invalid(at: u64, reason: str) -> Error {
+    Error { at, reason: reason.clone() }
+}
+
+priv fn decimal(src: [u8], mut pos: u64, limit: u64) -> u64 fails { Error } {
+    let first = pos
+    let n: u64 = 0
+    while pos < src.len() && src[pos] >= '0' && src[pos] <= '9' {
+        let digit = (src[pos] - '0').to_u64()
+        if n > (limit - digit) / 10 { fail invalid(first, "decimal overflow") }
+        n = n * 10 + digit
+        pos += 1
+    }
+    if pos == first || (pos - first > 1 && src[first] == '0') {
+        fail invalid(first, "expected canonical decimal")
+    }
+    n
+}
+
+priv fn scan(mut tree: Index, src: [u8], mut pos: u64, depth: u64) fails { Error } {
+    if depth > DEPTH_LIMIT { fail invalid(pos, "nesting limit exceeded") }
+    if pos >= src.len() { fail invalid(pos, "missing value") }
+    let slot = tree.tokens.len()
+    if slot >= TOKEN_LIMIT { fail invalid(pos, "too many values") }
+    let start = pos
+    let tag = src[pos]
+    let kind = match tag {
+        'd' => Kind.Dict
+        'l' => Kind.List
+        'i' => Kind.Integer
+        _ => Kind.String
+    }
+    tree.tokens.push(Token { start: start.to_u32(), kind, payload: 0, end: 0, next: 0 })
+    let payload = start + 1
+    match kind {
+        .String => {
+            let size = decimal(src, mut pos, META_LIMIT)?
+            if pos == src.len() || src[pos] != ':' { fail invalid(pos, "expected colon") }
+            pos += 1
+            payload = pos
+            if size > src.len() - pos { fail invalid(pos, "short byte string") }
+            pos += size
+        }
+        .Integer => {
+            pos += 1
+            let negative = pos < src.len() && src[pos] == '-'
+            if negative { pos += 1 }
+            let limit: u64 = if negative { 9223372036854775808 } else { 9223372036854775807 }
+            let n = decimal(src, mut pos, limit)?
+            if negative && n == 0 { fail invalid(start, "negative zero") }
+            if pos == src.len() || src[pos] != 'e' { fail invalid(pos, "unterminated integer") }
+            pos += 1
+        }
+        .Dict | .List => {
+            pos += 1
+            let previous: Option<Token> = .None
+            while pos < src.len() && src[pos] != 'e' {
+                if kind == .Dict {
+                    if src[pos] < '0' || src[pos] > '9' { fail invalid(pos, "non-string key") }
+                    let key = tree.tokens.len()
+                    scan(mut tree, src, mut pos, depth + 1)?
+                    let current = tree.tokens[key]
+                    if previous is .Some(last) {
+                        if std.bytes.cmp(raw(src, last), raw(src, current)) != .Less {
+                            fail invalid(current.start.to_u64(), "duplicate or out-of-order key")
+                        }
+                    }
+                    previous = .Some(current)
+                }
+                scan(mut tree, src, mut pos, depth + 1)?
+            }
+            if pos == src.len() { fail invalid(pos, "unterminated container") }
+            pos += 1
+        }
+    }
+    tree.tokens[slot].payload = payload.to_u32()
+    tree.tokens[slot].end = pos.to_u32()
+    tree.tokens[slot].next = tree.tokens.len().to_u32()
+}
+
+priv fn parse(src: [u8]) -> Index fails { Error } {
+    if src.len() > META_LIMIT { fail invalid(0, "metadata too large") }
+    let tree = Index {}
+    let pos: u64 = 0
+    scan(mut tree, src, mut pos, 0)?
+    if pos != src.len() { fail invalid(pos, "trailing bytes") }
+    tree
+}
+
+priv fn raw(src: [u8], token: Token) -> [u8] from { src } {
+    src[token.payload.to_u64()..token.end.to_u64()]
+}
+
+priv fn expect(tree: Index, pos: u64, kind: Kind) -> Token fails { Error } {
+    let token = tree.tokens[pos]
+    if token.kind != kind { fail invalid(token.start.to_u64(), "unexpected value type") }
+    token
+}
+
+priv fn lookup(tree: Index, src: [u8], parent: u64, key: str) -> Option<u64> fails { Error } {
+    let end = expect(tree, parent, .Dict)?.next.to_u64()
+    let pos = parent + 1
+    while pos < end {
+        let order = std.bytes.cmp(raw(src, tree.tokens[pos]), key)
+        if order == .Equal { return .Some(pos + 1) }
+        if order == .Greater { break }
+        pos = tree.tokens[pos + 1].next.to_u64()
+    }
+    .None
+}
+
+priv fn require_key(tree: Index, src: [u8], parent: u64, key: str) -> u64 fails { Error } {
+    let .Some(pos) = lookup(tree, src, parent, key)? else {
+        fail invalid(tree.tokens[parent].start.to_u64(), "missing $key")
+    }
+    pos
+}
+
+priv fn unsigned(tree: Index, src: [u8], index: u64) -> u64 fails { Error } {
+    let token = expect(tree, index, .Integer)?
+    let pos = token.payload.to_u64()
+    if src[pos] == '-' { fail invalid(pos, "expected nonnegative integer") }
+    decimal(src, mut pos, std.u64.MAX)?
+}
+
+priv fn string_value(tree: Index, src: [u8], index: u64) -> [u8] from { src } fails { Error } {
+    raw(src, expect(tree, index, .String)?)
+}
+
+priv fn text_value(tree: Index, src: [u8], index: u64, limit: u64) -> str fails { Error } {
+    let value = string_value(tree, src, index)?
+    let pos = tree.tokens[index].payload.to_u64()
+    if value.len() > limit { fail invalid(pos, "text too long") }
+    std.text.from_utf8_slice(value) catch { _ => fail invalid(pos, "invalid UTF-8") }
+}

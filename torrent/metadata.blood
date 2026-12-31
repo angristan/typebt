@@ -1,0 +1,212 @@
+namespace torrent
+
+pub const PIECE_LIMIT: u64 = 64 * 1024 * 1024
+priv const FILE_LIMIT: u64 = 65_536
+priv const PATH_LIMIT: u64 = 4095
+priv const TRACKER_LIMIT: u64 = 256
+
+@derive(std.Json)
+pub struct File {
+    pub path: str
+    pub offset: u64
+    pub length: u64
+    pub padding: bool = false
+}
+
+pub struct Meta {
+    pub name: str
+    pub info_hash: [u8; 20]
+    pub info_start: u64
+    pub info_end: u64
+    pub layout_hash: [u8; 32]
+    pub piece_length: u64
+    pub total: u64
+    pub files: Vec<File>
+    pub multi: bool
+    pub private_torrent: bool
+    pub tiers: Vec<Vec<str>>
+    priv hashes: Vec<u8>
+}
+
+pub fn Meta.piece_count(m: Meta) -> u64 { m.hashes.len() / 20 }
+
+pub fn Meta.piece_size(m: Meta, index: u64) -> u64 {
+    if index >= m.piece_count() { return 0 }
+    std.num.min(m.piece_length, m.total - index * m.piece_length)
+}
+
+pub fn Meta.matches(m: Meta, index: u64, hash: [u8]) -> bool {
+    if index >= m.piece_count() { return false }
+    let start = index * 20
+    std.bytes.eq(m.hashes.view_of()[start..start + 20], hash)
+}
+
+pub fn Meta.relative_path(m: Meta, index: u64) -> str {
+    if m.multi { "${m.name}/${m.files[index].path}" } else { m.name.clone() }
+}
+
+pub fn Meta.tracker_count(m: Meta) -> u64 {
+    let count: u64 = 0
+    for tier in m.tiers { count += tier.len() }
+    count
+}
+
+// A component is passed to the OS exactly as validated. Never normalize a
+// traversal, an empty name or a platform-specific separator into a new path.
+priv fn safe_component(part: str) -> bool {
+    if part.is_empty() || part.ends_with(".") || part.ends_with(" ") { return false }
+    for i in 0..part.len() {
+        let c = part.byte(i)
+        if c < 32 || c == 127 || c == '/' || c == '\\' || c == ':' { return false }
+    }
+    let stop = part.find(".") ?? part.len()
+    let stem = std.text.ascii_lower_str(part[..stop].clone())
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" { return false }
+    if stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) {
+        return stem.byte(3) < '1' || stem.byte(3) > '9'
+    }
+    true
+}
+
+priv fn component(tree: Index, src: [u8], index: u64) -> str fails { Error } {
+    let part = text_value(tree, src, index, 255)?
+    if !safe_component(part) { fail invalid(tree.tokens[index].start.to_u64(), "unsafe path component") }
+    part
+}
+
+priv fn file_path(tree: Index, src: [u8], index: u64, root_len: u64) -> str fails { Error } {
+    let token = expect(tree, index, .List)?
+    let end = token.next.to_u64()
+    if end == index + 1 || end - index > 129 {
+        fail invalid(token.start.to_u64(), "invalid path depth")
+    }
+    let path = ""
+    for i in index + 1..end {
+        let part = component(tree, src, i)?
+        if !path.is_empty() { path.push("/") }
+        path.push(part)
+        if path.len() + root_len + 1 > PATH_LIMIT {
+            fail invalid(token.start.to_u64(), "path too long")
+        }
+    }
+    path
+}
+
+priv fn padding_file(tree: Index, src: [u8], index: u64) -> bool fails { Error } {
+    if lookup(tree, src, index, "symlink path")?.is_some() {
+        fail invalid(tree.tokens[index].start.to_u64(), "symlink not supported")
+    }
+    let .Some(attr) = lookup(tree, src, index, "attr")? else { return false }
+    let flags = text_value(tree, src, attr, 64)?
+    if flags.contains("l") { fail invalid(tree.tokens[attr].start.to_u64(), "symlink not supported") }
+    flags.contains("p")
+}
+
+priv fn file_layout(tree: Index, src: [u8], info: u64, name: str) -> (Vec<File>, u64, bool) fails { Error } {
+    let single = lookup(tree, src, info, "length")?
+    let multiple = lookup(tree, src, info, "files")?
+    let at = tree.tokens[info].start.to_u64()
+    if single.is_some() == multiple.is_some() { fail invalid(at, "expected exactly one of length or files") }
+    if single is .Some(i) {
+        let length = unsigned(tree, src, i)?
+        if padding_file(tree, src, info)? { fail invalid(at, "single padding file") }
+        let files: Vec<File> = [File { path: name.clone(), offset: 0, length }]
+        return (move files, length, false)
+    }
+    let .Some(list) = multiple else { fail invalid(at, "missing files") }
+    let end = expect(tree, list, .List)?.next.to_u64()
+    let pos = list + 1
+    let total: u64 = 0
+    let files: Vec<File> = []
+    let paths: Vec<str> = []
+    while pos < end {
+        let file = expect(tree, pos, .Dict)?
+        if files.len() == FILE_LIMIT { fail invalid(file.start.to_u64(), "too many files") }
+        let length = unsigned(tree, src, require_key(tree, src, pos, "length")?)?
+        if length > std.i64.MAX.to_u64() - total { fail invalid(file.start.to_u64(), "layout too large") }
+        let path = file_path(tree, src, require_key(tree, src, pos, "path")?, name.len())?
+        let padding = padding_file(tree, src, pos)?
+        // Padding files are virtual; BEP 47 allows repeated padding paths.
+        if !padding { paths.push("${std.text.ascii_lower_str(path)}/") }
+        files.push(File { path: move path, offset: total, length, padding })
+        total += length
+        pos = file.next.to_u64()
+    }
+    if paths.is_empty() { fail invalid(at, "no payload files") }
+    paths.sort()
+    for i in 1..paths.len() {
+        if paths[i].starts_with(paths[i - 1]) { fail invalid(at, "file path collision") }
+    }
+    (move files, total, true)
+}
+
+priv fn tracker_url(tree: Index, src: [u8], pos: u64) -> str fails { Error } {
+    let url = text_value(tree, src, pos, 4096)?
+    for i in 0..url.len() {
+        if url.byte(i) < 32 || url.byte(i) == 127 {
+            fail invalid(tree.tokens[pos].start.to_u64(), "invalid tracker URL")
+        }
+    }
+    url
+}
+
+priv fn tracker_tiers(tree: Index, src: [u8]) -> Vec<Vec<str>> fails { Error } {
+    let tiers: Vec<Vec<str>> = []
+    if lookup(tree, src, 0, "announce-list")? is .Some(list) {
+        let end = expect(tree, list, .List)?.next.to_u64()
+        let pos = list + 1
+        let count: u64 = 0
+        while pos < end {
+            let stop = expect(tree, pos, .List)?.next.to_u64()
+            let tier: Vec<str> = []
+            for i in pos + 1..stop {
+                count += 1
+                if count > TRACKER_LIMIT { fail invalid(tree.tokens[pos].start.to_u64(), "too many trackers") }
+                let url = tracker_url(tree, src, i)?
+                if !url.is_empty() { tier.push(move url) }
+            }
+            if !tier.is_empty() { tiers.push(move tier) }
+            pos = stop
+        }
+    }
+    if tiers.is_empty() {
+        if lookup(tree, src, 0, "announce")? is .Some(index) {
+            let url = tracker_url(tree, src, index)?
+            if !url.is_empty() { tiers.push([move url]) }
+        }
+    }
+    tiers
+}
+
+/// Parse BEP 3 metainfo without reserializing the original byte range. Unknown
+/// extensions are still checked for canonical bencoding. Hybrids require both
+/// identities to be verified, so reject them until a v2 verifier is available.
+pub fn inspect(src: [u8]) -> Meta fails { Error } {
+    let tree = parse(src)?
+    let info = require_key(tree, src, 0, "info")?
+    let dict = expect(tree, info, .Dict)?
+    let start = dict.start.to_u64()
+    let end = dict.end.to_u64()
+    if lookup(tree, src, info, "meta version")?.is_some() || lookup(tree, src, info, "file tree")?.is_some() {
+        fail invalid(start, "v2 and hybrid torrents require a v2 verifier")
+    }
+    let name = component(tree, src, require_key(tree, src, info, "name")?)?
+    let piece_length = unsigned(tree, src, require_key(tree, src, info, "piece length")?)?
+    if piece_length == 0 || piece_length > PIECE_LIMIT { fail invalid(start, "invalid piece length") }
+    let hashes = string_value(tree, src, require_key(tree, src, info, "pieces")?)?
+    let (files, total, multi) = file_layout(tree, src, info, name)?
+    if total == 0 || hashes.len() % 20 != 0 || hashes.len() / 20 != (total - 1) / piece_length + 1 {
+        fail invalid(start, "piece hashes do not match layout")
+    }
+    let private_torrent = if lookup(tree, src, info, "private")? is .Some(index) {
+        let flag = unsigned(tree, src, index)?
+        if flag > 1 { fail invalid(start, "invalid private flag") }
+        flag == 1
+    } else { false }
+    let tiers = tracker_tiers(tree, src)?
+    Meta {
+        name: move name, info_hash: std.crypto.sha1(src[start..end]), info_start: start, info_end: end,
+        layout_hash: std.crypto.sha256(src[start..end]), piece_length, total, files: move files,
+        multi, private_torrent, tiers: move tiers, hashes: hashes.to_vec()
+    }
+}

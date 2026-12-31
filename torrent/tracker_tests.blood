@@ -1,0 +1,101 @@
+namespace torrent
+
+priv fn sample_announce(event: Event) -> Announce {
+    Announce {
+        info_hash: [0, 255, ' ', '+', '&', '=', '?', '/', '#', '%', 'A', 'b', '0', '-', '_', '.', '~', 1, 2, 3],
+        peer_id: b"-TB0001-123456789012",
+        port: 6881, uploaded: 7, downloaded: 4294967297, left: 13, event
+    }
+}
+
+test "announce encodes binary identities and preserves existing queries" {
+    let a = sample_announce(.Started)
+    let path = announce_path("/announce?key=a%20b", a)?
+    assert path == "/announce?key=a%20b&info_hash=%00%FF%20%2B%26%3D%3F%2F%23%25Ab0-_.~%01%02%03&peer_id=-TB0001-123456789012&port=6881&uploaded=7&downloaded=4294967297&left=13&compact=1&numwant=50&event=started"
+    assert announce_path("/a", a)? == announce_path("/a?", a)?
+    assert announce_path("/a?k=?", a)?.starts_with("/a?k=?&info_hash=")
+    assert announce_path("/a?k&", a)?.starts_with("/a?k&info_hash=")
+    assert !announce_path("/", sample_announce(.Regular))?.contains("event=")
+    assert announce_path("/", sample_announce(.Stopped))?.ends_with("event=stopped")
+    assert announce_path("/", sample_announce(.Completed))?.ends_with("event=completed")
+}
+
+test "announce rejects request splitting and oversized targets" {
+    let a = sample_announce(.Regular)
+    let bad: Vec<str> = ["", "http://host", "/a\r\nX:1", "/a\n", "/a b", "/a#frag", std.text.repeat("/", 4097)]
+    for s in bad { assert (try announce_path(s, a)).is_err() }
+    a.port = 0
+    assert (try announce_path("/", a)).is_err()
+    assert (try udp_announce(1, 2, 3, a)).is_err()
+}
+
+test "compact tracker peers share a bound across families and skip invalid endpoints" {
+    let src = std.bytes.of_str("d8:intervali90e5:peers18:")
+    src.push_bytes([0, 0, 0, 0, 1, 1, 1, 2, 3, 4, 0, 0, 127, 0, 0, 1, 1, 2])
+    src.push_bytes("6:peers618:")
+    src.push_u64_be(0)
+    src.push_u64_be(1)
+    src.push_u16_be(6881)
+    src.push('e')
+    let r = tracker_reply(src)?
+    assert r.interval == 90 && r.peers.len() == 2
+    assert r.peers[0] == std.sys.SocketAddr.localhost(258)
+    assert r.peers[1] == std.sys.SocketAddr.localhost_v6(6881)
+    let full = "d8:intervali1e5:peers3072:${std.text.repeat("abcdef", 512)}6:peers618:abcdefghijklmnopqre"
+    assert tracker_reply(full)?.peers.len() == 512
+}
+
+test "dictionary peers accept only numeric addresses with valid ports" {
+    let src = "d8:intervali60e5:peersld2:ip4:host4:porti5eed2:ip3:::14:porti65536eed2:ip3:::14:porti9eed2:ip9:127.0.0.14:porti1eeee"
+    let r = tracker_reply(src)?
+    assert r.peers.len() == 2
+    assert r.peers[0] == std.sys.SocketAddr.localhost_v6(9)
+    assert r.peers[1] == std.sys.SocketAddr.localhost(1)
+}
+
+test "tracker rejects malformed framing and keeps failure text private" {
+    let bad: Vec<str> = [
+        "de", "d8:intervali1ee", "d8:intervali0e5:peers0:e", "d8:intervali1e5:peers1:xe",
+        "d8:intervali1e6:peers66:abcdefe", "d8:intervali1e5:peersi0ee", std.text.repeat("e", 262145)
+    ]
+    for s in bad { assert (try tracker_reply(s)).is_err() }
+    let result = try tracker_reply("d14:failure reason6:secrete")
+    let .Err(err) = result else { assert false; return }
+    assert err.reason == "tracker rejected announce"
+    assert tracker_reply("d8:intervali1e6:peers60:e")?.peers.is_empty()
+}
+
+test "BEP 15 connect and announce have fixed network byte order" {
+    let req = udp_connect(0xabcdef01)
+    assert std.bytes.eq(req, [0, 0, 4, 23, 39, 16, 25, 128, 0, 0, 0, 0, 171, 205, 239, 1])
+    let reply: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 42]
+    reply.push_u64_be(0x123456789abcdef0)
+    let id = udp_connect_reply(reply, 42)?
+    assert id == 0x123456789abcdef0
+    assert (try udp_connect_reply(reply, 41)).is_err()
+    let a = sample_announce(.Started)
+    let msg = udp_announce(id, 17, 18, a)?
+    assert msg.len() == 98
+    assert std.bytes.load_u64_be(msg, 0) == id
+    assert std.bytes.load_u32_be(msg, 8) == 1 && std.bytes.load_u32_be(msg, 12) == 17
+    assert std.bytes.eq(msg[16..36], a.info_hash) && std.bytes.eq(msg[36..56], a.peer_id)
+    assert std.bytes.load_u64_be(msg, 56) == a.downloaded
+    assert std.bytes.load_u64_be(msg, 64) == a.left && std.bytes.load_u64_be(msg, 72) == a.uploaded
+    assert std.bytes.load_u32_be(msg, 80) == 2 && std.bytes.load_u32_be(msg, 84) == 0
+    assert std.bytes.load_u32_be(msg, 88) == 18 && std.bytes.load_u32_be(msg, 92) == 50
+    assert std.bytes.load_u16_be(msg, 96) == a.port
+}
+
+test "BEP 15 validates datagram framing action transaction and family" {
+    let msg: Vec<u8> = [0, 0, 0, 1, 0, 0, 0, 42, 0, 0, 0, 60]
+    msg.push_u64_be(0)
+    msg.push_bytes([127, 0, 0, 1, 0, 80])
+    let r = udp_announce_reply(msg, 42, .V4)?
+    assert r.interval == 60 && r.peers[0] == std.sys.SocketAddr.localhost(80)
+    for n in 0..20 { assert (try udp_announce_reply(msg[0..n], 42, .V4)).is_err() }
+    assert (try udp_connect_reply(msg, 42)).is_err()
+    assert (try udp_announce_reply(msg, 41, .V4)).is_err()
+    assert (try udp_announce_reply(msg, 42, .V6)).is_err()
+    msg[3] = 3
+    assert (try udp_announce_reply(msg, 42, .V4)).is_err()
+}

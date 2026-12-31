@@ -1,0 +1,179 @@
+namespace torrent
+
+priv const REPLY_LIMIT: u64 = 256 * 1024
+priv const PEER_LIMIT: u64 = 512
+
+@derive(Copy, Eq)
+pub enum Event { Started, Stopped, Completed, Regular }
+
+pub struct Announce {
+    pub info_hash: [u8; 20]
+    pub peer_id: [u8; 20]
+    pub port: u16
+    pub uploaded: u64
+    pub downloaded: u64
+    pub left: u64
+    pub event: Event
+}
+
+pub struct TrackerReply {
+    pub interval: u64
+    pub peers: Vec<std.sys.SocketAddr>
+}
+
+/// Append to an already escaped origin-form target, preserving tracker passkeys.
+pub fn announce_path(path: str, a: Announce) -> str fails { Error } {
+    if a.port == 0 { fail invalid(0, "invalid announce port") }
+    if path.len() > 4096 || !path.starts_with("/") {
+        fail invalid(0, "invalid announce path")
+    }
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c <= 32 || c >= 127 || c == '#' || c == '\\' {
+            fail invalid(i, "invalid announce path byte")
+        }
+    }
+    let out = path.clone()
+    if (try path.find("?")) is .Ok(pos) {
+        if pos + 1 < path.len() && !path.ends_with("&") { out.push("&") }
+    } else {
+        out.push("?")
+    }
+    out.push("info_hash=")
+    std.url.encode_component_bytes(mut out, a.info_hash)
+    out.push("&peer_id=")
+    std.url.encode_component_bytes(mut out, a.peer_id)
+    out.push("&port=${a.port}&uploaded=${a.uploaded}&downloaded=${a.downloaded}&left=${a.left}&compact=1&numwant=50")
+    match a.event {
+        .Started => out.push("&event=started")
+        .Stopped => out.push("&event=stopped")
+        .Completed => out.push("&event=completed")
+        .Regular => {}
+    }
+    out
+}
+
+priv fn add_peer(mut reply: TrackerReply, ip: std.sys.IpAddr, port: u16) {
+    if port == 0 { return }
+    match ip {
+        .V4(v) => if v.bits() == 0 || v.bits() >= 0xe0000000 { return }
+        .V6(v) => if v == std.sys.Ipv6Addr.UNSPECIFIED || v.octets()[0] == 255 { return }
+    }
+    reply.peers.push(std.sys.SocketAddr.from_ip(ip, port))
+}
+
+priv fn compact_peers(mut reply: TrackerReply, data: [u8], at: u64, family: std.sys.IpFamily) fails { Error } {
+    let width: u64 = if family == .V4 { 6 } else { 18 }
+    if data.len() % width != 0 { fail invalid(at, "partial compact peer") }
+    let pos: u64 = 0
+    while pos < data.len() && reply.peers.len() < PEER_LIMIT {
+        let port = std.bytes.load_u16_be(data, pos + width - 2)
+        if family == .V4 {
+            add_peer(mut reply, .V4(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(data, pos))), port)
+        } else {
+            let octets: [u8; 16] = [0; 16]
+            for i in 0..16 { octets[i] = data[pos + i] }
+            add_peer(mut reply, .V6(std.sys.Ipv6Addr.from_octets(octets)), port)
+        }
+        pos += width
+    }
+}
+
+priv fn dictionary_peer(mut reply: TrackerReply, tree: Index, src: [u8], pos: u64) {
+    let i = require_key(tree, src, pos, "ip") ?? return
+    let p = require_key(tree, src, pos, "port") ?? return
+    let bytes = string_value(tree, src, i) ?? return
+    if bytes.len() > 45 { return }
+    let port = unsigned(tree, src, p) ?? return
+    if port > 65535 { return }
+    let ip = std.sys.IpAddr.parse_bytes(bytes) ?? return
+    add_peer(mut reply, ip, port.to_u16())
+}
+
+/// Parse canonical bencode. The caller applies network policy and scheduling.
+pub fn tracker_reply(src: [u8]) -> TrackerReply fails { Error } {
+    if src.len() > REPLY_LIMIT { fail invalid(0, "tracker reply too large") }
+    let tree = parse(src)?
+    if lookup(tree, src, 0, "failure reason")?.is_some() {
+        fail invalid(0, "tracker rejected announce")
+    }
+    let interval = unsigned(tree, src, require_key(tree, src, 0, "interval")?)?
+    if interval == 0 { fail invalid(0, "invalid tracker interval") }
+    let reply = TrackerReply { interval, peers: [] }
+    let peers = lookup(tree, src, 0, "peers")?
+    let peers6 = lookup(tree, src, 0, "peers6")?
+    if peers.is_none() && peers6.is_none() { fail invalid(0, "missing tracker peers") }
+    if peers is .Some(i) {
+        let t = tree.tokens[i]
+        if t.kind == .List {
+            let pos = i + 1
+            while pos < t.next.to_u64() && reply.peers.len() < PEER_LIMIT {
+                dictionary_peer(mut reply, tree, src, pos)
+                pos = tree.tokens[pos].next.to_u64()
+            }
+        } else {
+            compact_peers(mut reply, string_value(tree, src, i)?, t.payload.to_u64(), .V4)?
+        }
+    }
+    if peers6 is .Some(i) {
+        compact_peers(mut reply, string_value(tree, src, i)?, tree.tokens[i].payload.to_u64(), .V6)?
+    }
+    reply
+}
+
+/// BEP 15. The transport supplies fresh transaction IDs and verifies the sender.
+pub fn udp_connect(txid: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_be(0x41727101980)
+    out.push_u32_be(0)
+    out.push_u32_be(txid)
+    out
+}
+
+priv fn udp_header(src: [u8], txid: u32, action: u32, size: u64) fails { Error } {
+    if src.len() < 8 || src.len() > 65535 { fail invalid(0, "invalid tracker datagram size") }
+    if std.bytes.load_u32_be(src, 4) != txid { fail invalid(4, "unexpected transaction ID") }
+    let got = std.bytes.load_u32_be(src, 0)
+    if got == 3 { fail invalid(0, "tracker rejected request") }
+    if got != action { fail invalid(0, "unexpected tracker action") }
+    if src.len() < size { fail invalid(src.len(), "short tracker datagram") }
+}
+
+pub fn udp_connect_reply(src: [u8], txid: u32) -> u64 fails { Error } {
+    udp_header(src, txid, 0, 16)?
+    std.bytes.load_u64_be(src, 8)
+}
+
+pub fn udp_announce(connection: u64, txid: u32, key: u32, a: Announce) -> Vec<u8> fails { Error } {
+    if a.port == 0 { fail invalid(0, "invalid announce port") }
+    let out = Vec.with_capacity<u8>(98)
+    out.push_u64_be(connection)
+    out.push_u32_be(1)
+    out.push_u32_be(txid)
+    out.push_bytes(a.info_hash)
+    out.push_bytes(a.peer_id)
+    out.push_u64_be(a.downloaded)
+    out.push_u64_be(a.left)
+    out.push_u64_be(a.uploaded)
+    out.push_u32_be(match a.event {
+        .Regular => 0
+        .Completed => 1
+        .Started => 2
+        .Stopped => 3
+    })
+    out.push_u32_be(0)
+    out.push_u32_be(key)
+    out.push_u32_be(50)
+    out.push_u16_be(a.port)
+    out
+}
+
+/// The peer family is the family of the tracker socket.
+pub fn udp_announce_reply(src: [u8], txid: u32, family: std.sys.IpFamily) -> TrackerReply fails { Error } {
+    udp_header(src, txid, 1, 20)?
+    let interval = std.bytes.load_u32_be(src, 8).to_u64()
+    if interval == 0 { fail invalid(8, "invalid tracker interval") }
+    let reply = TrackerReply { interval, peers: [] }
+    compact_peers(mut reply, src[20..src.len()], 20, family)?
+    reply
+}

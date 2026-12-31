@@ -1,0 +1,32 @@
+namespace torrent
+
+test "canonical bencode preserves byte offsets and skips nested extensions" {
+    let src = "d1:ali0ei-1ee1:b4:teste"
+    let tree = parse(src)?
+    assert tree.tokens[0].end.to_u64() == src.len()
+    let b = require_key(tree, src, 0, "b")?
+    assert text_value(tree, src, b, 4)? == "test"
+    assert lookup(tree, src, 0, "c")?.is_none()
+    assert unsigned(tree, src, 3)? == 0
+    assert (try unsigned(tree, src, 4)).is_err()
+    assert (try parse("i-9223372036854775808e")).is_ok()
+    assert (try parse("i9223372036854775807e")).is_ok()
+}
+
+test "reject ambiguous, excessive, incomplete and trailing encodings" {
+    let bad: Vec<str> = [
+        "", "i", "ie", "i-0e", "i01e", "i-01e", "i+1e", "i1", "i9223372036854775808e",
+        "i-9223372036854775809e", "01:a", "1x", "0:0:", "2:a", "9999999999999999999999:",
+        "d1:ai1e1:ai2ee", "d1:bi2e1:ai1ee", "di0ei0ee", "d1:ae", "d1:al", "le0:", "e"
+    ]
+    for src in bad { assert (try parse(src)).is_err() }
+    let nested = "${std.text.repeat("l", 50)}${std.text.repeat("e", 50)}"
+    assert (try parse(nested)).is_err()
+}
+
+test "bencode compares arbitrary binary keys as unsigned bytes" {
+    let src: Vec<u8> = ['d', '1', ':', 0, '0', ':', '1', ':', 255, '0', ':', 'e']
+    assert parse(src)?.tokens.len() == 5
+    src[3] = 255
+    assert (try parse(src)).is_err()
+}

@@ -1,0 +1,163 @@
+namespace wire
+
+pub const MAX_BLOCK: u32 = 16384
+
+@derive(Copy)
+pub enum Error {
+    BadHandshake
+    WrongTorrent
+    SelfConnection
+    BadLength
+    BadIndex
+    BadPadding
+    BadBlock
+}
+
+@derive(Copy, Eq)
+pub struct Block {
+    pub index: u32
+    pub begin: u32
+    pub length: u32
+}
+
+@derive(Copy, Eq)
+pub enum Message {
+    KeepAlive
+    Choke
+    Unchoke
+    Interested
+    NotInterested
+    Have { index: u32 }
+    Bitfield
+    Request { block: Block }
+    Piece { block: Block }
+    Cancel { block: Block }
+    Unknown { id: u8 }
+}
+
+/// Invalid local credentials produce no bytes.
+pub fn handshake(info_hash: [u8], peer_id: [u8]) -> std.bytes.Bytes {
+    if info_hash.len() != 20 || peer_id.len() != 20 { return std.bytes.Bytes.new() }
+    let out = std.bytes.Bytes.with_capacity(68)
+    out.push_byte(19)
+    out.push_str("BitTorrent protocol")
+    out.push_u64_be(0)
+    out.push_bytes(info_hash)
+    out.push_bytes(peer_id)
+    out
+}
+
+/// peer_id is our own ID. Remote reserved bits never enable extensions here.
+pub fn check_handshake(bytes: [u8], info_hash: [u8], peer_id: [u8]) -> [u8; 20] fails { Error } {
+    if bytes.len() != 68 || info_hash.len() != 20 || peer_id.len() != 20 { fail .BadHandshake }
+    if bytes[0] != 19 || !std.bytes.eq(bytes[1..20], b"BitTorrent protocol") { fail .BadHandshake }
+    if !std.bytes.eq(bytes[28..48], info_hash) { fail .WrongTorrent }
+    if std.bytes.eq(bytes[48..68], peer_id) { fail .SelfConnection }
+    let remote: [u8; 20] = [0; 20]
+    for i in 0..20 { remote[i] = bytes[48 + i] }
+    remote
+}
+
+priv fn valid_shape(block: Block) -> bool {
+    block.length > 0 && block.length <= MAX_BLOCK &&
+        block.begin.to_u64() + block.length.to_u64() <= 4294967296
+}
+
+/// piece_size is the actual size at this index, including a short last piece.
+pub fn valid_block(block: Block, pieces: u64, piece_size: u64) -> bool {
+    block.index.to_u64() < pieces && valid_shape(block) &&
+        block.begin.to_u64() + block.length.to_u64() <= piece_size
+}
+
+/// Body excludes the length prefix. Bitfield and Piece data stay in body[1..] and body[9..].
+pub fn decode(body: [u8], pieces: u64) -> Message fails { Error } {
+    let n = body.len()
+    if n == 0 { return .KeepAlive }
+    if n > 4294967295 { fail .BadLength }
+    let id = body[0]
+    if id <= 3 {
+        if n != 1 { fail .BadLength }
+        return match id {
+            0 => .Choke
+            1 => .Unchoke
+            2 => .Interested
+            _ => .NotInterested
+        }
+    }
+    if id == 5 {
+        let spare = (8 - pieces % 8) % 8
+        if n != 1 + pieces / 8 + (pieces % 8 + 7) / 8 { fail .BadLength }
+        if (body[n - 1].to_u64() & ((1 << spare) - 1)) != 0 { fail .BadPadding }
+        return .Bitfield
+    }
+    if id > 8 { return .Unknown { id: id } }
+    if id == 4 {
+        if n != 5 { fail .BadLength }
+    } else if id == 7 {
+        if n <= 9 || n > 9 + MAX_BLOCK.to_u64() { fail .BadLength }
+    } else if n != 13 {
+        fail .BadLength
+    }
+    let index = std.bytes.load_u32_be(body, 1)
+    if index.to_u64() >= pieces { fail .BadIndex }
+    if id == 4 { return .Have { index: index } }
+    let length = if id == 7 { (n - 9).to_u32() } else { std.bytes.load_u32_be(body, 9) }
+    let block = Block { index: index, begin: std.bytes.load_u32_be(body, 5), length: length }
+    if !valid_shape(block) { fail .BadBlock }
+    match id {
+        6 => .Request { block: block }
+        7 => .Piece { block: block }
+        _ => .Cancel { block: block }
+    }
+}
+
+priv fn header(size: u32, id: u8) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(17)
+    out.push_u32_be(size)
+    out.push_byte(id)
+    out
+}
+
+priv fn block_header(id: u8, block: Block) -> std.bytes.Bytes {
+    if !valid_shape(block) { return std.bytes.Bytes.new() }
+    let out = header(if id == 7 { 9 + block.length } else { 13 }, id)
+    out.push_u32_be(block.index)
+    out.push_u32_be(block.begin)
+    if id != 7 { out.push_u32_be(block.length) }
+    out
+}
+
+/// Append block.length payload bytes after a Piece header. Use bitfield(bits)
+/// for Bitfield. Receive-only variants and invalid blocks emit no bytes.
+pub fn encode(message: Message) -> std.bytes.Bytes {
+    match message {
+        .KeepAlive => {
+            let out = std.bytes.Bytes.new()
+            out.push_u32_be(0)
+            out
+        }
+        .Choke => header(1, 0)
+        .Unchoke => header(1, 1)
+        .Interested => header(1, 2)
+        .NotInterested => header(1, 3)
+        .Have { index } => {
+            let out = header(5, 4)
+            out.push_u32_be(index)
+            out
+        }
+        .Request { block } => block_header(6, block)
+        .Piece { block } => block_header(7, block)
+        .Cancel { block } => block_header(8, block)
+        .Bitfield => std.bytes.Bytes.new()
+        .Unknown { id: _ } => std.bytes.Bytes.new()
+    }
+}
+
+pub fn bitfield(bits: [u8]) -> std.bytes.Bytes {
+    if bits.len() >= 4294967295 { return std.bytes.Bytes.new() }
+    let out = std.bytes.Bytes.with_capacity(5 + bits.len())
+    out.push_u32_be(1 + bits.len().to_u32())
+    out.push_byte(5)
+    out.push_bytes(bits)
+    out
+}

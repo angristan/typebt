@@ -1,0 +1,46 @@
+namespace wire
+
+/// FIFO for already validated requests. Cancellation preserves survivor order.
+pub struct Queue {
+    priv slots: [Block; 32]
+    priv count: u64
+}
+
+pub fn Queue.new() -> Queue {
+    Queue { slots: [Block { index: 0, begin: 0, length: 0 }; 32], count: 0 }
+}
+
+pub fn Queue.len(q: Queue) -> u64 { q.count }
+
+pub fn Queue.contains(q: Queue, block: Block) -> bool {
+    for i in 0..q.count {
+        if q.slots[i] == block { return true }
+    }
+    false
+}
+
+/// Returns false for a duplicate or a full queue.
+pub fn Queue.push(mut q: Queue, block: Block) -> bool {
+    if q.count == q.slots.len() || q.contains(block) { return false }
+    q.slots[q.count] = block
+    q.count += 1
+    true
+}
+
+pub fn Queue.cancel(mut q: Queue, block: Block) -> bool {
+    for i in 0..q.count {
+        if q.slots[i] == block {
+            for j in (i + 1)..q.count { q.slots[j - 1] = q.slots[j] }
+            q.count -= 1
+            return true
+        }
+    }
+    false
+}
+
+pub fn Queue.pop(mut q: Queue) -> Option<Block> {
+    if q.count == 0 { return .None }
+    let first = q.slots[0]
+    q.cancel(first)
+    .Some(first)
+}

@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export BLOOD_OFFLINE=1
+
+case "$(blood --version)" in
+  'blood 0.0.28 '*) ;;
+  *) echo 'TypeBT requires Blood 0.0.28' >&2; exit 1 ;;
+esac
+blood --frozen check
+blood --frozen lint
+blood --frozen test --engine native
+mkdir -p build
+blood --frozen build --release typebt.main -o build/typebt
+python3 -I -B tests/fixtures/check-vector.py
+python3 -I -B tests/test_cli.py build/typebt
+python3 -I -B tests/test_lab.py

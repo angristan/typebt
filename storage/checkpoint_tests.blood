@@ -1,0 +1,76 @@
+namespace storage
+
+priv fn simulated_check(bits: u8) -> Check {
+    let stamp = std.sys.Stat {
+        kind: .File, len: 8, dev: 1, inode: 5,
+        modified: std.time.Timestamp { ns: 10 }, changed: std.time.Timestamp { ns: 11 }
+    }
+    Check { report: Report { unchecked: 2 }, stamps: [stamp], bits: [bits] }
+}
+
+priv fn simulation_meta() -> torrent.Meta fails { torrent.Error } {
+    let hashes = std.text.repeat("x", 40)
+    torrent.inspect("d4:infod6:lengthi8e4:name1:X12:piece lengthi4e6:pieces40:${hashes}ee")?
+}
+
+priv layer SaveProgress(meta: torrent.Meta): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        save(simulated_check(0), meta, "/checkpoint")?
+    }
+
+    fn run() fails { std.sys.IoError } {
+        save(simulated_check(128), meta, "/checkpoint")?
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let bytes = std.sys.Fs.read("/checkpoint")?
+        let before = record(simulated_check(0), meta)
+        let after = record(simulated_check(128), meta)
+        let c = simulated_check(0)
+        restore_record(mut c, meta, bytes)
+        (std.bytes.eq(bytes, before) && c.report.reused == 0) ||
+            (std.bytes.eq(bytes, after) && c.report.reused == 1 && c.bits[0] == 128)
+    }
+}
+
+test "power loss at each checkpoint write, flush and rename retains a whole generation" {
+    let m = simulation_meta()?
+    provide { std.sim.SimDisk() } {
+        provide { std.sys.SimFs } {
+            provide { SaveProgress(m) } {
+                let sweep = std.sim.sim_fs_cut_sweep()?
+                assert sweep.baseline() && sweep.edges() >= 4
+                assert sweep.checks() > sweep.edges() * 2 && sweep.passed()
+            }
+        }
+    }
+}
+
+test "an uncertain file generation and a damaged bitmap never grant trust" {
+    let m = simulation_meta()?
+    let bytes = record(simulated_check(192), m)
+    let c = simulated_check(0)
+    c.stamps[0].changed.ns = 0
+    restore_record(mut c, m, bytes)
+    assert c.report.unchecked == 2 && c.report.reused == 0
+    let bad = bytes.into_vec()
+    bad[HEADER + DIGEST] = 128
+    let second = simulated_check(0)
+    restore_record(mut second, m, bad)
+    assert second.report.unchecked == 2 && second.report.reused == 0
+}
+
+test "checkpoint failure leaves prior durable generation intact on a full disk" {
+    let m = simulation_meta()?
+    provide { std.sim.SimDisk() } {
+        provide { std.sys.SimFs } {
+            save(simulated_check(128), m, "/checkpoint")?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+            assert (try save(simulated_check(192), m, "/checkpoint")).is_err()
+            std.sim.Disk.crash(7)
+            let recovered = simulated_check(0)
+            restore(mut recovered, m, "/checkpoint")?
+            assert recovered.bits[0] == 128 && recovered.report.reused == 1
+        }
+    }
+}

@@ -1,0 +1,125 @@
+namespace storage
+
+priv const CHUNK: u64 = 256 * 1024
+
+/// The caller chooses the root. Resolve each *torrent* component relative to a
+/// directory descriptor, never through an attacker-replaceable path prefix.
+pub fn open_root(path: str) -> std.os.DirFd needs { std.os.Libc } fails { std.sys.IoError } {
+    std.os.DirFd.open_dir_nofollow(path) catch {
+        std.os.Errno { code } => fail std.sys.io(.Other { code }, path)
+    }
+}
+
+priv fn open_beneath(dir: std.os.DirFd, parts: [str], flags: i32) -> std.os.Fd
+    needs { std.os.Libc } fails { std.os.Errno } {
+    if parts.len() == 1 { return dir.open_at_bytes(parts[0], flags, 0)? }
+    let child = dir.open_dir_at_nofollow(parts[0])?
+    defer child.close_quiet()
+    open_beneath(child, parts[1..], flags)?
+}
+
+priv fn open_input(dir: std.os.DirFd, path: str) -> std.os.Fd
+    needs { std.os.Libc } fails { std.sys.IoError } {
+    let parts = path.split("/")
+    open_beneath(dir, parts, std.sys.open_flags(.ReadNonBlockNoFollow)) catch {
+        std.os.Errno { code } => fail std.sys.io(.Other { code }, path)
+    }
+}
+
+priv fn checked_stat(fd: std.os.Fd, path: str, length: u64) -> std.sys.Stat
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat_fd(fd) catch { err => fail err.with_path(path) }
+    if st.kind != .File { fail std.sys.io(.Invalid, path) }
+    if st.len < length { fail std.sys.io(.UnexpectedEof, "$path at byte ${st.len}") }
+    if st.len != length { fail std.sys.io(.Invalid, "$path has ${st.len} bytes, expected $length") }
+    st
+}
+
+priv fn snapshot(m: torrent.Meta, dir: std.os.DirFd) -> Vec<std.sys.Stat>
+    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let stamps: Vec<std.sys.Stat> = Vec.with_capacity(m.files.len())
+    for i in 0..m.files.len() {
+        let size = m.files[i].length
+        if m.files[i].padding {
+            stamps.push(std.sys.Stat {
+                kind: .File, len: size, modified: std.time.Timestamp { ns: 0 }, inode: 0
+            })
+        } else {
+            let path = m.relative_path(i)
+            let fd = open_input(dir, path)?
+            defer std.sys.Fs.close_quiet(move fd)
+            stamps.push(checked_stat(fd, path, size)?)
+        }
+    }
+    stamps
+}
+
+priv fn read_into(fd: std.os.Fd, path: str, span: torrent.Span, mut out: std.bytes.Bytes)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let offset = span.offset
+    let left = span.length
+    while left > 0 {
+        let n = std.sys.Fs.read_at(fd, offset, left, mut out) catch {
+            err => fail err.with_path("$path at byte $offset")
+        }
+        if n == 0 { fail std.sys.io(.UnexpectedEof, "$path at byte $offset") }
+        offset += n
+        left -= n
+    }
+}
+
+priv fn read_range(m: torrent.Meta, dir: std.os.DirFd, start: u64, length: u64,
+    stamps: [std.sys.Stat], mut out: std.bytes.Bytes)
+    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let pos = start
+    let left = length
+    out.clear()
+    while left > 0 {
+        let .Some(span) = m.span(pos, left) else { fail std.sys.io(.Invalid, "payload range") }
+        if m.files[span.file].padding {
+            out.resize(out.len() + span.length, 0)
+        } else {
+            let path = m.relative_path(span.file)
+            let fd = open_input(dir, path)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let before = checked_stat(fd, path, m.files[span.file].length)?
+            if !stamps.is_empty() && before != stamps[span.file] {
+                fail std.sys.io(.Invalid, "$path changed during verification")
+            }
+            read_into(fd, path, span, mut out)?
+            if std.sys.Fs.stat_fd(fd)? != before {
+                fail std.sys.io(.Invalid, "$path changed during read")
+            }
+        }
+        pos += span.length
+        left -= span.length
+    }
+}
+
+priv fn verify_piece(m: torrent.Meta, dir: std.os.DirFd, index: u64,
+    stamps: [std.sys.Stat], mut scratch: std.bytes.Bytes) -> bool
+    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let size = m.piece_size(index)
+    let done: u64 = 0
+    let hash = std.crypto.Sha1.new()
+    while done < size {
+        let length = std.num.min(CHUNK, size - done)
+        read_range(m, dir, index * m.piece_length + done, length, stamps, mut scratch)?
+        hash.update(scratch)
+        done += length
+    }
+    m.matches(index, hash.finish())
+}
+
+/// Only release bytes from a complete, verified in-memory piece. A replaced
+/// or concurrently edited file cannot change a block after it was checked.
+pub fn load_piece(m: torrent.Meta, dir: std.os.DirFd, index: u64, mut out: std.bytes.Bytes)
+    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    out.clear()
+    errdefer out.clear()
+    let size = m.piece_size(index)
+    if size == 0 { fail std.sys.io(.Invalid, "piece $index") }
+    let none: Vec<std.sys.Stat> = []
+    read_range(m, dir, index * m.piece_length, size, none, mut out)?
+    if !m.matches(index, std.crypto.sha1(out)) { fail std.sys.io(.Invalid, "piece $index failed verification") }
+}

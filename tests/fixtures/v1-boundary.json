@@ -1,0 +1,109 @@
+{
+  "format": "BitTorrent v1 info dictionary only; all byte offsets and piece indices are zero-based.",
+  "byte_pattern": "(31 * i + floor(i / 257)) mod 256, where i is the offset in the concatenated files",
+  "name": "typebt-v1-boundary",
+  "total_bytes": 229383,
+  "piece_length": 65536,
+  "info_hash_sha1": "1389a6d2d963c274884afe7a0544f71a68da8ed9",
+  "info_bencode_hex": "64353a66696c65736c64363a6c656e67746869393833313765343a706174686c313a41656564363a6c656e67746869393832393165343a706174686c313a42656564363a6c656e67746869333237373565343a706174686c313a43656565343a6e616d6531383a7479706562742d76312d626f756e6461727931323a7069656365206c656e67746869363535333665363a70696563657338303a8518362d4d51514ceeadf4cb80a949375f648f74ea03e7faf86373565119a16eee8733b52c47caa92c9fbf3adb794cdb2a1040d258337f97f2c1f39f1e8b16e758e13e1b52bd961a705ff68d11e7399965",
+  "files": [
+    {
+      "path": "A",
+      "offset": 0,
+      "length": 98317,
+      "sha256": "cf9e38376571abba935c66f9256c30bec34e4d79f0bb052b5aa88ec35a385258"
+    },
+    {
+      "path": "B",
+      "offset": 98317,
+      "length": 98291,
+      "sha256": "1e184f711b2aff2790bcbcbf4755eee85cd74d674618a93d56d23d4cec2f8c03"
+    },
+    {
+      "path": "C",
+      "offset": 196608,
+      "length": 32775,
+      "sha256": "3f34c1a1767cddf9520a1c1b88e3e99bce23364608f4180abf6f84a095b9aced"
+    }
+  ],
+  "pieces": [
+    {
+      "index": 0,
+      "offset": 0,
+      "length": 65536,
+      "sha1": "8518362d4d51514ceeadf4cb80a949375f648f74"
+    },
+    {
+      "index": 1,
+      "offset": 65536,
+      "length": 65536,
+      "sha1": "ea03e7faf86373565119a16eee8733b52c47caa9"
+    },
+    {
+      "index": 2,
+      "offset": 131072,
+      "length": 65536,
+      "sha1": "2c9fbf3adb794cdb2a1040d258337f97f2c1f39f"
+    },
+    {
+      "index": 3,
+      "offset": 196608,
+      "length": 32775,
+      "sha1": "1e8b16e758e13e1b52bd961a705ff68d11e73999"
+    }
+  ],
+  "requests": [
+    {
+      "piece": 1,
+      "begin": 32768,
+      "length": 16384,
+      "spans": [
+        {
+          "path": "A",
+          "offset": 98304,
+          "length": 13
+        },
+        {
+          "path": "B",
+          "offset": 0,
+          "length": 16371
+        }
+      ],
+      "sha256": "d036c5efd99209db5d7ba76729e3a999a158a67ab3fa6757c75d6d530a4104be"
+    },
+    {
+      "piece": 3,
+      "begin": 32768,
+      "length": 7,
+      "spans": [
+        {
+          "path": "C",
+          "offset": 32768,
+          "length": 7
+        }
+      ],
+      "sha256": "4062d9f48b60a677e236dcca492c9efce47209f1feb17e6d30bc51690ba92768"
+    }
+  ],
+  "restart": {
+    "checkpoint_verified": [
+      0,
+      1,
+      2
+    ],
+    "mutation": "XOR byte 0 of B with 0x01. A is unchanged on trusted storage.",
+    "invalidated": [
+      1,
+      2
+    ],
+    "reusable": [
+      0
+    ],
+    "unchecked": [
+      3
+    ],
+    "failed_after_recheck": [
+      1
+    ]
+  }
+}
