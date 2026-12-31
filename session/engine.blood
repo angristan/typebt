@@ -12,6 +12,8 @@ pub linear struct Engine {
     priv poll: std.sys.Poller
     priv peers: Vec<Peer>
     priv exchanges: Vec<Exchange>
+    priv ranges: Vec<WebPipe>
+    priv web: WebSchedule = WebSchedule {}
     priv next_tracker: u64 = 0
     priv tracker_cursor: u64 = 0
     priv pick_cursor: u64 = 0
@@ -53,14 +55,15 @@ pub fn Engine.listen(bind: std.sys.SocketAddr, protocol: PeerProtocol) -> Engine
     let udp: Option<std.os.Fd> = if protocol == .Utp { .Some(open_udp(mut poll, bind.with_port(port))?) } else { .None }
     Engine {
         bind: bind.with_port(port), udp: move udp, jobs: [], by_id: move by_id, listener: move listener, poll: move poll,
-        peers: Vec.new_linear<Peer>(), exchanges: Vec.new_linear<Exchange>()
+        peers: Vec.new_linear<Peer>(), exchanges: Vec.new_linear<Exchange>(), ranges: Vec.new_linear<WebPipe>()
     }
 }
 
 pub fn Engine.close(move engine: Engine) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
-    let Engine { listener, poll, peers, exchanges, udp, .. } = move engine
+    let Engine { listener, poll, peers, exchanges, ranges, udp, .. } = move engine
     if move udp is .Some(fd) { std.sys.Net.close_quiet(move fd) }
     std.sys.Net.close_quiet(move listener)
+    for p in move ranges { close_web(move p) }
     for x in move exchanges { close_exchange(move x) }
     for peer in move peers { close_peer(move peer) }
     std.sys.Poll.close(mut poll)?
@@ -85,6 +88,9 @@ priv fn index_job(mut ids: std.SecureMap<str, u64>, m: torrent.Meta, index: u64)
 }
 
 pub fn Engine.can_add(engine: Engine, j: Job) -> bool {
+    if j.web.phase != .Off && (j.mode != .Download || j.meta.private_torrent || j.meta.web_seeds.is_empty()) {
+        return false
+    }
     if j.pex && j.meta.private_torrent { return false }
     if engine.udp.is_some() && j.target is .Some(target) && target.family() != engine.bind.family() { return false }
     engine.jobs.len() < JOB_LIMIT && engine.next_generation <= std.u32.MAX.to_u64() &&
@@ -99,6 +105,7 @@ pub fn Engine.add(mut engine: Engine, move job: Job) fails { std.sys.IoError } {
     job.generation = engine.next_generation
     engine.next_generation += 1
     engine.next_tracker = 0
+    if job.web.phase != .Off { web_wake(mut engine.web, engine.jobs.len()) }
     engine.jobs.push(move job)
 }
 
@@ -269,6 +276,10 @@ priv fn dispatch(mut e: Engine, event: std.sys.PollEvent, now: u64)
         return
     }
     if e.shutting_down { return }
+    if event.token.raw >= WEB_BASE {
+        dispatch_web(mut e, event, now)
+        return
+    }
     if event.token.raw == 0 {
         accept(mut e, now)?
         return
@@ -308,6 +319,9 @@ pub fn Engine.tick(mut e: Engine, timeout_ns: u64)
     if !e.shutting_down && e.pool.repick { schedule_downloads(mut e, now) }
     e.notifications.clear()
     let wait = if working || (!e.shutting_down && e.pool.repick) { 0 } else { std.num.min(timeout_ns, e.next_sample - now) }
+    if !e.shutting_down && (!e.ranges.is_empty() || !e.web.waiting.is_empty()) {
+        wait = service_web(mut e, now, wait)
+    }
     if e.udp.is_some() {
         wait = service_datagrams(mut e, now, wait)?
     }

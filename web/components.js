@@ -216,13 +216,19 @@ function peersBody(t){
       <br>↓ ${rate(p.down_rate)} · ${bytes(p.downloaded)} downloaded
       <br>↑ ${rate(p.up_rate)} · ${bytes(p.uploaded)} uploaded</div>`).join('')}</div>`;
 }
-function trackersBody(t){
+function sourcesBody(t){
   const pex=t.pex===undefined?'Not reported':t.pex?'On':'Off';
-  return `<div class="tracker"><div><h3>Tracker status</h3><p>${esc(t.tracker_status)||'No status reported.'}</p>
-    <h3 class="pex-heading">Peer exchange · ${pex}</h3>
-    ${t.pex?`<p>${count(t.pex_received)} updates received · ${count(t.pex_sent)} sent<br>${count(t.pex_dials)} connection attempts</p>`:''}</div>
-    <dl><dt>Trackers</dt><dd>${t.tracker_count}</dd><dt>Private torrent</dt><dd>${t.private_torrent?'Yes':'No'}</dd>
-    <dt>Successes / failures</dt><dd>${count(t.tracker_success)} / ${count(t.tracker_failure)}</dd><dt>Listen port</dt><dd>${t.listen_port||'—'}</dd><dt>Connected peers</dt><dd>${t.peers}</dd></dl></div>`;
+  return `<div class="tracker"><div>
+    <h3>Tracker status</h3><p>${esc(t.tracker_status)||'No status reported.'}</p>
+    <dl><dt>Trackers</dt><dd>${t.tracker_count}</dd>
+    <dt>Successes / failures</dt><dd>${count(t.tracker_success)} / ${count(t.tracker_failure)}</dd>
+    <dt>Private torrent</dt><dd>${t.private_torrent?'Yes':'No'}</dd>
+    <dt>Listen port</dt><dd>${t.listen_port||'—'}</dd></dl></div>
+    <div><h3>Peer exchange · ${pex}</h3>
+    ${t.pex?`<p>${count(t.pex_received)} updates received · ${count(t.pex_sent)} sent<br>${count(t.pex_dials)} connection attempts</p>`:''}
+    ${t.web_seed?`<h3>HTTP web seeds</h3><p>${esc(t.web_seed_status)} · ${bytes(t.web_seed_bytes)} received</p>
+      <p>Mirrors: ${count(t.web_seed_mirrors)} · Requests: ${count(t.web_seed_requests)} · Failures: ${count(t.web_seed_failures)}</p>`:''}
+    </div></div>`;
 }
 function activityChart(t){
   const points=samples(t.id);

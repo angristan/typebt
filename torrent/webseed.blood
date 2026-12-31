@@ -1,0 +1,177 @@
+namespace torrent
+
+pub const WEBSEED_HEAD_LIMIT: u64 = 16 * 1024
+
+@derive(Eq)
+pub struct WebSeed {
+    pub address: std.sys.SocketAddr
+    priv path: str
+    priv suffix: str
+}
+
+// BEP 19 permits a byte string or a list outside info. Only retain usable,
+// distinct HTTP mirrors. Unknown schemes and unsupported authorities must
+// not prevent reading a torrent with peer delivery. Private torrents never
+// expose a second discovery or download path.
+priv const MIRROR_LIMIT: u64 = 64
+
+priv fn webseed_list(tree: Index, src: [u8], multi: bool, restricted: bool) -> Vec<WebSeed> fails { Error } {
+    let seeds: Vec<WebSeed> = []
+    if restricted { return seeds }
+    let .Some(at) = lookup(tree, src, 0, "url-list")? else { return seeds }
+    let token = tree.tokens[at]
+    let end = token.next.to_u64()
+    let pos = if token.kind == .List { at + 1 } else { at }
+    let remaining: u64 = 256
+    while pos < end && remaining != 0 && seeds.len() < MIRROR_LIMIT {
+        let entry = pos
+        pos = tree.tokens[pos].next.to_u64()
+        remaining -= 1
+        let url = text_value(tree, src, entry, 4096) catch { Error { .. } => continue }
+        let seed = webseed(url) catch { Error { .. } => continue }
+        if multi && !seed.path.ends_with("/") { continue }
+        if !seeds.contains(seed) { seeds.push(move seed) }
+    }
+    seeds
+}
+
+priv fn webseed_cost(seed: WebSeed) -> u64 {
+    192 + 2 * (seed.path.len() + seed.suffix.len())
+}
+
+/// Preserve the escaped path and query verbatim. Check the original authority
+/// separately so URL normalization cannot turn an alias into a permitted host.
+pub fn webseed(url: str) -> WebSeed fails { Error } {
+    if url.len() > 4096 || !url.starts_with("http://") { fail invalid(0, "invalid web seed URL") }
+    let parsed = std.url.parse(url) catch { _ => fail invalid(0, "invalid web seed URL") }
+    let port = parsed.port ?? 80
+    let query = url.find("?") ?? url.len()
+    let slash = std.num.min(url.find_from("/", 7) ?? url.len(), query)
+    let authority = url[7..slash].clone()
+    let extra = if parsed.port.is_some() { ":$port" } else { "" }
+    if port == 0 || parsed.fragment.is_some() { fail invalid(0, "invalid web seed URL") }
+    let address = if authority == "127.0.0.1$extra" { std.sys.SocketAddr.localhost(port) }
+        else if authority == "[::1]$extra" { std.sys.SocketAddr.localhost_v6(port) }
+        else { fail invalid(7, "expected loopback web seed") }
+    for i in slash..url.len() {
+        let c = url.byte(i)
+        if c == '%' {
+            if i + 2 >= url.len() || !std.text.is_ascii_hexdigit(url.byte(i + 1)) || !std.text.is_ascii_hexdigit(url.byte(i + 2)) {
+                fail invalid(i, "invalid web seed escape")
+            }
+        } else if !std.text.is_ascii_alnum(c) && std.bytes.find_byte_opt("-._~!$&'()*+,;=:@/?", c).is_none() {
+            fail invalid(i, "invalid web seed target")
+        }
+    }
+    let path = if slash == query { "/" } else { url[slash..query].clone() }
+    if path.starts_with("//") { fail invalid(slash, "ambiguous web seed path") }
+    WebSeed { address, path: move path, suffix: url[query..].clone() }
+}
+
+priv fn webseed_end(start: u64, length: u64, total: u64) -> u64 fails { Error } {
+    if start >= total || length == 0 || length > PIECE_LIMIT || length > total - start {
+        fail invalid(0, "invalid web seed range")
+    }
+    start + length - 1
+}
+
+/// BEP 19: index into Meta.files, start relative to this file (not File.offset).
+/// Send once on a fresh connection to seed.address.
+pub fn webseed_request(seed: WebSeed, meta: Meta, index: u64, start: u64, length: u64) -> std.bytes.Bytes fails { Error } {
+    if index >= meta.files.len() || meta.files[index].padding { fail invalid(0, "invalid web seed file") }
+    let last = webseed_end(start, length, meta.files[index].length)?
+    let target = seed.path.clone()
+    if target.ends_with("/") {
+        std.url.encode_component(mut target, meta.name)
+        if meta.multi {
+            for part in meta.files[index].path.split("/") {
+                target.push("/")
+                std.url.encode_component(mut target, part)
+            }
+        }
+    } else if meta.multi {
+        fail invalid(0, "multi-file web seed requires a directory")
+    }
+    target.push(seed.suffix)
+    if target.len() > 8192 { fail invalid(0, "web seed target too long") }
+    let out = std.bytes.Bytes.new()
+    out.push_str("GET $target HTTP/1.1\r\nHost: ${seed.address.text()}\r\nRange: bytes=$start-$last\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
+    out
+}
+
+priv fn webseed_token(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !std.text.is_ascii_alnum(c) && std.bytes.find_byte_opt("!#$%&'*+-.^_`|~", c).is_none() { return false }
+    }
+    true
+}
+
+/// Pass bytes BEFORE the first CRLF CRLF (separator at n, body at n + 4).
+/// Cap n at WEBSEED_HEAD_LIMIT while reading. On success require exactly
+/// length body bytes; total is the file size, not the torrent size.
+pub fn webseed_head(head: [u8], start: u64, length: u64, total: u64) fails { Error } {
+    let last = webseed_end(start, length, total)?
+    if head.len() > WEBSEED_HEAD_LIMIT { fail invalid(0, "web seed head too large") }
+    let text = std.text.from_utf8_slice(head) catch { _ => fail invalid(0, "invalid web seed head") }
+    if text.ends_with("\r\n") { fail invalid(0, "unexpected web seed terminator") }
+    let lines = text.split("\r\n")
+    if lines.is_empty() || lines.len() > 101 { fail invalid(0, "invalid web seed header count") }
+    let status = lines[0]
+    let whole = status.starts_with("HTTP/1.1 200 ") || status.starts_with("HTTP/1.0 200 ")
+    if whole {
+        if start != 0 || length != total { fail invalid(0, "web seed ignored range") }
+    } else if !status.starts_with("HTTP/1.1 206 ") && !status.starts_with("HTTP/1.0 206 ") {
+        fail invalid(0, "unexpected web seed status")
+    }
+    let sized = false
+    let ranged = false
+    let encoded = false
+    let typed = false
+    let connection = false
+    let at: u64 = 0
+    for i in 0..lines.len() {
+        let line = lines[i]
+        for j in 0..line.len() {
+            let c = line.byte(j)
+            if (c < 32 && c != '\t') || c >= 127 { fail invalid(at + j, "invalid web seed header byte") }
+        }
+        if i != 0 {
+            let colon = line.find(":") catch { _ => fail invalid(at, "missing header colon") }
+            let name = std.text.ascii_lower_str(line[..colon].clone())
+            if !webseed_token(name) { fail invalid(at, "invalid web seed header name") }
+            let value = std.text.ascii_lower_str(line[colon + 1..].trim())
+            match name {
+                "content-length" => {
+                    if sized || value != "$length" { fail invalid(at, "invalid web seed length") }
+                    sized = true
+                }
+                "content-range" => {
+                    if whole || ranged || value != "bytes $start-$last/$total" { fail invalid(at, "invalid web seed content range") }
+                    ranged = true
+                }
+                "content-encoding" => {
+                    if encoded || value != "identity" { fail invalid(at, "unsupported web seed encoding") }
+                    encoded = true
+                }
+                "content-type" => {
+                    let end = value.find(";") ?? value.len()
+                    let media = value[..end].trim().split("/")
+                    if typed || media.len() != 2 || !webseed_token(media[0]) || !webseed_token(media[1]) || media[0] == "multipart" {
+                        fail invalid(at, "unsupported web seed media type")
+                    }
+                    typed = true
+                }
+                "connection" => {
+                    if connection || (value != "close" && value != "keep-alive") { fail invalid(at, "unsupported web seed connection") }
+                    connection = true
+                }
+                "transfer-encoding" | "trailer" | "upgrade" | "location" => fail invalid(at, "unsupported web seed header")
+                _ => {}
+            }
+        }
+        at += line.len() + 2
+    }
+    if !sized || (!whole && !ranged) { fail invalid(0, "missing web seed range or length") }
+}

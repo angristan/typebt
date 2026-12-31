@@ -192,7 +192,9 @@ th[aria-sort]{color:var(--ink)}
 .piece-meta{justify-content:space-between;color:var(--muted)}
 .files p{font-size:var(--sm);margin-top:12px}
 .tracker dl,.shortcuts{display:grid;grid-template-columns:max-content 1fr;gap:10px 22px;font-size:var(--sm)}
-.tracker .pex-heading{margin-top:20px}
+.tracker h3:not(:first-child){margin-top:18px}
+.tracker dl{margin-top:13px}
+.tracker p+p{font-size:var(--sm);margin-top:3px;color:var(--muted)}
 .tracker dt,.shortcuts dt{color:var(--muted)}
 .tracker dd{overflow-wrap:anywhere}
 .subtable td{padding-block:7px;border-bottom:1px solid var(--line);vertical-align:top}

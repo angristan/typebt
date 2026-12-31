@@ -14,6 +14,8 @@ priv struct Search {
     left: u64 = 0
 }
 
+// Empty offered denotes an HTTP mirror with the complete file set. Peer
+// assignment screens out absent availability before calling this function.
 priv fn scan(mut s: Search, offered: [u8], verified: [u8], reserved: [u8],
     count: u64, origin: u64, epoch: u64) -> Option<u64> {
     if s.epoch != epoch {
@@ -29,12 +31,14 @@ priv fn scan(mut s: Search, offered: [u8], verified: [u8], reserved: [u8],
         let step = std.num.min(width, 8 - skip)
         if skip == 0 && width >= 64 {
             let busy = std.bytes.load_u64_be(verified, pos) | std.bytes.load_u64_be(reserved, pos)
-            let word = std.bytes.load_u64_be(offered, pos) & (std.u64.MAX ^ busy)
+            let offered_word = if offered.is_empty() { std.u64.MAX } else { std.bytes.load_u64_be(offered, pos) }
+            let word = offered_word & (std.u64.MAX ^ busy)
             if word != 0 { return .Some(s.at + word.leading_zeros()) }
             step = 64
         } else {
             let mask = (255 >> skip).to_u8()
-            let bits = offered[pos] & mask & (255 ^ (verified[pos] | reserved[pos]))
+            let offered_byte = if offered.is_empty() { 255 } else { offered[pos] }
+            let bits = offered_byte & mask & (255 ^ (verified[pos] | reserved[pos]))
             let first = bits.leading_zeros().to_u64()
             if first < skip + step { return .Some(pos * 8 + first) }
         }
@@ -131,6 +135,7 @@ priv fn yield_partial(e: Engine, i: u64, job: u64, now: u64) -> bool {
     if permitted(owner, index) || !owner.pending.is_empty() || now - owner.progress < 2 * SECOND {
         return false
     }
+    if e.web.blocked.is_some() && e.pool.waiter.is_none() { return true }
     for p in e.peers {
         if p.phase != .Ready || p.token == e.peers[i].token { continue }
         let .Some(other) = p.job else { continue }
@@ -147,9 +152,16 @@ priv fn yield_partial(e: Engine, i: u64, job: u64, now: u64) -> bool {
 // to the writer that just finished can starve all other large downloads.
 priv fn schedule_downloads(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll } {
     e.pool.repick = false
+    // Preserve the first waiter across transports. After a prior peer gets
+    // one admission, give the blocked HTTP job its turn before refilling.
+    if e.pool.waiter.is_none() && e.web.blocked is .Some(job) {
+        e.web.blocked = .None
+        web_attempt(mut e, job, now)
+        if e.web.blocked.is_some() { return }
+    }
     e.pool.waiter = .None
     let start = e.pick_cursor
-    let budget = ASSIGNMENTS
+    let budget = if e.web.blocked.is_some() { 1 } else { ASSIGNMENTS }
     for offset in 0..e.peers.len() {
         let i = (start + offset) % e.peers.len()
         if e.peers[i].phase != .Ready { continue }
@@ -178,4 +190,6 @@ priv fn schedule_downloads(mut e: Engine, now: u64) needs { std.sys.Net, std.sys
             }
         }
     }
+    // The older peer may have lost eligibility while waiting.
+    if e.web.blocked.is_some() { e.pool.repick = true }
 }

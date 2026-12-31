@@ -34,7 +34,7 @@ def until(condition, timeout=4):
     raise TimeoutError("daemon did not reach expected state")
 
 
-class Daemon(unittest.TestCase):
+class DaemonHarness(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -124,6 +124,8 @@ class Daemon(unittest.TestCase):
         self.assertEqual(result.returncode, status, result.stderr[:250])
         return result.stdout
 
+
+class Daemon(DaemonHarness):
     def test_authentication_scope_origin_and_token_files(self):
         with self.server():
             self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o700)
@@ -1008,8 +1010,10 @@ class Daemon(unittest.TestCase):
                 self.assertEqual(row["seed_read_bytes"], len(self.f.pieces[0]))
                 self.assertEqual(row["uploaded"], 49152)
                 self.assertEqual(row["peer_list"][0]["uploaded"], 49152)
-                rates = until(lambda: (r if (r := self.transfer())["up_rate"] > 0 else None))
-                self.assertGreater(rates["peer_list"][0]["up_rate"], 0)
+                # The connection and torrent have different sample start
+                # times. Their first full second can fall on adjacent ticks.
+                until(lambda: self.transfer()["up_rate"] > 0)
+                until(lambda: self.transfer()["peer_list"][0]["up_rate"] > 0)
                 self.action("pause")
                 self.assertEqual(sock.recv(1), b"")
             self.assertEqual(self.transfer("paused")["peers"], 0)

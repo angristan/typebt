@@ -176,7 +176,37 @@ test('real daemon: operator lifecycle, file pagination, viewer and preserved sou
   await $('#remove').click();
   await $('#confirm').click();
   await page.getByText('No transfers yet').waitFor();
-  assert.deepEqual(posts,['transfers','pause','resume','recheck','remove']);
+  await page.setViewportSize({width:1280,height:800});
+  const payload=Buffer.alloc(16384+37,73);
+  const served=[];
+  const mirror=require('node:http').createServer((req,res)=>{
+    served.push([req.method,req.url,req.headers.range]);
+    res.writeHead(206,{'Content-Range':`bytes 0-${payload.length-1}/${payload.length}`,'Content-Length':payload.length});
+    res.end(payload);
+  });
+  await new Promise((resolve,reject)=>mirror.once('error',reject).listen(0,'127.0.0.1',resolve));
+  try{
+    const name='Moon sample';
+    const info={name,length:payload.length,'piece length':32768,pieces:createHash('sha1').update(payload).digest()};
+    const endpoint=`http://127.0.0.1:${mirror.address().port}/sample`;
+    fs.writeFileSync(`${root}/sample.torrent`,encode({info,'url-list':endpoint}));
+    await $('#add').click();
+    await $('[name=metadata]').fill(`${root}/sample.torrent`);
+    await $('[name=root]').fill(root);
+    await $('[name=mode]').selectOption('download');
+    await $('[name=web_seed]').check();
+    await $('#import .primary').click();
+    await confirmed('Torrent added');
+    await $('#rows .status.seed').waitFor();
+    await $('#rows button').click();
+    await $('#tab2').click();
+    await page.getByText(/Download complete ·/).waitFor();
+    assert.deepEqual(served,[['GET','/sample',`bytes=0-${payload.length-1}`]]);
+    assert.ok(fs.readFileSync(`${root}/${name}`).equals(payload));
+    assert.ok(!(await $('#panel').innerText()).includes(endpoint));
+    await capture('web-seed');
+  }finally{await new Promise(resolve=>mirror.close(resolve))}
+  assert.deepEqual(posts,['transfers','pause','resume','recheck','remove','transfers']);
   assert.equal(issues,0);
   source.verify();
 });

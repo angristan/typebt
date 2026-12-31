@@ -6,6 +6,7 @@ pub fn Engine.suspend(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Po
     if index >= e.jobs.len() { return }
     work_cancel(mut e.work, index)
     drop_job_peers(mut e, index)
+    cancel_web(mut e, index)
     forget(mut e.pool, e.jobs[index].generation)
     e.jobs[index].meta.release_hashes()
     e.jobs[index].state = .Paused
@@ -36,6 +37,7 @@ pub fn Engine.recheck(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Po
     e.jobs[index].verified_bytes = 0
     e.jobs[index].verified_pieces = 0
     e.jobs[index].state = .Checking
+    if e.jobs[index].web.phase == .Waiting { web_wake(mut e.web, index) }
     work_schedule(mut e.work, index)
 }
 
@@ -52,6 +54,7 @@ pub fn Engine.remove(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Pol
     if index < e.jobs.len() {
         index_job(mut e.by_id, e.jobs[index].meta, index)
         work_relocate(mut e.work, e.jobs.len(), index)
+        web_relocate(mut e.web, e.jobs.len(), index)
     }
     // swap_remove moved the old final job into this slot. A peer registered
     // before the move must keep its original transfer and buffer owner.

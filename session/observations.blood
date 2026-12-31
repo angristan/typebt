@@ -72,6 +72,14 @@ pub fn Job.reason(j: Job, a: Activity) -> str {
         .Downloading | .Seeding => {}
     }
     if !j.active() { return "Waiting for the private tracker before connecting." }
+    if j.state == .Downloading {
+        if j.ready_to_publish() { return "Verifying the complete download before publication." }
+        if j.web.phase == .Fetching { return "Fetching a byte range from an HTTP web seed." }
+        if j.web.pending > 0 { return "Verifying pieces from an HTTP web seed." }
+        if a.peers.is_empty() && j.web.phase == .Exhausted { return "All web seeds failed verification. Waiting for another source." }
+        if a.peers.is_empty() && j.web.phase == .Backoff { return "No web seed answered successfully. Waiting to retry." }
+        if a.peers.is_empty() && j.web.phase == .Waiting { return "Waiting for a web seed download slot." }
+    }
     if a.peers.is_empty() {
         if a.connecting > 0 { return "Waiting for a peer handshake." }
         if j.tracker_failure > 0 && !j.authorized { return "Tracker unavailable. Peer demand is unknown." }
@@ -104,6 +112,9 @@ priv struct Totals {
     hashes_failed: u64 = 0
     announces: u64 = 0
     tracker_errors: u64 = 0
+    web_requests: u64 = 0
+    web_failures: u64 = 0
+    web_received: u64 = 0
     pex_received: u64 = 0
     pex_sent: u64 = 0
     pex_dials: u64 = 0
@@ -122,6 +133,9 @@ priv fn tally(mut t: Totals, j: Job) {
     t.hashes_failed += j.hash_failures
     t.announces += j.tracker_success
     t.tracker_errors += j.tracker_failure
+    t.web_requests += j.web.requests
+    t.web_failures += j.web.failures
+    t.web_received += j.web.received
     t.pex_received += j.pex_received
     t.pex_sent += j.pex_sent
     t.pex_dials += j.pex_dials
@@ -212,6 +226,10 @@ pub fn Engine.metrics(e: Engine) -> std.bytes.Bytes {
     metric(mut out, "corrupt_pieces_total", "counter", "Received pieces rejected by verification.", totals.hashes_failed)
     metric(mut out, "metadata_read_bytes_total", "counter", "Metainfo bytes read for authenticated hash pages and metadata exchange.", totals.metadata_read)
     metric(mut out, "metadata_budget_used_bytes", "gauge", "Estimated retained metadata charged to the session.", e.metadata_bytes)
+    metric(mut out, "web_seed_ranges", "gauge", "Active HTTP web seed batches.", e.ranges.len())
+    metric(mut out, "web_seed_requests_total", "counter", "HTTP range attempts including failed connections.", totals.web_requests)
+    metric(mut out, "web_seed_failures_total", "counter", "Failed HTTP ranges or corrupt mirror batches.", totals.web_failures)
+    metric(mut out, "web_seed_bytes_total", "counter", "HTTP payload received before verification, excluding headers and padding.", totals.web_received)
     metric(mut out, "pex_received_total", "counter", "Peer exchange messages accepted after negotiation and rate limiting.", totals.pex_received)
     metric(mut out, "pex_sent_total", "counter", "Peer exchange updates started on a local transport.", totals.pex_sent)
     metric(mut out, "pex_dials_total", "counter", "Connection attempts using peer exchange contacts.", totals.pex_dials)

@@ -193,7 +193,10 @@ pub fn Engine.completed(mut e: Engine, i: u64) needs { std.sys.Net, std.sys.Poll
     e.next_tracker = 0
 }
 
-pub fn Engine.wake_trackers(mut e: Engine) { e.next_tracker = 0 }
+pub fn Engine.wake_trackers(mut e: Engine) {
+    e.next_tracker = 0
+    e.web.due = 0
+}
 
 priv fn schedule_trackers(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let end = e.exchanges.len()
@@ -239,6 +242,7 @@ pub fn Engine.drain(mut e: Engine, timeout_ns: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs }
     fails { std.sys.IoError } {
     e.shutting_down = true
+    while !e.ranges.is_empty() { web_abort(mut e, 0, false, 0) }
     std.sys.Poll.deregister_fd(mut e.poll, e.listener.borrow())?
     let pos = e.exchanges.len()
     while pos > 0 {

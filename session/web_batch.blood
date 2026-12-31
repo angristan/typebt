@@ -1,0 +1,213 @@
+namespace session
+
+// BEP 19 requests use file ranges, while ownership and verification use
+// pieces. Join short adjacent pieces when possible, but never span a v2
+// alignment gap or borrow somebody else's reservation.
+priv const WEB_BATCH_BYTES: u64 = 1024 * 1024
+priv const WEB_BATCH_PIECES: u64 = 8
+
+@derive(Copy, Eq)
+pub enum WebPhase { Off, Waiting, Fetching, Verifying, Backoff, Exhausted, Complete }
+
+pub struct WebDownload {
+    pub phase: WebPhase = .Off
+    pub mirrors: u64 = 0
+    pub requests: u64 = 0
+    pub failures: u64 = 0
+    pub received: u64 = 0
+    priv mirror: u64 = 0
+    priv bad: u64 = 0
+    priv tried: u64 = 0
+    priv extent_first: u64 = 0
+    priv extent_pieces: u64 = 0
+    priv single_until: u64 = 0
+    priv due: u64 = 0
+    priv pending: u64 = 0
+    priv search: Search = Search {}
+}
+
+pub fn WebPhase.label(phase: WebPhase) -> str {
+    match phase {
+        .Off => "Off"
+        .Complete => "Download complete"
+        .Waiting => "Waiting for a range"
+        .Fetching => "Fetching a range"
+        .Verifying => "Verifying pieces"
+        .Backoff => "Waiting to retry"
+        .Exhausted => "All mirrors failed verification"
+    }
+}
+
+pub fn Job.use_web_seed(mut j: Job) fails { std.sys.IoError } {
+    if j.mode != .Download || j.meta.private_torrent || j.meta.web_seeds.is_empty() {
+        fail std.sys.io(.Denied, "web seeds require a public download with a usable loopback HTTP URL")
+    }
+    j.web.phase = .Waiting
+    j.web.mirrors = j.meta.web_seeds.len()
+}
+
+/// An HTTP-only CLI can still have an inbound peer. Its last piece stays
+/// with storage after the socket closes, and can complete the download.
+pub fn Engine.web_stalled(e: Engine, index: u64) -> bool {
+    if index >= e.jobs.len() { return false }
+    let j = e.jobs[index]
+    if j.state != .Downloading || j.ready_to_publish() ||
+        (j.web.phase != .Backoff && j.web.phase != .Exhausted) { return false }
+    for p in e.peers { if p.job == .Some(index) && p.phase != .Closing { return false } }
+    for write in e.pool.writes { if write.key >> 32 == j.generation { return false } }
+    true
+}
+
+priv fn reset_web(mut w: WebDownload) {
+    if w.phase == .Off || w.phase == .Complete { return }
+    w = WebDownload { phase: .Waiting, mirrors: w.mirrors, requests: w.requests, failures: w.failures, received: w.received }
+}
+
+priv fn web_failed(mut w: WebDownload, count: u64, now: u64, corrupt: bool) {
+    w.failures += 1
+    if corrupt { w.bad = w.bad | (1 << w.mirror) }
+    w.search = Search {}
+    w.tried = w.tried | (1 << w.mirror)
+    for _ in 0..count {
+        w.mirror = (w.mirror + 1) % count
+        if w.bad & (1 << w.mirror) != 0 { continue }
+        if w.tried & (1 << w.mirror) != 0 {
+            w.tried = 0
+            // A server can reject a combined range yet have one of its
+            // pieces. Try each piece separately before declaring failure.
+            if w.extent_pieces > 1 {
+                w.single_until = w.extent_first + w.extent_pieces
+                w.due = now
+                w.phase = .Waiting
+            } else {
+                // Retry a whole-file response on the next cycle, too.
+                w.single_until = 0
+                w.due = now + 15 * SECOND
+                w.phase = .Backoff
+            }
+        } else {
+            w.due = now
+            w.phase = .Waiting
+        }
+        return
+    }
+    w.phase = .Exhausted
+}
+
+priv fn web_verified(mut j: Job, mirror: u64, ok: bool, now: u64) {
+    if j.web.pending == 0 { return }
+    j.web.pending -= 1
+    // Commit order is independent of piece order. Any verified sibling
+    // changes the remaining range, so mirrors that refused the old range
+    // get another turn. A corrupt mirror stays quarantined.
+    if ok {
+        j.web.tried = 0
+        if j.web.phase == .Backoff {
+            j.web.phase = .Waiting
+            j.web.due = now
+        }
+    }
+    // A batch can have several failed pieces. Quarantine that mirror once
+    // and finish independent verification of the remaining pieces.
+    if !ok && (j.web.bad & (1 << mirror)) == 0 {
+        web_failed(mut j.web, j.meta.web_seeds.len(), now, true)
+    }
+    if j.web.pending == 0 && j.web.phase == .Verifying {
+        j.web.phase = .Waiting
+        j.web.tried = 0
+    }
+}
+
+priv struct WebBatch {
+    first: u64
+    width: u64
+    total: u64 = 0
+    filled: u64 = 0
+    pieces: Vec<std.bytes.Bytes> = []
+}
+
+priv enum WebAdmission { Skip, Searching, Full, Ready(WebBatch) }
+
+priv fn web_batch(mut j: Job, mut pool: Pool) -> WebAdmission {
+    let count = j.meta.piece_count()
+    let selected = scan(mut j.web.search, [], j.bitfield, j.reserved, count, j.next_piece, j.pick_epoch)
+    let .Some(first) = selected else { return if j.web.search.left > 0 { .Searching } else { .Skip } }
+    if pool.waiter.is_some() { return .Full }
+    let b = WebBatch { first, width: j.meta.piece_length }
+    // Crossing into another file always requires a second GET. Commit
+    // complete pieces from this file first so an unavailable neighbour
+    // cannot invalidate good work or force a mirror to supply both files.
+    let start = first * b.width
+    let .Some(span) = j.meta.span(start, 1) else { return .Skip }
+    let ceiling = std.num.min(WEB_BATCH_BYTES, j.meta.files[span.file].length - span.offset)
+    let limit = if first < j.web.single_until { 1 } else { WEB_BATCH_PIECES }
+    for i in first..std.num.min(count, first + limit) {
+        let size = j.meta.piece_size(i)
+        if bit(j.bitfield, i) || bit(j.reserved, i) || (i != first && b.total + size > ceiling) { break }
+        if !reserve_download(mut pool, size) { break }
+        set_bit(mut j.reserved, i, true)
+        b.pieces.push(std.bytes.Bytes.zeroed(size))
+        b.total += size
+        if size < b.width { break }
+    }
+    if b.pieces.is_empty() { return .Full }
+    // A peer may have reserved or finished the previous extent between
+    // attempts. Refusals apply only to the same start and length.
+    if j.web.extent_first != first || j.web.extent_pieces != b.pieces.len() {
+        j.web.tried = 0
+        j.web.extent_first = first
+        j.web.extent_pieces = b.pieces.len()
+    }
+    j.web.search = Search {}
+    j.next_piece = (first + b.pieces.len()) % count
+    j.web.phase = .Fetching
+    .Ready(move b)
+}
+
+priv fn abandon_batch(mut pool: Pool, mut j: Job, b: WebBatch) {
+    for n in 0..b.pieces.len() {
+        set_bit(mut j.reserved, b.first + n, false)
+        release_download(mut pool, b.pieces[n].len())
+    }
+    j.pick_epoch += 1
+}
+
+priv fn web_span(mut b: WebBatch, m: torrent.Meta) -> Option<torrent.Span> fails { std.sys.IoError } {
+    // Limit a work turn even on a long sequence of virtual files. Padding
+    // already contains zeros, and never needs an HTTP request.
+    for _ in 0..16 {
+        if b.filled == b.total { break }
+        let .Some(part) = m.span(b.first * b.width + b.filled, b.total - b.filled) else { fail web_error() }
+        if !m.files[part.file].padding { return .Some(part) }
+        b.filled += part.length
+    }
+    .None
+}
+
+priv fn web_copy(mut b: WebBatch, payload: [u8]) fails { std.sys.IoError } {
+    if payload.len() > b.total - b.filled { fail web_error() }
+    let pos: u64 = 0
+    while pos < payload.len() {
+        let part = b.filled / b.width
+        let offset = b.filled % b.width
+        let take = std.num.min(payload.len() - pos, b.pieces[part].len() - offset)
+        b.pieces[part].copy_from_slice(offset, payload, pos, take)
+        b.filled += take
+        pos += take
+    }
+}
+
+priv fn web_commit(mut pool: Pool, mut j: Job, move b: WebBatch) {
+    let source = Contributor.Web { mirror: j.web.mirror }
+    j.web.phase = .Verifying
+    let index = b.first
+    for piece in move b.pieces {
+        let size = piece.len()
+        if !enqueue_piece(mut pool, j, index, move piece, source) {
+            set_bit(mut j.reserved, index, false)
+            release_download(mut pool, size)
+            stop_error(mut j, "Cannot verify a web seed range")
+        } else { j.web.pending += 1 }
+        index += 1
+    }
+}

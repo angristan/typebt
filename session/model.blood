@@ -84,6 +84,7 @@ pub struct Job {
     pub pex_sent: u64 = 0
     pub pex_received: u64 = 0
     pub pex_dials: u64 = 0
+    pub web: WebDownload = WebDownload {}
     pub tracking: bool = false
     priv next_announce: u64 = 0
     priv tracker_attempts: u64 = 0

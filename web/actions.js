@@ -31,7 +31,7 @@ function renderInspector(){
   }
   update(panel,[
     t=>`<div class="activity">${reasonBody(t)}${activityChart(t)}</div>`,
-    peersBody,trackersBody,filesBody
+    peersBody,sourcesBody,filesBody
   ][view](t));
   bindHistory(t);
   sizeGrip();
@@ -191,16 +191,25 @@ function add(){
       <label>Local peer (optional)<input name="connect" placeholder="127.0.0.1:PORT or [::1]:PORT" spellcheck="false"></label>
       <label class="announce"><input name="announce" type="checkbox">Announce to loopback trackers</label>
       <label class="announce"><input name="pex" type="checkbox">Exchange peers with connected clients</label>
-      <p class="hint">Private torrents require trackers only. Leave the local peer blank and peer exchange off.</p>
+      <label class="announce" hidden><input name="web_seed" type="checkbox" disabled>Use HTTP web seeds from this torrent</label>
+      <p class="hint">Private torrent? Enable only tracker announces and leave the peer blank.</p>
       <p role="alert"></p>
       <div class="modal-end"><button type="button" class="control" data-close>Cancel</button><button class="primary" data-write>Add torrent</button></div>
     </form>`);
-  $('#import input').focus();
-  $('#import').onsubmit=e=>{
+  const form=$('#import');
+  const {metadata,mode,web_seed:mirror}=form.elements;
+  metadata.focus();
+  mode.onchange=()=>{
+    mirror.checked=false;
+    mirror.disabled=mirror.parentElement.hidden=mode.value!=='download';
+  };
+  metadata.oninput=()=>{mirror.checked=false};
+  form.onsubmit=e=>{
     e.preventDefault();
-    const body=Object.fromEntries(new FormData(e.target));
-    body.announce=e.target.elements.announce.checked;
-    body.pex=e.target.elements.pex.checked;
+    const body=Object.fromEntries(new FormData(form));
+    body.announce=form.elements.announce.checked;
+    body.pex=form.elements.pex.checked;
+    body.web_seed=!mirror.disabled&&mirror.checked;
     const port=/^(?:127\.0\.0\.1|\[::1\]):([1-9]\d{0,4})$/.exec(body.connect);
     if(body.connect&&(!port||Number(port[1])>65535)){
       $('#import [role=alert]').textContent='Use 127.0.0.1 or [::1] and a port from 1 to 65535.';

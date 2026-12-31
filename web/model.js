@@ -7,7 +7,7 @@ const states = new Map(Object.entries({
   downloading:'get', seeding:'seed', checking:'check', paused:'stop',
   queued:'queued', complete:'complete', error:'issue'
 }));
-const tabs = ['Activity','Peers','Trackers','Files'];
+const tabs = ['Activity','Peers','Sources','Files'];
 const columns = [['title','Name'],['size','Size'],['progress','Progress'],['state','Status'],['peers','Peers'],['down','Down'],['up','Up'],['ratio','Ratio']];
 const narrow = matchMedia('(max-width: 760px)');
 const drawer = matchMedia('(max-width: 1050px)');
@@ -58,6 +58,9 @@ function transfer(t){
     !['name','reason','tracker_status'].every(k=>typeof t[k]==='string')||
     typeof t.private_torrent!=='boolean'||(t.pex!==undefined&&typeof t.pex!=='boolean')||
     (t.pex&&(t.private_torrent||!integers(t,['pex_received','pex_sent','pex_dials'])))||
+    (t.web_seed!==undefined&&typeof t.web_seed!=='boolean')||
+    (t.web_seed&&(t.private_torrent||typeof t.web_seed_status!=='string'||
+      !integers(t,['web_seed_mirrors','web_seed_requests','web_seed_failures','web_seed_bytes'])))||
     !integers(t,['size','verified_bytes','verified_pieces','pieces','uploaded','downloaded',
       'up_rate','down_rate','peers','interested','pending','read_bytes','cache_hits',
       'cache_misses','listen_port','tracker_count','file_count','piece_length','requests','canceled',
@@ -121,9 +124,11 @@ function explain(t){
     case 'queued':return files('Transfer queued');
     case 'complete':return files('Transfer complete');
   }
+  if(t.state==='downloading'&&t.web_seed&&(!t.peers||t.web_seed_status==='Fetching a range'||t.web_seed_status==='Verifying pieces'))
+    return ['HTTP web seeds','Inspect sources',2];
   if(!t.peers){
     if(t.connecting)return peers('Connecting');
-    return [t.private_torrent?'Private tracker discovery':'Peer discovery','Inspect trackers',2];
+    return [t.private_torrent?'Private tracker discovery':'Peer discovery','Inspect sources',2];
   }
   if(t.state==='downloading'){
     if(t.down)return peers('Receiving data');

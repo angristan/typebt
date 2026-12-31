@@ -1,0 +1,124 @@
+namespace session
+
+priv const WEB_BASE: u64 = 1 << 61
+priv const WEB_LIMIT: u64 = 8
+priv const WEB_STALL: u64 = 4 * SECOND
+priv const WEB_DEADLINE: u64 = 60 * SECOND
+
+@derive(Copy, Eq)
+priv enum RangePhase { Idle, Connecting, Sending, Headers, Body }
+
+// At most one socket per active batch. Each request uses a fresh socket
+// and exact length framing. Never reuse a connection after untrusted data.
+priv linear struct WebPipe {
+    id: str
+    generation: u64
+    batch: WebBatch
+    fd: Option<std.os.Fd> = .None
+    token: u64 = 0
+    phase: RangePhase = .Idle
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    start: u64 = 0
+    length: u64 = 0
+    total: u64 = 0
+    left: u64 = 0
+    deadline: u64 = 0
+    progress: u64 = 0
+}
+
+priv fn web_error() -> std.sys.IoError { std.sys.io(.Invalid, "web seed range") }
+
+priv fn close_web(move p: WebPipe) needs { std.sys.Net } {
+    let WebPipe { fd, .. } = move p
+    if move fd is .Some(sock) { std.sys.Net.close_quiet(move sock) }
+}
+
+priv fn close_range(mut p: WebPipe, mut poll: std.sys.Poller, mut dropped: u64) needs { std.sys.Net, std.sys.Poll } {
+    let current = std.mem.replace(mut p.fd, .None)
+    if move current is .Some(fd) {
+        if (try std.sys.Poll.deregister_fd(mut poll, fd.borrow())).is_err() { dropped += 1 }
+        std.sys.Net.close_quiet(move fd)
+    }
+    p.rx.clear()
+    p.phase = .Idle
+}
+
+priv fn start_range(mut p: WebPipe, mut poll: std.sys.Poller, j: Job, span: torrent.Span, token: u64, now: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let seed = j.meta.web_seeds[j.web.mirror]
+    if !allowed_peer(seed.address) || j.meta.private_torrent { fail web_error() }
+    p.tx = torrent.webseed_request(seed, j.meta, span.file, span.offset, span.length) catch { _ => fail web_error() }
+    let start = std.sys.Net.connect_start(seed.address)?
+    let (fd, phase) = match move start {
+        .Connected { fd } => (move fd, RangePhase.Sending)
+        .InProgress { fd } => (move fd, RangePhase.Connecting)
+    }
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: token }, std.sys.Interest.of(.Writable))?
+    let prior = std.mem.replace(mut p.fd, .Some(move fd))
+    if move prior is .Some(old) { std.sys.Net.close_quiet(move old) }
+    p.token = token
+    p.sent = 0
+    p.phase = phase
+    p.start = span.offset
+    p.length = span.length
+    p.left = span.length
+    p.total = j.meta.files[span.file].length
+    p.deadline = now + WEB_DEADLINE
+    p.progress = now
+}
+
+priv fn read_range(mut p: WebPipe, previous: u64) fails { std.sys.IoError } {
+    let body: u64 = 0
+    if p.phase == .Headers {
+        let start = if previous >= 3 { previous - 3 } else { 0 }
+        let stop = std.bytes.find(p.rx, start, p.rx.len(), "\r\n\r\n")
+        if stop == p.rx.len() {
+            if stop > torrent.WEBSEED_HEAD_LIMIT + 3 { fail web_error() }
+            return
+        }
+        torrent.webseed_head(p.rx.view_range(0, stop), p.start, p.length, p.total) catch { _ => fail web_error() }
+        p.phase = .Body
+        body = stop + 4
+    }
+    if p.rx.len() - body > p.left { fail web_error() }
+    web_copy(mut p.batch, p.rx.view_range(body, p.rx.len()))?
+    p.left -= p.rx.len() - body
+    p.rx.clear()
+}
+
+priv fn range_io(mut p: WebPipe, mut poll: std.sys.Poller, mut dropped: u64, event: std.sys.PollEvent, now: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let .Some(fd) = p.fd else { fail web_error() }
+    if event.error || (event.hangup && !event.readable) { fail web_error() }
+    if p.phase == .Connecting {
+        std.sys.Net.connect_finish(fd)?
+        p.phase = .Sending
+    }
+    if p.phase == .Sending {
+        let n = std.sys.Net.send_from(fd, p.tx, p.sent) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return
+            err => fail err
+        }
+        if n == 0 { fail web_error() }
+        p.sent += n
+        if p.sent == p.tx.len() {
+            p.phase = .Headers
+            std.sys.Poll.modify_fd(mut poll, fd.borrow(), std.sys.Token { raw: p.token }, interests(false))?
+        }
+        p.progress = now
+        return
+    }
+    let limit = if p.phase == .Headers { torrent.WEBSEED_HEAD_LIMIT + 4 - p.rx.len() } else { READ_QUANTUM }
+    let n = std.sys.Net.recv_upto(fd, mut p.rx, limit) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return
+        err => fail err
+    }
+    if n == 0 { fail web_error() }
+    let previous = p.rx.len() - n
+    read_range(mut p, previous)?
+    p.progress = now
+    if p.left == 0 { close_range(mut p, mut poll, mut dropped) }
+}

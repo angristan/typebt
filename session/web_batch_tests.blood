@@ -1,0 +1,46 @@
+namespace session
+
+priv fn mirror_fixture() -> Job fails { torrent.Error } {
+    let source = "d4:infod6:lengthi12e4:name1:x12:piece lengthi4e6:pieces60:${std.text.repeat("x", 60)}ee"
+    Job {
+        id: "local", generation: 1, cost: 0, root: "/", meta: torrent.inspect(source)?,
+        mode: .Download, state: .Downloading, peer_id: [0; 20], rates: Rates { sampled: 1 },
+        bitfield: [0], reserved: [0], web: WebDownload { mirrors: 1, phase: .Waiting }
+    }
+}
+
+test "a failed one-piece fallback backs off and retries a whole-file request" {
+    let j = mirror_fixture()?
+    let pool = Pool {}
+    let assert .Ready(full) = web_batch(mut j, mut pool)
+    assert full.total == 12 && full.pieces.len() == 3
+    abandon_batch(mut pool, mut j, full)
+    j.next_piece = full.first
+    web_failed(mut j.web, 1, 10, false)
+    assert j.web.phase == .Waiting && j.web.due == 10
+    let assert .Ready(short) = web_batch(mut j, mut pool)
+    assert short.pieces.len() == 1
+    abandon_batch(mut pool, mut j, short)
+    j.next_piece = short.first
+    web_failed(mut j.web, 1, 20, false)
+    assert j.web.phase == .Backoff && j.web.due == 20 + 15 * SECOND
+    let assert .Ready(retry) = web_batch(mut j, mut pool)
+    assert retry.first == 0 && retry.total == 12
+    abandon_batch(mut pool, mut j, retry)
+    assert pool.reserved == 0 && pool.slots == 0
+}
+
+test "a web seed remains quarantined when a combined request falls back to one piece" {
+    let w = WebDownload { mirrors: 3, extent_pieces: 2, phase: .Verifying }
+    web_failed(mut w, 3, 10, true)
+    assert w.mirror == 1 && w.bad == 1
+    web_failed(mut w, 3, 12, false)
+    assert w.mirror == 2 && w.bad == 1
+    web_failed(mut w, 3, 14, false)
+    assert w.phase == .Waiting && w.mirror == 1 && w.bad == 1
+    w.extent_pieces = 1
+    web_failed(mut w, 3, 16, true)
+    assert w.mirror == 2 && w.bad == 3
+    web_failed(mut w, 3, 18, true)
+    assert w.phase == .Exhausted && w.bad == 7
+}

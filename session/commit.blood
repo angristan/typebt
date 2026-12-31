@@ -7,20 +7,29 @@ priv struct Commit {
     id: str
     key: u64
     size: u64
-    token: u64
-    mixed: bool
+    source: Contributor
     cursor: storage.PieceWrite
 }
 
-priv fn queue_write(mut c: ChannelState, j: Job, mut pool: Pool, index: u64) fails { std.sys.IoError } {
-    let size = c.fetch.bytes.len()
-    let bytes = std.mem.replace(mut c.fetch.bytes, std.bytes.Bytes.new())
-    let .Some(cursor) = storage.PieceWrite.begin(j.meta, index, move bytes) else {
-        fail protocol_error()
-    }
+@derive(Copy, Eq)
+priv enum Contributor {
+    Peer { token: u64, mixed: bool }
+    Web { mirror: u64 }
+}
+
+priv fn enqueue_piece(mut pool: Pool, j: Job, index: u64, move bytes: std.bytes.Bytes, source: Contributor) -> bool {
+    let size = bytes.len()
+    let .Some(cursor) = storage.PieceWrite.begin(j.meta, index, move bytes) else { return false }
     pool.writes.push(Commit {
-        id: j.id.clone(), key: cache_key(j, index), size, token: c.token, mixed: c.fetch.mixed, cursor: move cursor
+        id: j.id.clone(), key: cache_key(j, index), size, source, cursor: move cursor
     })
+    true
+}
+
+priv fn queue_write(mut c: ChannelState, j: Job, mut pool: Pool, index: u64) fails { std.sys.IoError } {
+    let bytes = std.mem.replace(mut c.fetch.bytes, std.bytes.Bytes.new())
+    let source = Contributor.Peer { token: c.token, mixed: c.fetch.mixed }
+    if !enqueue_piece(mut pool, j, index, move bytes, source) { fail protocol_error() }
     c.fetch.index = .None
     c.fetch.writing = true
     c.fetch.requested = 0
@@ -60,9 +69,20 @@ priv fn advance_write(mut e: Engine)
     } else {
         e.jobs[job].pick_epoch += 1
         e.jobs[job].hash_failures += 1
+    }
+    if item.source is .Web { mirror } {
+        if step == .Rejected && e.jobs[job].web.phase == .Verifying { e.jobs[job].next_piece = index }
+        web_verified(mut e.jobs[job], mirror, step == .Committed, e.event_time)
+        if e.jobs[job].web.pending == 0 && !e.jobs[job].ready_to_publish() {
+            web_wake(mut e.web, job)
+        }
+        return
+    }
+    let .Peer { token, mixed } = item.source else { return }
+    if step == .Rejected {
         // A bad piece assembled from two peers cannot be attributed to
         // either peer. Require single-source retries before penalizing one.
-        if item.mixed {
+        if mixed {
             e.jobs[job].single_source = true
         } else {
             e.jobs[job].rejected += 1
@@ -70,8 +90,8 @@ priv fn advance_write(mut e: Engine)
         }
     }
     for i in 0..e.peers.len() {
-        if e.peers[i].token != item.token { continue }
-        if step == .Rejected && !item.mixed {
+        if e.peers[i].token != token { continue }
+        if step == .Rejected && !mixed {
             disconnect(mut e, i)
             return
         }

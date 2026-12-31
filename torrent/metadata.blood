@@ -30,6 +30,7 @@ pub struct Meta {
     pub multi: bool
     pub private_torrent: bool
     pub tiers: Vec<Vec<str>>
+    pub web_seeds: Vec<WebSeed> = []
     priv metadata_digests: Vec<[u8; 32]> = []
     priv hashes: Vec<u8>
     priv hash_offset: u64
@@ -45,6 +46,7 @@ pub fn Meta.resident_cost(m: Meta) -> u64 {
     let bytes = 512 + 2 * m.name.len() + m.hashes.len() + (m.pages.len() + m.metadata_digests.len()) * 64 + 2 * ((m.piece_count() + 7) / 8)
     if m.v2 is .Some(layout) { bytes += layout.view().resident_cost() }
     for f in m.files { bytes += 128 + 2 * f.path.len() }
+    for seed in m.web_seeds { bytes += webseed_cost(seed) }
     for tier in m.tiers {
         bytes += 80
         for url in tier { bytes += 80 + 2 * url.len() }
@@ -207,7 +209,7 @@ priv fn tracker_tiers(tree: Index, src: [u8]) -> Vec<Vec<str>> fails { Error } {
     tiers
 }
 
-priv fn metainfo_v2(tree: Index, src: [u8]) -> Meta fails { Error } {
+priv fn metainfo_v2(tree: Index, src: [u8], options: InspectOptions) -> Meta fails { Error } {
     let v = parse_v2(tree, src)?
     let count = v.layout.count
     let offset = v.v1_offset
@@ -220,22 +222,33 @@ priv fn metainfo_v2(tree: Index, src: [u8]) -> Meta fails { Error } {
         layout_hash: v.info_hash, piece_length: v.layout.piece_length, total: v.layout.total,
         address_size: v.layout.address_size,
         files: move v.files, multi: v.multi, private_torrent: v.private_torrent, tiers: move v.tiers,
+        web_seeds: if options.web_seeds { webseed_list(tree, src, v.multi, v.private_torrent)? } else { [] },
         hashes: move hashes, hash_offset: offset, hash_count: count,
         metadata_digests: metadata_digests(src[v.info_start..v.info_end], v.private_torrent),
         format: if v.hybrid { Format.Hybrid } else { Format.V2 }, v2: .Some(Box.new(move v.layout))
     }
 }
 
+@derive(Copy)
+pub struct InspectOptions {
+    /// Retain the bounded list only for diagnostics or an opted-in download.
+    pub web_seeds: bool = false
+}
+
+pub fn inspect(src: [u8]) -> Meta fails { Error } {
+    inspect_with(src, InspectOptions {})?
+}
+
 /// Hash the exact original info byte range. Unknown extensions are still
 /// checked for canonical bencoding. A hybrid must pass both layout checks.
-pub fn inspect(src: [u8]) -> Meta fails { Error } {
+pub fn inspect_with(src: [u8], options: InspectOptions) -> Meta fails { Error } {
     let tree = parse(src)?
     let info = require_key(tree, src, 0, "info")?
     let dict = expect(tree, info, .Dict)?
     let start = dict.start.to_u64()
     let end = dict.end.to_u64()
     if lookup(tree, src, info, "meta version")?.is_some() || lookup(tree, src, info, "file tree")?.is_some() {
-        return metainfo_v2(tree, src)?
+        return metainfo_v2(tree, src, options)?
     }
     let name = component(tree, src, require_key(tree, src, info, "name")?)?
     let piece_length = unsigned(tree, src, require_key(tree, src, info, "piece length")?)?
@@ -256,6 +269,7 @@ pub fn inspect(src: [u8]) -> Meta fails { Error } {
         name: move name, info_hash: std.crypto.sha1(src[start..end]), info_start: start, info_end: end,
         layout_hash: std.crypto.sha256(src[start..end]), piece_length, total, address_size: total, files: move files,
         multi, private_torrent, tiers: move tiers, hashes: hashes.to_vec(),
+        web_seeds: if options.web_seeds { webseed_list(tree, src, multi, private_torrent)? } else { [] },
         metadata_digests: metadata_digests(src[start..end], private_torrent),
         hash_offset: tree.tokens[pieces].payload.to_u64(), hash_count: hashes.len() / 20
     }

@@ -1,13 +1,13 @@
 namespace typebt
 
-priv const USAGE: str = "Usage: typebt inspect META [--json]\n       typebt magnet URI|- --connect IP:PORT  (loopback; use - for private input)\n       typebt verify META ROOT [--checkpoint DIR [--trust-stat]] [--limit-pieces N] [--json]\n       typebt seed|download META ROOT [--listen IP:PORT] [--connect IP:PORT] [--announce] [--pex] [--utp]\n       typebt status|metrics --state DIR [--viewer] [--json]\n       typebt add META ROOT --state DIR [--download] [--connect IP:PORT] [--announce] [--pex]\n       typebt pause|resume|recheck|remove HASH --state DIR\n"
+priv const USAGE: str = "Usage: typebt inspect META [--json]\n       typebt magnet URI|- --connect IP:PORT  (loopback; use - for private input)\n       typebt verify META ROOT [--checkpoint DIR [--trust-stat]] [--limit-pieces N] [--json]\n       typebt seed|download META ROOT [--listen IP:PORT] [--connect IP:PORT] [--announce] [--pex] [--web-seed] [--utp]\n       typebt status|metrics --state DIR [--viewer] [--json]\n       typebt add META ROOT --state DIR [--download] [--connect IP:PORT] [--announce] [--pex] [--web-seed]\n       typebt pause|resume|recheck|remove HASH --state DIR\n"
 
 @derive(Copy)
 priv struct Usage {}
 
-priv fn load(path: str) -> torrent.Meta needs { std.sys.Fs } fails { std.sys.IoError, torrent.Error } {
+priv fn load(path: str, web_seeds: bool) -> torrent.Meta needs { std.sys.Fs } fails { std.sys.IoError, torrent.Error } {
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, torrent.META_LIMIT)?
-    torrent.inspect(bytes)?
+    torrent.inspect_with(bytes, torrent.InspectOptions { web_seeds })?
 }
 
 priv fn describe(meta: torrent.Meta, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -25,6 +25,7 @@ priv fn describe(meta: torrent.Meta, json: bool) needs { std.sys.Stdio } fails {
         if meta.format == .V2 { out.push_str(",\"address_bytes\":${meta.address_size}") }
         out.push_str(",\"total_bytes\":${meta.total},\"piece_length\":${meta.piece_length},\"pieces\":$pieces")
         out.push_str(",\"last_piece_length\":$last,\"multi\":${meta.multi},\"private\":${meta.private_torrent}")
+        out.push_str(",\"web_seed_mirrors\":${meta.web_seeds.len()}")
         out.push_str(",\"tracker_tiers\":${meta.tiers.len()},\"trackers\":${meta.tracker_count()},\"files\":[")
         for i in 0..meta.files.len() {
             if i > 0 { out.push_byte(',') }
@@ -44,6 +45,7 @@ priv fn describe(meta: torrent.Meta, json: bool) needs { std.sys.Stdio } fails {
         std.sys.Stdio.write_out("Pieces     $pieces × ${meta.piece_length} bytes (last: $last)\n")?
     }
     std.sys.Stdio.write_out("Trackers   ${meta.tracker_count()} in ${meta.tiers.len()} tiers\n")?
+    if !meta.web_seeds.is_empty() { std.sys.Stdio.write_out("Web seeds  ${meta.web_seeds.len()} eligible HTTP mirrors\n")? }
     for entry in meta.files {
         let tag = if entry.padding { " (padding)" } else { "" }
         std.sys.Stdio.write_out("  ${entry.length}\t${entry.path}$tag\n")?
@@ -63,7 +65,7 @@ priv fn run(args: [str]) -> u8
         "verify" => return verify(args)?
         "inspect" => {
             if args.len() != 2 && !(args.len() == 3 && args[2] == "--json") { fail Usage {} }
-            let meta = load(args[1])?
+            let meta = load(args[1], true)?
             describe(meta, args.len() == 3)?
         }
         _ => fail Usage {}

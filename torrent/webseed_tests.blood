@@ -1,0 +1,102 @@
+namespace torrent
+
+test "web seed requires a canonical numeric HTTP loopback authority and escaped target" {
+    assert webseed("http://127.0.0.1")?.address == std.sys.SocketAddr.localhost(80)
+    assert webseed("http://[::1]:65535/pub/")?.address == std.sys.SocketAddr.localhost_v6(65535)
+    let bad: Vec<str> = [
+        "https://127.0.0.1:80/", "http://localhost/", "http://127.1/", "http://127.0.0.2/",
+        "http://[::ffff:127.0.0.1]/", "http://::1/", "http://user@127.0.0.1/", "http://127.0.0.1@host/",
+        "http://127.0.0.1:0/", "http://[::1]:65536/", "http://127.0.0.1:080/", "http://127.0.0.1:/",
+        "http://127.0.0.1//host", "http://127.0.0.1/a#frag", "http://127.0.0.1/a b",
+        "http://127.0.0.1/x\\y", "http://127.0.0.1/%", "http://[::1]/?x=%fg",
+        "http://[::1]/?x=secret\r\nHost: x", "http://[::1]/${std.text.repeat("x", 4096)}"
+    ]
+    for url in bad { assert (try webseed(url)).is_err() }
+}
+
+test "web seed single-file directory and direct URL differ only in the target" {
+    let m = inspect("d4:infod6:lengthi7e4:name6:a b%?#12:piece lengthi7e6:pieces20:abcdefghijklmnopqrstee")?
+    let root = webseed("http://127.0.0.1:8080/a%20b/?key=a+b%26")?
+    let request = webseed_request(root, m, 0, 2, 5)?
+    assert std.bytes.eq(request, "GET /a%20b/a%20b%25%3F%23?key=a+b%26 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nRange: bytes=2-6\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
+    let direct = webseed("http://[::1]/alt%2Fname?token=/")?
+    assert webseed_request(direct, m, 0, 0, 7)?.to_str()?.starts_with("GET /alt%2Fname?token=/ HTTP/1.1\r\nHost: [::1]:80\r\nRange: bytes=0-6\r\n")
+    assert (try webseed_request(root, m, 1, 0, 1)).is_err()
+    assert (try webseed_request(root, m, 0, 1, 0)).is_err()
+    assert (try webseed_request(root, m, 0, 1, 7)).is_err()
+    assert (try webseed_request(root, m, 0, std.u64.MAX, 2)).is_err()
+    assert (try webseed_request(root, m, 0, 2, std.u64.MAX)).is_err()
+}
+
+test "web seed nested files use escaped components and local offsets and skip padding" {
+    let files = "d4:attr1:p6:lengthi2e4:pathl3:padeed6:lengthi5e4:pathl3:é+4:f%20ee"
+    let m = inspect("d4:infod5:filesl${files}e4:name3:X Y12:piece lengthi7e6:pieces20:abcdefghijklmnopqrstee")?
+    let root = webseed("http://[::1]:9876/pub/")?
+    let request = webseed_request(root, m, 1, 1, 3)?
+    assert std.bytes.eq(request, "GET /pub/X%20Y/%C3%A9%2B/f%2520 HTTP/1.1\r\nHost: [::1]:9876\r\nRange: bytes=1-3\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
+    assert (try webseed_request(root, m, 0, 0, 1)).is_err()
+    let direct = webseed("http://127.0.0.1/pub")?
+    assert (try webseed_request(direct, m, 1, 0, 1)).is_err()
+}
+
+test "web seed accepts exact partial and full representations" {
+    webseed_head("HTTP/1.1 206 Partial Content\r\ncontent-range: Bytes 2-6/7\r\nContent-Length:\t5 \r\nContent-Encoding: IDENTITY\r\nContent-Type: text/plain; charset=utf-8", 2, 5, 7)?
+    webseed_head("HTTP/1.0 206 OK\r\nContent-Length: 1\r\nContent-Range: bytes 4294967296-4294967296/4294967297", 4294967296, 1, 4294967297)?
+    let whole = "HTTP/1.0 200 OK\r\nContent-Length: 7"
+    webseed_head(whole, 0, 7, 7)?
+    assert (try webseed_head(whole, 0, 7, 8)).is_err()
+    assert (try webseed_head(whole, 1, 7, 8)).is_err()
+    assert (try webseed_head("$whole\r\nContent-Range: bytes 0-6/7", 0, 7, 7)).is_err()
+    assert (try webseed_head("HTTP/1.1 200 OK\r\nContent-Length: 67108865", 0, 67108865, 67108865)).is_err()
+}
+
+test "web seed rejects ambiguous framing encoding redirects and malformed fields" {
+    let ok = "HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 1-3/7"
+    let bad: Vec<str> = [
+        "Content-Length: 3", "content-length: 4", "CONTENT-RANGE: bytes 1-3/7",
+        "Content-Encoding: gzip", "Content-Encoding: identity\r\nContent-Encoding: identity",
+        "Transfer-Encoding: chunked", "Transfer-Encoding: identity", "Connection: content-length", "Trailer: X", "Upgrade: h2c",
+        "Location: http://host/", "Content-Type: Multipart/byteranges; boundary=x",
+        "X", "Bad Name: x", "Content-Length : 3", " X: x", "\tTransfer-Encoding: chunked",
+        "X: a\nY: b", "X: a\rb", "X: a\r\n\r\nbody", "X: ${std.text.repeat("a", 16384)}"
+    ]
+    for field in bad { assert (try webseed_head("$ok\r\n$field", 1, 3, 7)).is_err() }
+    assert (try webseed_head("$ok\r\n", 1, 3, 7)).is_err()
+    assert (try webseed_head("$ok${std.text.repeat("\r\nX: y", 99)}", 1, 3, 7)).is_err()
+    let binary = std.bytes.of_str("$ok\r\nX: ")
+    binary.push(255)
+    assert (try webseed_head(binary, 1, 3, 7)).is_err()
+    let wrong: Vec<str> = [
+        ok.replace("206", "302"), ok.replace("206", "2060"), ok.replace("1.1", "2.0"),
+        ok.replace("1-3/7", "0-2/7"), ok.replace("1-3/7", "1-4/7"), ok.replace("1-3/7", "1-3/*"),
+        ok.replace("1-3/7", "1-3/8"), ok.replace("bytes", "items"), ok.replace("Length", "Other"),
+        ok.replace("Range", "Other"), ok.replace(": 3", ": 3, 3"), ok.replace(": 3", ": +3"),
+        ok.replace(": 3", ": 18446744073709551616"), ok.replace("\r\n", "\n")
+    ]
+    for head in wrong { assert (try webseed_head(head, 1, 3, 7)).is_err() }
+}
+
+priv fn inspect_mirrors(src: [u8]) -> Meta fails { Error } {
+    inspect_with(src, InspectOptions { web_seeds: true })?
+}
+
+test "optional url-list retains only bounded distinct eligible public mirrors outside info" {
+    let info = "d6:lengthi7e4:name1:x12:piece lengthi7e6:pieces20:abcdefghijklmnopqrste"
+    let path = "http://127.0.0.1:8080/a"
+    let value = "${path.len()}:$path"
+    let single = inspect_mirrors("d4:info${info}8:url-list${value}e")?
+    assert single.web_seeds.len() == 1
+    assert inspect("d4:info${info}8:url-list${value}e")?.web_seeds.is_empty()
+    let list = "li1el${value}e11:http://bad/${value}${value}17:http://[::1]:81/xe"
+    let both = inspect_mirrors("d4:info${info}8:url-list${list}e")?
+    assert both.web_seeds.len() == 2 && both.web_seeds[1].address == std.sys.SocketAddr.localhost_v6(81)
+    assert single.info_hash == both.info_hash && single.resident_cost() < both.resident_cost()
+    let private_info = "${info[..info.len() - 1]}7:privatei1ee"
+    assert inspect_mirrors("d4:info${private_info}8:url-list${value}e")?.web_seeds.is_empty()
+    let entries = ""
+    for i in 0..100 {
+        let root = "$path/$i"
+        entries.push("${root.len()}:$root")
+    }
+    assert inspect_mirrors("d4:info${info}8:url-listl${entries}ee")?.web_seeds.len() == MIRROR_LIMIT
+}

@@ -223,7 +223,7 @@ dialog code{display:block;font:var(--xs)/1.5 var(--mono);color:var(--secondary);
 #viewer:not([hidden])~.inspector #more{margin-left:auto}
 #viewer:not([hidden])~.inspector{--chrome-extra:37px}
 .announce{display:flex;align-items:center;gap:8px;margin-bottom:4px}
-.announce input{width:16px;height:16px;margin:0;accent-color:var(--focus)}
+.announce input{flex-shrink:0;width:16px;height:16px;margin:0;accent-color:var(--focus)}
 .hint,.file-nav{font-size:var(--xs);color:var(--muted)}
 .file-nav{flex-wrap:wrap}
 .file-nav .control{height:30px;font-weight:400;padding-inline:8px}

@@ -12,6 +12,7 @@ priv struct Entry {
     connect: str
     announce: bool
     pex: bool = false
+    web_seed: bool = false
     paused: bool
     publishing: bool
 }
@@ -155,9 +156,9 @@ priv fn restore(mut lib: Library, mut e: session.Engine)
         if !control.transfer_id(entry.id) || !control.hex(entry.digest, 64) { fail std.sys.io(.Invalid, invalid) }
         let bytes = std.sys.Fs.read_regular_bounded_nofollow("${lib.state}/${entry.digest}.torrent", torrent.META_LIMIT)?
         if std.enc.hex_str(std.crypto.sha256(bytes)) != entry.digest { fail std.sys.io(.Invalid, invalid) }
-        let meta = torrent.inspect(bytes) catch { _ => fail std.sys.io(.Invalid, invalid) }
+        let meta = torrent.inspect_with(bytes, torrent.InspectOptions { web_seeds: entry.web_seed }) catch { _ => fail std.sys.io(.Invalid, invalid) }
         if !source_ok(lib, entry.root, meta) || meta.id() != entry.id ||
-            (meta.private_torrent && (!entry.announce || entry.pex)) { fail std.sys.io(.Invalid, invalid) }
+            (meta.private_torrent && (!entry.announce || entry.pex || entry.web_seed)) { fail std.sys.io(.Invalid, invalid) }
         let kind = mode(entry.mode)?
         // A crash between exclusive rename and the second manifest commit
         // leaves 'publishing' set. A visible result must pass a full seed check.
@@ -166,10 +167,17 @@ priv fn restore(mut lib: Library, mut e: session.Engine)
         }
         let job = session.Job.new(move meta, entry.root, kind, target(entry.connect)?)?
         job.recovering = entry.publishing
-        job.saved_copy("${lib.state}/${entry.digest}.torrent")
         if entry.paused { job.state = .Paused }
         job.tracking = entry.announce
         job.pex = entry.pex
+        if entry.web_seed {
+            if entry.mode != "download" || job.meta.web_seeds.is_empty() {
+                fail std.sys.io(.Invalid, invalid)
+            }
+            if kind == .Download { job.use_web_seed()? }
+            else { job.meta.web_seeds = [] }
+        }
+        job.saved_copy("${lib.state}/${entry.digest}.torrent")
         if entry.announce { job.tracker_status = "Waiting for verification" }
         e.add(move job)?
     }

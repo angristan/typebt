@@ -83,7 +83,7 @@ test('TypeBT local lab',async t=>{
     await $('#auth button.primary').click();
     await p.getByText('No transfers yet').waitFor();
     await $('#add').click();
-    const body={metadata:'/tmp/test.torrent',root:'/tmp/data',connect:'127.0.0.1:42',mode:'download',announce:false,pex:false};
+    const body={metadata:'/tmp/test.torrent',root:'/tmp/data',connect:'127.0.0.1:42',mode:'download',announce:false,pex:false,web_seed:false};
     assert.equal(await $('[name=pex]').isChecked(),false);
     assert.equal(await $('[name=announce]').isChecked(),false);
     for(const field of ['metadata','root','connect'])await $(`[name=${field}]`).fill(body[field]);
@@ -205,6 +205,38 @@ test('TypeBT local lab',async t=>{
     await $('#add').click();
     assert.equal(await $('#dialog').evaluate(el=>el.scrollWidth-el.clientWidth),0);
   },{width:320,height:640,n:2});
+  await example('web seeds follow the selected torrent and download mode',async(p,$,api)=>{
+    await $('#add').click();
+    await $('[name=metadata]').fill('/tmp/volcanic-glass.torrent');
+    await $('[name=root]').fill('/tmp/slides');
+    const mirror=$('[name=web_seed]');
+    assert.ok(await mirror.isDisabled()&&await mirror.isHidden());
+    await $('[name=mode]').selectOption('download');
+    assert.ok(await mirror.isVisible()&&!await mirror.isChecked());
+    await mirror.check();
+    await $('[name=mode]').selectOption('seed');
+    assert.ok(await mirror.isDisabled()&&!await mirror.isChecked());
+    await $('[name=mode]').selectOption('download');
+    await mirror.check();
+    await $('[name=metadata]').fill('/tmp/survey.torrent');
+    assert.ok(!await mirror.isChecked());
+    await mirror.check();
+    if(process.env.REVIEW)await $('#dialog').screenshot({path:'build/web-review/download.png'});
+    await $('#import .primary').click();
+    await $('#notice').waitFor();
+    assert.equal(api.writes[0][1].web_seed,true);
+    Object.assign(api.items[0],{private_torrent:false,web_seed:true,web_seed_bytes:524288,web_seed_requests:4,
+      web_seed_failures:1,web_seed_mirrors:2,web_seed_status:hostile,peers:0,peer_list:[],state:'downloading',
+      reason:'Fetching a byte range from an HTTP web seed.'});
+    await p.getByText('Inspect sources',{exact:true}).click();
+    await p.getByText('HTTP web seeds',{exact:true}).waitFor();
+    assert.equal(await $('#x').count(),0);
+    assert.ok((await $('.tracker').innerText()).includes(hostile));
+    assert.match(await $('.tracker').innerText(),/Mirrors: 2 · Requests: 4 · Failures: 1/);
+    await $('#add').click();
+    await $('[name=mode]').selectOption('download');
+    assert.ok(!await mirror.isChecked());
+  });
   await example('IPv6 peer, tracker opt-in and viewer credential changes',async(p,$,api)=>{
     await $('#add').click();
     await $('[name=metadata]').fill('/tmp/source.torrent');

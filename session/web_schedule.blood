@@ -1,0 +1,180 @@
+namespace session
+
+priv struct WebSchedule {
+    waiting: std.BitSet = std.BitSet.new()
+    cursor: u64 = 0
+    blocked: Option<u64> = .None
+    due: u64 = 0
+    window: u64 = 0
+    requests: u64 = 0
+}
+
+priv fn web_wake(mut w: WebSchedule, i: u64) {
+    let _ = w.waiting.set(i)
+    w.due = 0
+}
+
+priv fn web_relocate(mut w: WebSchedule, from: u64, to: u64) {
+    if w.blocked == .Some(from) { w.blocked = .Some(to) }
+    if to != from && w.waiting.get(from) {
+        let _ = w.waiting.clear(from)
+        web_wake(mut w, to)
+    }
+}
+
+// Reserve a turn only for a real missing piece. A full pool (or a peer
+// already waiting on one) stops further admissions until that turn runs.
+// The job may have been satisfied by a peer in the meantime, so retry
+// the selection before taking ownership of any bytes.
+priv fn web_attempt(mut e: Engine, i: u64, now: u64) {
+    if e.jobs[i].state == .Checking { return }
+    if e.jobs[i].state != .Downloading || !e.jobs[i].active() || e.jobs[i].ready_to_publish() ||
+        e.jobs[i].meta.private_torrent || e.jobs[i].web.phase == .Exhausted || e.jobs[i].web.phase == .Off {
+        let _ = e.web.waiting.clear(i)
+        return
+    }
+    if e.jobs[i].web.due > now {
+        e.web.due = std.num.min(e.web.due, e.jobs[i].web.due)
+        return
+    }
+    let result = web_batch(mut e.jobs[i], mut e.pool)
+    match move result {
+        .Skip => {}
+        .Searching => e.web.due = now
+        .Full => e.web.blocked = .Some(i)
+        .Ready(batch) => {
+            let _ = e.web.waiting.clear(i)
+            e.ranges.push_linear(WebPipe {
+                id: e.jobs[i].id.clone(), generation: e.jobs[i].generation, batch: move batch
+            })
+        }
+    }
+}
+
+// One batch per transfer, at most eight globally. An exhausted bitmap
+// search sleeps until a reservation changes or the next maintenance pass.
+priv fn web_admit(mut e: Engine, now: u64) {
+    if e.web.due > now || e.web.waiting.is_empty() || e.web.blocked.is_some() ||
+        e.ranges.len() == WEB_LIMIT { return }
+    e.web.due = now + SECOND
+    let turns = e.web.waiting.count_ones()
+    for _ in 0..std.num.min(turns, 16) {
+        let next = e.web.waiting.next_set(e.web.cursor)
+        if next.is_none() { next = e.web.waiting.first_set() }
+        let .Some(i) = next else { return }
+        e.web.cursor = i + 1
+        web_attempt(mut e, i, now)
+        if e.web.blocked.is_some() || e.ranges.len() == WEB_LIMIT { return }
+    }
+    if turns > 16 { e.web.due = std.num.min(e.web.due, now + SECOND / 20) }
+}
+
+priv fn web_abort(mut e: Engine, pos: u64, failed: bool, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let p = e.ranges.swap_remove(pos) catch { std.NotFound {} => return }
+    defer close_web(move p)
+    close_range(mut p, mut e.poll, mut e.dropped)
+    let .Some(i) = e.find(p.id) else { return }
+    if e.jobs[i].generation != p.generation { return }
+    abandon_batch(mut e.pool, mut e.jobs[i], p.batch)
+    if failed {
+        // Retry this extent on the next mirror before rotating to another.
+        e.jobs[i].next_piece = p.batch.first
+        let count = e.jobs[i].meta.web_seeds.len()
+        web_failed(mut e.jobs[i].web, count, now, false)
+        web_wake(mut e.web, i)
+    }
+}
+
+priv fn cancel_web(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Poll } {
+    let _ = e.web.waiting.clear(index)
+    if e.web.blocked == .Some(index) {
+        e.web.blocked = .None
+        e.pool.repick = true
+        e.web.due = 0
+    }
+    let pos = e.ranges.len()
+    while pos > 0 {
+        pos -= 1
+        if e.ranges[pos].generation == e.jobs[index].generation { web_abort(mut e, pos, false, 0) }
+    }
+    reset_web(mut e.jobs[index].web)
+}
+
+priv fn dispatch_web(mut e: Engine, event: std.sys.PollEvent, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    for pos in 0..e.ranges.len() {
+        if e.ranges[pos].token != event.token.raw || e.ranges[pos].phase == .Idle { continue }
+        let .Some(job) = e.find(e.ranges[pos].id) else { return }
+        if e.ranges[pos].generation != e.jobs[job].generation || !e.jobs[job].active() { return }
+        let before = e.ranges[pos].batch.filled
+        if (try range_io(mut e.ranges[pos], mut e.poll, mut e.dropped, event, now)).is_err() {
+            web_abort(mut e, pos, true, now)
+            return
+        }
+        let n = e.ranges[pos].batch.filled - before
+        e.jobs[job].web.received += n
+        e.jobs[job].rates.downloaded += n
+        return
+    }
+}
+
+priv fn service_web(mut e: Engine, now: u64, maximum: u64) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    web_admit(mut e, now)
+    let wait = maximum
+    if e.web.window <= now {
+        e.web.window = now + SECOND
+        e.web.requests = 0
+    }
+    let pos = e.ranges.len()
+    while pos > 0 {
+        pos -= 1
+        let .Some(i) = e.find(e.ranges[pos].id) else {
+            web_abort(mut e, pos, false, now)
+            continue
+        }
+        if e.ranges[pos].generation != e.jobs[i].generation || e.jobs[i].state != .Downloading ||
+            !e.jobs[i].active() || e.jobs[i].meta.private_torrent {
+            web_abort(mut e, pos, false, now)
+            continue
+        }
+        if e.ranges[pos].phase != .Idle {
+            let due = std.num.min(e.ranges[pos].deadline, e.ranges[pos].progress + WEB_STALL)
+            if now >= due { web_abort(mut e, pos, true, now) }
+            else { wait = std.num.min(wait, due - now) }
+            continue
+        }
+        let part = web_span(mut e.ranges[pos].batch, e.jobs[i].meta) catch {
+            std.sys.IoError { .. } => {
+                web_abort(mut e, pos, true, now)
+                continue
+            }
+        }
+        let .Some(span) = part else {
+            if e.ranges[pos].batch.filled == e.ranges[pos].batch.total {
+                let p = e.ranges.swap_remove(pos) catch { std.NotFound {} => continue }
+                let WebPipe { fd, batch, .. } = move p
+                if move fd is .Some(sock) { std.sys.Net.close_quiet(move sock) }
+                web_commit(mut e.pool, mut e.jobs[i], move batch)
+                e.web.due = 0
+            }
+            wait = 0
+            continue
+        }
+        // Bound connection churn even for a torrent of one-byte files.
+        if e.web.requests >= 128 {
+            wait = std.num.min(wait, e.web.window - now)
+            continue
+        }
+        e.web.requests += 1
+        e.jobs[i].web.requests += 1
+        let token = WEB_BASE | e.next_token
+        e.next_token += 1
+        if (try start_range(mut e.ranges[pos], mut e.poll, e.jobs[i], span, token, now)).is_err() {
+            web_abort(mut e, pos, true, now)
+        }
+    }
+    if !e.web.waiting.is_empty() && e.ranges.len() < WEB_LIMIT && e.web.blocked.is_none() {
+        if e.web.due <= now { return 0 }
+        wait = std.num.min(wait, e.web.due - now)
+    }
+    if e.pool.repick { 0 } else { wait }
+}

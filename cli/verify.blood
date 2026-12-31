@@ -26,7 +26,7 @@ priv fn verify(args: [str]) -> u8
         i += 1
     }
     if options.trust == .FileGeneration && options.checkpoint.is_empty() { fail Usage {} }
-    let meta = load(args[1])?
+    let meta = load(args[1], false)?
     let result = storage.verify(meta, args[2], options)?
     if json {
         std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
