@@ -1,0 +1,270 @@
+# Local control API
+
+`typebtd` owns the session. A client can disconnect without interrupting
+transfers. The CLI and native desktop use HTTP over `STATE/control.sock`;
+the web app uses the loopback HTTP address printed after `control`. The
+peer listener printed after `listening` speaks BitTorrent.
+
+## Access
+
+Start the daemon with a private state directory and an existing data root
+as shown in the [quick start](../README.md#control-a-library). The HTTP
+listener defaults to `127.0.0.1:0`, where the OS picks a port. Use
+`--http 127.0.0.1:49161` to keep the port stable between runs. Read the
+actual `host:port` from `STATE/endpoint` while the daemon is running.
+
+- The bundled clients verify the daemon's Unix peer account before sending
+  credentials on the local socket. Use `Host: typebt` on that socket.
+- Over TCP, use the exact numeric host and port in `Host`. An `Origin`
+  header, if present, must equal `http://` followed by that authority.
+  Keep plaintext control inside the isolated lab.
+- Every API or metrics request needs `Authorization: Bearer <token>`.
+  The operator token is in `STATE/token`; the viewer token is in
+  `STATE/viewer-token`. Both are generated on first use and survive restart.
+  The viewer can see file names and peer addresses. Only the operator can
+  change the session.
+- `GET /` returns the bundled app without a token when `--web` is supplied.
+  The app stores the selected credential in session storage for this origin.
+  Choose **Forget token** when finished. Keep tokens out of URLs,
+  command arguments, logs and screenshots.
+
+Use `typebt status --state DIR --viewer --json` for a complete snapshot.
+`typebt metrics --state DIR --viewer` reads the metrics endpoint. Both
+commands load credentials from files.
+
+## Requests
+
+Use one HTTP/1.1 request per connection. For an import send UTF-8 JSON with
+`Content-Type: application/json` and `Content-Length` in bytes. Use an empty
+body for actions. The server closes each connection. Chunked requests,
+upgrades and compressed bodies are unsupported.
+
+| Request | Successful response |
+| --- | --- |
+| `GET /v1/snapshot` | Current session, observation time and access mode |
+| `GET /v1/transfers/ID/files?offset=N` | Up to 128 files starting at zero-based index N |
+| `GET /metrics` | Prometheus text when `--metrics` is enabled |
+| `POST /v1/transfers` | `{"ok":true}` after saving and admitting the transfer |
+| `POST /v1/transfers/ID/pause` | Stops transfer activity and records the paused state |
+| `POST /v1/transfers/ID/resume` | Resumes through a check of local data |
+| `POST /v1/transfers/ID/recheck` | Discards current piece trust and schedules verification |
+| `POST /v1/transfers/ID/remove` | Removes the job and its private metadata copy; keeps the original torrent, stage and payload |
+
+Use the row's `id` verbatim. It is the lowercase 40-digit v1 hash for
+v1 and hybrid transfers, or the full 64-digit v2 hash for pure v2.
+A hybrid's alternate swarm key does not identify a second control row.
+
+### Import a torrent
+
+```json
+{
+  "metadata": "/lab/data/sample.torrent",
+  "root": "/lab/data/received",
+  "mode": "download",
+  "connect": "127.0.0.1:49160",
+  "announce": false,
+  "pex": false,
+  "web_seed": false,
+  "dht": ""
+}
+```
+
+The first three fields are required. For a file import, paths refer to the **daemon's**
+filesystem, must be absolute and normalized under `--allow-root`, and must
+avoid symlinks. `root` must exist. Use `seed` to check existing content or
+`download` to stage a new payload under a free final name. Verification
+runs after acceptance. A daemon download starts seeding after publication.
+
+All discovery settings are opt-in. The defaults are empty strings for
+endpoints and `false` for switches:
+
+- `connect` names a numeric loopback peer. It works for outgoing seeding
+  too. With `--utp`, the peer must use the address family of `--listen`.
+- `announce` enables the trackers listed in the torrent.
+- `pex` negotiates public peer exchange with connected peers. It needs a
+  first peer from another source.
+- `web_seed` enables eligible HTTP `url-list` mirrors for a public download.
+  Enabling it requires at least one usable URL.
+- `dht` names a single bootstrap node, for example `127.0.0.1:6881` or
+  `[::1]:6881`. It must be in the peer listener's address family and
+  distinct from that listener. Lookups and announcements use UDP on the
+  advertised peer port. `--utp` separately selects outbound peer transport.
+
+Private torrents require `announce: true` and prohibit all four other
+options. The [compatibility notes](compatibility.md) describe protocol
+and address restrictions.
+
+### Import a magnet
+
+Use the same `POST /v1/transfers` with a magnet URI in `metadata`:
+
+```json
+{
+  "metadata": "magnet:?xt=urn:btih:1389a6d2d963c274884afe7a0544f71a68da8ed9",
+  "root": "/lab/data/downloads",
+  "mode": "download",
+  "connect": "127.0.0.1:49160"
+}
+```
+
+The URI above names the [generated sample](../README.md#try-a-transfer).
+For the CLI, supply the URI on standard input with `typebt add - ROOT
+--state DIR --connect IP:PORT --download`. Omit `--download` to verify an
+existing seed. The web and native import forms also accept a pasted link.
+
+- Supply exactly one canonical numeric loopback `connect` endpoint distinct
+  from the daemon's listener. It must support TCP for metadata even when
+  `--utp` selects µTP for subsequent data connections to the same port.
+  The peer sees the swarm key before it can prove what the torrent contains.
+  Use only a trusted peer for a known public torrent.
+- A BTIH can be 40 hex or 32 base32 digits. A BTMH uses `1220` followed by
+  the 64 hex digits of a SHA-256 digest. If both are present the initial
+  handshake uses the first 20 bytes of the v2 hash. TypeBT verifies both
+  full identities. For a BTIH-only hybrid it can reconnect to the same peer
+  to fetch and verify v2 piece layers.
+- Private metadata is refused. A raw URI with malformed, empty, oversized
+  or excessive tracker hints can fail validation. Accepted hints and display
+  names are discarded. TypeBT never contacts or saves those trackers.
+  Leave `announce` and `web_seed` off. Explicit `pex` and `dht` settings
+  apply only after authentication and admission. The daemon saves the
+  verified metainfo and configured peer, and discards the original URI.
+- Keep the connection open until the response. The POST waits for durable
+  admission. No pending row appears in the snapshot. Closing the connection,
+  including a write-side half-close, can cancel a pending lookup. A disconnect
+  can race with admission: check a fresh snapshot before retrying.
+
+Up to two lookups run concurrently. Each uses up to four outstanding
+metadata requests, a two-second I/O deadline and a twelve-second overall
+deadline across connections. Invalid, private, mismatched or refused
+metadata returns 400. A timeout or two occupied lookup slots returns 503.
+The 32 KiB request limit covers the entire encoded JSON body.
+
+### Interpret an observation
+
+A snapshot contains `sequence`, `observed_ms` (Unix milliseconds),
+`read_only` and `transfers`. The sequence advances on each snapshot
+request across all clients and resets when the daemon restarts. Poll for
+fresh snapshots; gaps can reflect requests by another client. Discard
+stale responses after changing credentials. No incremental event stream is
+available.
+
+- `state` describes the transfer lifecycle. `reason` explains the current
+  observation. `verified_bytes` and `verified_pieces` track trusted work.
+  Verification can restart. `size` excludes implicit alignment gaps in
+  pure v2 and includes explicit padding in a v1 layout.
+- `uploaded` and `downloaded` are application payload bytes in this process.
+  Received bytes include HTTP bodies and data awaiting verification.
+  Rates are bytes per second. Transfer and peer samples have independent
+  time windows. A zero rate immediately after connecting is inconclusive.
+- `peers` counts handshaken peers; `connecting` counts unfinished handshakes
+  and connections. `interested` counts demand for our data. `unchoked`
+  counts interested peers with an upload slot. `pending` counts unfinished
+  upload requests; `outstanding` counts our requests for download blocks.
+- `peer_list` includes the address, direction, source (`inbound`, `direct`,
+  `tracker`, `pex` or `dht`), transport (`tcp` or `utp`), negotiated protocol
+  (`v1` or `v2`), rates, totals, interest, slot and queue state. µTP adds
+  retransmissions, `utp_rtt_us` and `utp_window` in bytes. Ignore µTP
+  fields for TCP and treat a zero RTT as unavailable.
+- Tracker fields report counts, outcomes and a short status. Enabled
+  discovery methods add `pex_*`, `web_seed_*` or `dht_*` observations.
+  A DHT reply can be a protocol error. A confirmed announce means a node
+  accepted the endpoint; it says nothing about peer demand. Snapshots omit
+  mirror URLs, tracker URLs, bootstrap addresses and DHT tokens.
+- Small sessions include file details inline for torrents with at most
+  eight entries. For more than 64 transfers, or for a longer file list,
+  `files_deferred: true` accompanies `files: []`. Request offset zero,
+  then add the number of entries returned until reaching `file_count`.
+  Each file gives `path`, byte `offset`, `length` and `padding`. A padding
+  entry represents virtual zeros. Stop if the transfer disappears.
+
+### Seed checkpoints
+
+`--trust-stat` is a daemon startup option. It applies to all ordinary seed
+checks in that process, including checks after resuming. It requires stable
+file identities, reliable modification and change timestamps, trusted
+writers and a private state directory. Keep it off on filesystems where
+content can change without a change to the recorded generation. A checksum
+can detect a torn record. A writer with access to the state directory can
+replace both the record and its checksum.
+
+Each eligible job uses `STATE/<metadata digest>.tbv`. The file contains
+the exact info dictionary's SHA-256 digest, per-file generations, a bitmap
+of verified pieces and a checksum. The generation covers the device, inode,
+length, modification time and change time. A changed or unreliable
+generation invalidates every piece spanning that file. A missing, malformed
+or mismatched record triggers fresh hashing. Other I/O errors can stop the
+check. Nothing is advertised while a seed is being checked.
+
+The daemon saves complete pieces after 64 MiB of new reads, or sooner
+after 256 newly verified pieces if the payload read covers at least 32
+times the checkpoint size. This limits repeated writes for large file
+lists. It also saves the final verified tail. A pause can lose the work
+since the last save. `recheck` removes the record and syncs its directory
+before acknowledging the action, even in strict mode. The fresh check can
+save new progress. `remove` clears the record, and a new import discards
+any orphan. Neither download staging nor interrupted publication trusts
+a seed checkpoint.
+
+- `reused_pieces` and `reused_bytes` describe the current pass. They are
+  included in `verified_pieces` and `verified_bytes`. Missing fields mean
+  the daemon is not reporting checkpoint use for this row.
+- `read_bytes` accumulates logical reads since the transfer entered this
+  process. Skipping a verified piece contributes no read bytes.
+- `typebt_reused_bytes_total` counts all reused bytes in this process,
+  including earlier passes and transfers that have since been removed.
+
+### Limits and failures
+
+The server bounds request headers to 16 KiB, bodies to 32 KiB, snapshots
+to 32 MiB and queued replies to 48 MiB. It accepts up to 16 concurrent
+control clients. The usual deadline is five seconds. A pending magnet
+lookup has a fifteen-second control deadline, followed by five seconds
+to deliver its reply. Slow or excess clients can be disconnected.
+
+Successful writes return HTTP 200 and `{"ok":true}`. Errors normally
+return `{"ok":false,"error":"…"}`. Check status before decoding. Common
+statuses are 400 for invalid options or paths, 401 for a missing or invalid
+credential, 403 for denied access or origin, 404 for an unknown route or
+job, 409 for a duplicate, occupied destination, full session or exhausted
+metadata budget, and 503 for temporary overload, magnet timeout or
+persistence problems. After a lost reply or a failed persistence operation,
+read a fresh snapshot before deciding whether to repeat the operation.
+Removal can report a cleanup error after committing the change.
+
+## Prometheus
+
+Enable `--metrics` explicitly. Scrape `/metrics` with a viewer credential
+from a protected file in the same isolated namespace. This example assumes
+the fixed HTTP port above and an existing, trusted local Prometheus process.
+
+```yaml
+scrape_configs:
+  - job_name: typebt
+    authorization:
+      type: Bearer
+      credentials_file: /lab/state/viewer-token
+    static_configs:
+      - targets: ["127.0.0.1:49161"]
+```
+
+`# HELP` and `# TYPE` describe the complete surface. Counters survive
+removing a transfer and reset on process restart. Gauges describe current
+work. Labels cover bounded state and direction values. Per-transfer and
+per-peer observations stay in the authenticated API.
+
+| Question | Measurements |
+| --- | --- |
+| Are peers requesting data? | `typebt_peers`, `typebt_interested_peers`, `typebt_requests_total`, `typebt_upload_pending` |
+| Are reads keeping up? | `typebt_storage_reads_pending`, `typebt_seed_read_bytes_total`, `typebt_cache_hits_total`, `typebt_cache_misses_total` |
+| How much verification work did restarts save? | `typebt_reused_bytes_total`, `typebt_read_bytes_total` |
+| How much payload memory is in use? | `typebt_pool_bytes`, `typebt_pool_limit_bytes`, `typebt_download_reserved_bytes`, `typebt_download_slots` |
+| Is the download waiting for storage? | `typebt_download_pending`, `typebt_storage_writes_pending`, `typebt_corrupt_pieces_total` |
+| Are DHT peers waiting for a dial? | `typebt_dht_dial_batches` counts deferred lists; `typebt_dht_lookups` counts active lookups |
+| Are discovery attempts succeeding? | `typebt_tracker_success_total`, `typebt_tracker_failures_total`, `typebt_dht_replies_total`, `typebt_dht_timeouts_total`, `typebt_pex_dials_total` |
+
+For a steady seeding workload, divide the increase in
+`typebt_seed_read_bytes_total` by the increase in `typebt_uploaded_bytes_total`
+over the same interval. Suppress the ratio when no upload occurred.
+The numerator counts logical piece loads, including padding. Measure
+physical reads separately. `typebt_read_bytes_total` also includes
+verification and should not be used for this ratio.

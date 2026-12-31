@@ -75,3 +75,29 @@ before comparing senders. Keep raw samples outside the checkout.
 
 These single-peer diagnostics share host resources. Short trials are noisy.
 Use repeated runs on a quiet host; loopback cannot establish LAN performance.
+
+## Cache replay and interrupted verification
+
+```sh
+dogrun --no-cache --packages python3 -- python3 -I -B bench/replay.py \
+  build/typebt --repeat 2 --rate 96
+dogrun --no-cache --packages python3 -- python3 -I -B bench/resume.py \
+  build/typebtd --mib 1024 --piece-kib 1024
+```
+
+`replay.py` makes two successive connections to the same seed. The first
+pays for loading and verifying each piece. The second can use the resident
+pieces. Both receivers verify every byte. `minflt` includes first touches
+of anonymous memory; `syscr` counts read-like system calls. Neither
+identifies the cost of hashing on its own.
+
+`resume.py` generates a sparse zero-filled file and independently builds
+its metainfo. It runs a strict check, kills a trusted check after observing
+durable progress, reads the saved bitmap, then measures recovery, a second
+restart and a forced recheck. The `interrupt` process counters precede the
+kill; `saved_pieces` comes from the record after exit. All elapsed times
+include control polling. A very small fixture can finish before the kill;
+the driver reports this as a failed trial.
+
+[Development scorecard](scorecard.md) · [Library scale](library.md) ·
+[Merkle proof replay](proofs.md)

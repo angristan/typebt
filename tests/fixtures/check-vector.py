@@ -1,5 +1,6 @@
-"""Verify the offline TypeBT v1 example with Python's standard library. No network or payload files."""
+"""Verify the offline TypeBT v1 example with Python's standard library. Optionally write a fresh sample."""
 
+import argparse
 import hashlib
 import json
 from pathlib import Path
@@ -20,6 +21,9 @@ def check(actual, expected, label):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--write", type=Path, metavar="DIR", help="create a new sample data directory")
+    args = parser.parse_args()
     vector = json.loads(Path(__file__).with_name("v1-boundary.json").read_text(encoding="utf-8"))
     data = bytes((i * 31 + i // 257) & 255 for i in range(229_383))
     check(vector["total_bytes"], len(data), "payload size")
@@ -92,6 +96,16 @@ def main():
     check(restart["unchecked"], [3], "unchecked piece")
     check(mismatches, [1], "mutation")
     check(restart["failed_after_recheck"], mismatches, "failed pieces")
+    if args.write is not None:
+        # Keep the example reproducible and refuse to reuse a previous lab.
+        root = args.write
+        root.mkdir(mode=0o700)
+        payload = root / vector["name"]
+        payload.mkdir(mode=0o700)
+        for name, content in files.items():
+            (payload / name).write_bytes(content)
+        (root / "sample.torrent").write_bytes(b"d4:info" + info + b"e")
+        (root / "sample.magnet").write_text(f"magnet:?xt=urn:btih:{sha1(info)}\n", encoding="ascii")
     print(f"Verified {sha1(info)}: 3 files, 4 pieces, 2 requests, 1 changed byte.")
 
 

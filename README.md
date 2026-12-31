@@ -1,0 +1,98 @@
+# TypeBT
+
+TypeBT is a local BitTorrent client written in [Blood](https://github.com/anomalyco/blood/tree/c3b7430d145ebedb7248e0b92a86780d14c8c211). The command line, web interface and [native desktop app](desktop/README.md) share one transfer engine. Select a transfer to see what the peers have requested, how many bytes came from storage and why a transfer is idle.
+
+**Development build.** All network endpoints must be numeric `127.0.0.1` or `::1` addresses. Use disposable files in a private loopback lab. The client cannot join a public swarm, bind to a production VPN or securely serve a remote browser. Keep existing torrent libraries and tracker credentials out of the lab.
+
+## Build and test
+
+The main workspace pins Blood 0.0.28. Use its matching standard library, Clang and LLD, Python 3 and Node.js. The web bundle uses Node's built-in modules. The desktop has a separate workspace and [additional build inputs](desktop/README.md#reproduce-the-offline-linux-check).
+
+On NixOS with Dogrun, start with an existing trusted Blood distribution and a clean, dedicated worktree. The helper copies the toolchain into a disposable directory and runs offline. The optional switches add isolated Chromium and real-client tests.
+
+```sh
+export TYPEBT_OFFLINE_TOOLCHAIN=/path/to/blood-0.0.28/libexec/blood
+scripts/offline --browser --reference
+```
+
+For the core checks alone, run `scripts/offline` without switches. It runs Blood checks, lint, development and optimized native tests, builds both release binaries and the web bundle, then runs the independent fixture, network, magnet and daemon suites. Output is in `build/`.
+
+To run the underlying `scripts/check` directly, mount the checkout at `/workspace` in an isolated Linux environment with only interface `(1, "lo")`. Put the matching `blood` and compiler tools on `PATH`. Some tests check the working directory and interface list before opening sockets.
+
+The reference tests use qBittorrent and Transmission with new profiles and generated payloads. Transmission can connect directly to a listening TypeBT seed using its own saved peer list. A separate test uses a TCP relay. See [the interoperability notes](docs/compatibility.md) for what each test establishes.
+
+## Try a transfer
+
+The example generates a 229,383-byte payload split over three files, a trackerless torrent and a matching magnet link. Run it from the checkout root in a private loopback namespace. Choose a fresh `lab` directory: the generator refuses to replace existing data.
+
+```sh
+umask 077
+mkdir lab
+python3 -I -B tests/fixtures/check-vector.py --write lab/data
+build/typebt inspect lab/data/sample.torrent --json
+build/typebt verify lab/data/sample.torrent lab/data --json
+build/typebt seed lab/data/sample.torrent lab/data --listen 127.0.0.1:49160
+```
+
+From a second terminal in the same namespace and checkout:
+
+```sh
+mkdir lab/received
+build/typebt download lab/data/sample.torrent lab/received --connect 127.0.0.1:49160
+build/typebt verify lab/data/sample.torrent lab/received --json
+```
+
+`ROOT` is the directory **containing** the named file or top-level directory. The destination directory must exist and the final name must be free.
+
+The standalone downloader exits after verification and publication. Run the same command after an interruption to recheck the stage and fetch missing pieces. For outgoing seeding, start a listening downloader and specify its address with `--connect` on the seed. `--announce` explicitly enables loopback tracker discovery. Private torrents require that option and forbid manual peers.
+
+`typebt magnet - --connect IP:PORT` reads a magnet URI from standard input and writes binary metainfo to standard output. Redirect it to a fresh file and check the exit code before importing it. Tracker hints never become part of this output.
+
+## Control a library
+
+Reuse `lab/data` from [the example](#try-a-transfer). If starting here, first run `umask 077; mkdir lab && python3 -I -B tests/fixtures/check-vector.py --write lab/data` in a fresh checkout. The state directory must be private to the current account (0700). Keep it separate from the allowed data root, which already contains the metainfo and payload. Use absolute, physical paths without symlinks, including every ancestor.
+
+```sh
+umask 077
+mkdir -p "$PWD/lab/state"
+build/typebtd --state "$PWD/lab/state" --allow-root "$PWD/lab/data" \
+  --web "$PWD/build/index.html" --metrics
+```
+
+The daemon prints the control URL and the peer listener separately. Open the **control** URL on the same host and enter the contents of `lab/state/viewer-token` for read-only access or `lab/state/token` for operator access. The browser uses tab session storage. Never put a token in a URL or command argument. The CLI and desktop use the owner-checked Unix socket by default.
+
+```sh
+build/typebt status --state "$PWD/lab/state" --viewer
+build/typebt add "$PWD/lab/data/sample.torrent" "$PWD/lab/data" --state "$PWD/lab/state"
+build/typebt metrics --state "$PWD/lab/state" --viewer
+```
+
+`add` defaults to checking an existing seed. Add `--download` for a new destination. A daemon download becomes a seed after publication. `pause`, `resume`, `recheck` and `remove` take the transfer ID shown by `status` and the same `--state DIR`. Removal keeps the original torrent, stage and payload. The daemon stores its own metadata copy and a durable session manifest.
+
+### Add a magnet
+
+With the standalone seed running on port 49160, use a fresh daemon session that has **not** imported the sample torrent. Start the daemon as above, then run:
+
+```sh
+mkdir "$PWD/lab/data/downloads"
+build/typebt add - "$PWD/lab/data/downloads" --state "$PWD/lab/state" \
+  --download --connect 127.0.0.1:49160 < lab/data/sample.magnet
+build/typebt status --state "$PWD/lab/state" --viewer
+```
+
+In the web or desktop app, paste the link in the metadata field and enter the peer address. TypeBT fetches metadata over TCP, verifies every supplied identity and saves a public torrent before starting the transfer. Choose an explicit peer you trust to see the swarm identifier. [Import options and cancellation](docs/control.md#import-a-magnet).
+
+### Interrupted seed checks
+
+The safe default is a full check. Start `typebtd` with `--trust-stat` only if you control the writers and the filesystem reliably changes the file generation on every edit. Keep the state directory private. The daemon then saves verified seed progress under `STATE` and reuses pieces after a restart or pause. Replacing a file invalidates every piece that touches it. Open **Files** in either graphical client to see how much of the current check came from a checkpoint.
+
+Use **Recheck** to discard prior trust and hash the payload again. Download staging and recovery of an interrupted publication always verify the data in full. [Checkpoint details and counters](docs/control.md#seed-checkpoints) · [Restart benchmark](bench/scorecard.md#interrupted-checks).
+
+## Integrity and resource limits
+
+- Verification hashes every piece by default. `verify ... --checkpoint DIR --limit-pieces N` writes progress and exits 3 if work remains. For a trusted, stable filesystem only, use `--checkpoint DIR --trust-stat` to reuse pieces whose file generations still match. A checkpoint checksum detects damage; it cannot protect state from its owner.
+- Downloads require exclusive ownership of the private `.typebt-` staging area. Descriptor-relative traversal, advisory locks, identity checks and a second verification pass protect publication. Keep source and staging files stable for the entire check or download. TypeBT locks and tracks cooperating writes. An external editor can change a file after its final check and before publication; there is no filesystem snapshot. Interrupted initialization can leave scratch files for inspection. Never merge them into a destination by hand.
+- Each session has a 128 MiB piece pool, up to 64 MiB reserved for assembling and committing downloads, four active checks, 16 tracker exchanges and a 256 MiB estimated metadata budget. Socket buffers, control responses, hash state, filesystem cache and allocator overhead are separate. A 10,000-transfer limit also applies.
+- [Control API and metrics](docs/control.md) · [Performance results](bench/scorecard.md) · [Seeding benchmark](bench/README.md) · [Restored library measurements](bench/library.md).
+
+Benchmark results apply to the named workload. Isolated loopback and sparse fixtures cannot establish physical read amplification, production throughput or a client ranking.

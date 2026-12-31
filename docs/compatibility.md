@@ -1,0 +1,111 @@
+# Compatibility lab
+
+These are development results on Linux with private loopback, generated
+payloads and disposable profiles. Network policy permits only numeric
+`127.0.0.1` and `::1`. No public tracker, user library or VPN participates.
+
+The real-client checks use qBittorrent **5.3.1** linked to libtorrent
+**2.1.3** and Transmission **4.1.4**. A Python peer independently builds
+messages and validates the data. A relay or observer is identified below
+whenever the harness establishes the TCP legs or forwards datagrams.
+
+## Tested combinations
+
+| Feature | Evidence | Limits |
+| --- | --- | --- |
+| [v1](https://www.bittorrent.org/beps/bep_0003.html) over TCP | [Single- and multi-file transfers](../tests/reference_clients.py) in both payload directions with qBittorrent and Transmission. A TypeBT seed can dial the downloader. A qBittorrent downloader also connects to a listening TypeBT seed via a compact tracker reply. | Transmission initiates a direct connection using a saved peer. Its tracker-only loopback case still fails. |
+| [v2 and hybrid](https://www.bittorrent.org/beps/bep_0052.html) | [TCP observer](../tests/reference_v2.py) checks identities, negotiated upgrades, piece data and coverage with qBittorrent. [Independent vectors](../tests/v2_proof.py) check Merkle replies. Hybrid payloads must pass both hash checks. | The observer forwards the stream between two sockets. A hybrid can negotiate v1. The transfer ID alone cannot establish the negotiated protocol. |
+| [Fast Extension](https://www.bittorrent.org/beps/bep_0006.html) | [Scripted peers](../tests/test_network.py) exercise bilateral negotiation, initial availability, chokes, requests, cancellation, rejection and Allowed Fast. [Daemon tests](../tests/test_daemon.py) exercise endgame races. | Local Allowed Fast generation covers IPv4. A partially verified v2 download withholds staged availability until publication. |
+| [Metadata exchange](https://www.bittorrent.org/beps/bep_0009.html) and [extension negotiation](https://www.bittorrent.org/beps/bep_0010.html) | [v1](../tests/reference_magnet.py) and [v2/hybrid](../tests/reference_magnet_v2.py) magnet tests fetch from and serve to qBittorrent. A two-socket Python observer relays the v2/hybrid comparisons. [Scripted messages](../tests/test_magnet.py) cover remapping, out-of-order replies and missing layers. | [Daemon imports](../tests/test_daemon_magnet.py) and standalone resolution require an explicit TCP peer. Private metadata serving and implicit tracker or DHT discovery from magnets are disabled. |
+| [Trackers](https://www.bittorrent.org/beps/bep_0015.html) | Local [HTTP and UDP exchanges](../tests/test_network.py) check sender, transaction and lifecycle events. [Daemon tests](../tests/test_daemon.py) and [scripted tracker tiers](../tests/test_trackers.py) cover refusal, failover, minimum intervals and pause. | HTTP with a plain bounded response or UDP. No HTTPS, DNS, HTTP redirects, compression, chunked responses or UDP URL extensions. |
+| [Private torrents](https://www.bittorrent.org/beps/bep_0027.html) | Import, restoration, tracker authorization and refusal tests in [the daemon suite](../tests/test_daemon.py). Private transfers require tracker opt-in. Tracker switches drop peers. | Manual peers, DHT, PEX and HTTP web seeds are prohibited. No live private tracker has been contacted. |
+| [Peer exchange](https://www.bittorrent.org/beps/bep_0011.html) | [Observed bootstrap connection](../tests/reference_pex.py) in both directions with qBittorrent, independent payload check and fresh disk recheck. | Public transfers, explicit opt-in, bounded contacts, existing peer required. A hybrid offers the v2 upgrade using its v1 identity. |
+| [DHT](https://www.bittorrent.org/beps/bep_0005.html) | [Scripted IPv4 and IPv6 nodes](../tests/test_dht.py) and [a real libtorrent node](../tests/reference_dht.py) test lookup, token exchange, announcement and direct peer connections. Hybrid lookups separate the two swarm hashes. | [Read-only mode](https://www.bittorrent.org/beps/bep_0043.html): TypeBT sends queries and announces to other nodes. It does not answer queries or maintain a public routing table. One explicit same-family bootstrap per job. |
+| [HTTP web seeds](https://www.bittorrent.org/beps/bep_0019.html) | [qBittorrent baseline and TypeBT](../tests/reference_webseed.py) use the same local origin for v1, v2 and hybrid, including escaped paths and a 16 MiB plus 37-byte object. [Fault tests](../tests/test_webseed.py) cover cancellation, stall, corrupt mirrors and partial responses. | One mirror must supply a complete piece even across file boundaries. No redirect, TLS or content encoding. An HTTP 200 response is usable only for a complete file. |
+| [µTP](https://www.bittorrent.org/beps/bep_0029.html) | [Controlled UDP relay](../tests/reference_utp.py) verifies qBittorrent transfers in both directions under clean and loss profiles. [Local tests](../tests/test_utp.py) cover sequencing, delayed traffic and constrained delivery. | The 1,232-byte UDP payload cap is verified with TypeBT sending. In the libtorrent-sender baseline an oversized 1,241-byte datagram was retransmitted. The reverse capped case remains unresolved. |
+
+[Direct Transmission downloads](../tests/reference_transmission.py) use
+a peer learned from an earlier handshake between two empty downloaders.
+The test inspects Transmission's saved endpoint, leaves its resume file
+untouched, then restarts it against a passive TypeBT seed. This works for
+229,383-byte multi-file and 524,325-byte single-file payloads. Transmission
+4.1.4 [filters loopback addresses](https://github.com/transmission/transmission/blob/4.1.4/libtransmission/net.cc#L452-L457)
+learned through trackers and [retains peers in its resume data](https://github.com/transmission/transmission/blob/4.1.4/libtransmission/resume.cc#L100-L128).
+The separate two-listener relay validates payload exchange only.
+
+A successful short transfer can omit a `completed` tracker event. Where the
+receiver supports it, the harness checks the exact files and asks a fresh
+client profile to verify them from disk. Event-specific tests separately
+assert the lifecycle events TypeBT sends.
+
+## Scope of the implementation
+
+- **Metainfo:** 32 MiB maximum, bounded canonical bencode, at most 65,536
+  files and 64 MiB per piece. Symlink records and conflicting paths are
+  rejected. [Padding](https://www.bittorrent.org/beps/bep_0047.html) is
+  virtual. A hybrid must have the same aligned file layout in each format.
+- **Trackers:** [BEP 12](https://www.bittorrent.org/beps/bep_0012.html)
+  tiers shuffle once at admission. A working endpoint moves to the front
+  of its tier. Public rounds start at the highest-priority tier. Private
+  jobs keep using their working tracker until failure, then disconnect
+  its peers before switching. HTTP replies can extend the next regular
+  interval with `min interval`. An explicit empty `announce-list`
+  suppresses `announce`. An older session entry that depended on this
+  fallback can be removed without contacting the legacy tracker.
+- **Discovery:** all discovery options default to off. A session admits
+  16 active DHT lookups. Each queries at most 16 nodes, with three probes
+  in flight, up to eight announcement targets and four peer dials per
+  lookup. Up to 64 contact lists can wait for dial capacity outside the
+  lookup slots. The session allows eight dial attempts and 64 KRPC
+  sends per second. The DHT listener
+  shares the µTP UDP port when enabled. The TCP listener stays available.
+- **HTTP mirrors:** a job retains up to 64 eligible URLs from at most 256
+  entries. Eight transfers can each hold one batch. The scheduler normally
+  combines at most eight pieces and 1 MiB in one file. Larger pieces are
+  handled individually. The session permits 128 HTTP requests per second.
+  Exhausting a combined range triggers smaller requests. A corrupt mirror
+  stays excluded for that attempt. The daemon backs off and retries
+  transient failures. An HTTP-only CLI can exit with failure once it has
+  exhausted its sources and drained outstanding writes.
+- **Transport:** TCP is the default. `--utp` selects µTP for outbound peer
+  connections and enables a UDP listener. TypeBT currently uses at most
+  1,200 payload bytes per µTP packet to fit IPv6 MTU 1,280 with SACK.
+  A zero-window probe before the first DATA packet depends on peer
+  behavior. Testing a cap with a UDP relay cannot establish actual VPN
+  path-MTU recovery.
+- **Interfaces:** the web app runs against the daemon in Chromium.
+  The native Blood client has [Linux headless checks](../desktop/README.md).
+  Interactive desktop behavior, macOS integration, packaging and remote
+  operation remain unverified.
+
+## Reproduce
+
+Use the [offline build](../README.md#build-and-test) with `--browser
+--reference`. The test suites create isolated profiles and synthetic
+torrents. Run a specific case inside the same private loopback environment
+with an existing release binary, for example:
+
+```sh
+dogrun --no-cache --packages python3,qbittorrent-nox -- \
+  python3 -I -B tests/reference_dht.py baseline
+dogrun --no-cache --packages python3,qbittorrent-nox -- \
+  python3 -I -B tests/reference_dht.py build/typebt
+```
+
+Run the direct Transmission case, then investigate the tracker-only and
+reverse-MTU gaps:
+
+```sh
+dogrun --no-cache --packages python3,transmission_4 -- \
+  python3 -I -B tests/reference_transmission.py build/typebt
+dogrun --no-cache --packages python3,transmission_4 -- \
+  python3 -I -B tests/reference_clients.py inbound build/typebt --client transmission
+dogrun --no-cache --packages python3,qbittorrent-nox -- \
+  python3 -I -B tests/reference_utp.py build/typebt --profile mtu
+```
+
+These are diagnostic runs. Keep direct and relayed results separate.
+Public networking, VPN/interface-loss handling, local multicast discovery,
+hole punching, NAT traversal, proxy negotiation and protocol encryption
+remain outside this lab. Do not use this build with real tracker credentials
+or an existing library.

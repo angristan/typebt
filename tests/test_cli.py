@@ -31,6 +31,23 @@ class Scenario(unittest.TestCase):
 
 
 class Inspect(Scenario):
+    def test_quick_start_writes_a_new_trackerless_lab_once(self):
+        data = self.root / "data"
+        script = Path(__file__).resolve().parent / "fixtures" / "check-vector.py"
+        command = [sys.executable, "-I", "-B", script, "--write", data]
+        subprocess.run(command, capture_output=True, check=True, timeout=4)
+        sample = data / "sample.torrent"
+        row = json.loads(self.cli("inspect", sample, "--json").stdout)
+        self.assertEqual((row["info_hash"], row["trackers"]), (VECTOR["info_hash_sha1"], 0))
+        self.assertEqual((data / "sample.magnet").read_text().strip(),
+                         "magnet:?xt=urn:btih:" + row["info_hash"])
+        report = json.loads(self.cli("verify", sample, data, "--json").stdout)
+        self.assertEqual(report["verified_bytes"], VECTOR["total_bytes"])
+        sample.write_bytes(b"keep")
+        retry = subprocess.run(command, capture_output=True, timeout=4)
+        self.assertNotEqual(retry.returncode, 0)
+        self.assertEqual(sample.read_bytes(), b"keep")
+
     def test_exact_identity(self):
         for single in (True, False):
             f = Fixture(single)

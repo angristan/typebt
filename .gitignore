@@ -2,5 +2,6 @@
 /.cache/
 /.blood/
 /build/
+/lab/
 **/__pycache__/
 .DS_Store
