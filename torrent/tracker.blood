@@ -16,6 +16,11 @@ pub struct Announce {
     pub event: Event
 }
 
+/// An explicit negative answer invalidates a private session's permission.
+/// Never retain peer-supplied error text; some trackers echo passkeys.
+@derive(Copy)
+pub struct TrackerRefusal {}
+
 pub struct TrackerReply {
     pub interval: u64
     pub peers: Vec<std.sys.SocketAddr>
@@ -91,11 +96,11 @@ priv fn dictionary_peer(mut reply: TrackerReply, tree: Index, src: [u8], pos: u6
 }
 
 /// Parse canonical bencode. The caller applies network policy and scheduling.
-pub fn tracker_reply(src: [u8]) -> TrackerReply fails { Error } {
+pub fn tracker_reply(src: [u8]) -> TrackerReply fails { Error, TrackerRefusal } {
     if src.len() > REPLY_LIMIT { fail invalid(0, "tracker reply too large") }
     let tree = parse(src)?
     if lookup(tree, src, 0, "failure reason")?.is_some() {
-        fail invalid(0, "tracker rejected announce")
+        fail TrackerRefusal {}
     }
     let interval = unsigned(tree, src, require_key(tree, src, 0, "interval")?)?
     if interval == 0 { fail invalid(0, "invalid tracker interval") }
@@ -130,16 +135,16 @@ pub fn udp_connect(txid: u32) -> Vec<u8> {
     out
 }
 
-priv fn udp_header(src: [u8], txid: u32, action: u32, size: u64) fails { Error } {
+priv fn udp_header(src: [u8], txid: u32, action: u32, size: u64) fails { Error, TrackerRefusal } {
     if src.len() < 8 || src.len() > 65535 { fail invalid(0, "invalid tracker datagram size") }
     if std.bytes.load_u32_be(src, 4) != txid { fail invalid(4, "unexpected transaction ID") }
     let got = std.bytes.load_u32_be(src, 0)
-    if got == 3 { fail invalid(0, "tracker rejected request") }
+    if got == 3 { fail TrackerRefusal {} }
     if got != action { fail invalid(0, "unexpected tracker action") }
     if src.len() < size { fail invalid(src.len(), "short tracker datagram") }
 }
 
-pub fn udp_connect_reply(src: [u8], txid: u32) -> u64 fails { Error } {
+pub fn udp_connect_reply(src: [u8], txid: u32) -> u64 fails { Error, TrackerRefusal } {
     udp_header(src, txid, 0, 16)?
     std.bytes.load_u64_be(src, 8)
 }
@@ -169,7 +174,7 @@ pub fn udp_announce(connection: u64, txid: u32, key: u32, a: Announce) -> Vec<u8
 }
 
 /// The peer family is the family of the tracker socket.
-pub fn udp_announce_reply(src: [u8], txid: u32, family: std.sys.IpFamily) -> TrackerReply fails { Error } {
+pub fn udp_announce_reply(src: [u8], txid: u32, family: std.sys.IpFamily) -> TrackerReply fails { Error, TrackerRefusal } {
     udp_header(src, txid, 1, 20)?
     let interval = std.bytes.load_u32_be(src, 8).to_u64()
     if interval == 0 { fail invalid(8, "invalid tracker interval") }

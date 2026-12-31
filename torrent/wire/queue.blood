@@ -12,6 +12,8 @@ pub fn Queue.new() -> Queue {
 
 pub fn Queue.len(q: Queue) -> u64 { q.count }
 
+pub fn Queue.is_empty(q: Queue) -> bool { q.count == 0 }
+
 pub fn Queue.contains(q: Queue, block: Block) -> bool {
     for i in 0..q.count {
         if q.slots[i] == block { return true }
@@ -36,6 +38,10 @@ pub fn Queue.cancel(mut q: Queue, block: Block) -> bool {
         }
     }
     false
+}
+
+pub fn Queue.front(q: Queue) -> Option<Block> {
+    if q.count == 0 { .None } else { .Some(q.slots[0]) }
 }
 
 pub fn Queue.pop(mut q: Queue) -> Option<Block> {

@@ -1,0 +1,589 @@
+namespace wire
+
+priv fn emitted(mut c: Utp, now: u64) -> UtpPacket fails { UtpError } {
+    let .Some(p) = c.poll(now) else { fail .Header }
+    p
+}
+
+priv fn open_pair(mut client: Utp, seq: u16) -> Utp fails { UtpError } {
+    let syn = emitted(mut client, 0)?
+    let server = Utp.accept(syn.encode(), seq, 1000)?
+    let state = emitted(mut server, 2000)?
+    assert client.input(state.encode(), 3000)
+    assert client.phase() == .Open
+    server
+}
+
+test "utp SYN and STATE have network order, wrapped ID and caller clocks" {
+    let a = Utp.connect(65535)
+    let syn = emitted(mut a, 4294967297)?
+    assert std.bytes.eq(syn.encode(), b"\x41\x00\xff\xff\x00\x00\x00\x01\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00")
+    let b = Utp.accept(syn.encode(), 65535, 4294967306)?
+    assert b.receive_id() == 0
+    let state = emitted(mut b, 4294967307)?
+    assert std.bytes.eq(state.encode(), b"\x21\x00\xff\xff\x00\x00\x00\x0b\x00\x00\x00\x09\x00\x01\x00\x00\xff\xff\x00\x01")
+    assert a.input(state.encode(), 4294967310)
+    assert a.enqueue(b"A") == 1
+    let data = emitted(mut a, 4294967311)?
+    assert std.bytes.eq(data.encode(), b"\x01\x00\x00\x00\x00\x00\x00\x0f\x00\x00\x00\x03\x00\x01\x00\x00\x00\x02\xff\xfeA")
+    assert b.input(data.encode(), 4294967312)
+    assert b.phase() == .Open
+    assert std.bytes.eq(b.read(2), b"A")
+}
+
+test "utp linked unknown and long SACK skip safely and bit zero means ack plus two" {
+    let bytes = b"\x01\x63\x12\x34\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\xff\xfe\xff\xff\x01\x01Z\x00\x08\x81\x02\x03\x80\x00\x00\x00\x01x"
+    let p = UtpPacket.decode(bytes)?
+    assert p.sack == 2147680897
+    assert p.seq == 65534 && p.ack == 65535 && p.id == 4660 && p.window == 256
+    assert std.bytes.eq(p.payload, b"x")
+    assert std.bytes.eq(p.encode(), b"\x01\x01\x12\x34\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\xff\xfe\xff\xff\x00\x04\x81\x02\x03\x80x")
+    for n in 0..bytes.len() {
+        assert (try UtpPacket.decode(bytes[0..n])).is_err()
+    }
+    let raw = p.encode()
+    let size = raw.slice_mut(21, 22)
+    size[0] = 3
+    assert (try UtpPacket.decode(raw)).is_err()
+    let tag = raw.slice_mut(0, 1)
+    tag[0] = 2
+    assert (try UtpPacket.decode(raw)).is_err()
+    assert (try Utp.accept(bytes, 2, 0)).is_err()
+}
+
+test "utp duplicate SYN recovers lost STATE, ignores wrong IDs and forged future ACK" {
+    let a = Utp.connect(20)
+    let first = emitted(mut a, 0)?
+    let b = Utp.accept(first.encode(), 444, 10)?
+    let state = emitted(mut b, 20)?
+    state.id = 21
+    assert !a.input(state.encode(), 30)
+    assert a.poll(999999).is_none()
+    let again = emitted(mut a, 1000000)?
+    assert again.seq == 1 && again.id == 20
+    assert b.input(again.encode(), 1000001)
+    let response = emitted(mut b, 1000002)?
+    assert response.seq == 444
+    assert a.input(response.encode(), 1000003)
+    assert a.timeout_us() == 2000000
+    assert a.enqueue(b"abc") == 3
+    let data = emitted(mut a, 1000004)?
+    response.ack = 3
+    response.window = 0
+    assert a.input(response.encode(), 1000005)
+    assert a.in_flight() == 3
+    assert b.input(data.encode(), 1000006)
+    assert !b.input(first.encode(), 1000007)
+    assert a.input(emitted(mut b, 1000008)?.encode(), 1000009)
+    assert a.buffered() == 0
+}
+
+test "utp reverse stream wrap, duplicate, reordered FIN and selective accounting" {
+    let a = Utp.connect(200)
+    let b = open_pair(mut a, 65535)?
+    assert a.enqueue(b"go") == 2
+    assert b.input(emitted(mut a, 4000)?.encode(), 5000)
+    assert b.enqueue(b"a") == 1
+    let one = emitted(mut b, 6000)?
+    assert b.enqueue(b"bc") == 2
+    let two = emitted(mut b, 7000)?
+    b.close()
+    let fin = emitted(mut b, 8000)?
+    assert one.seq == 65535 && two.seq == 0 && fin.seq == 1
+    assert a.input(fin.encode(), 9000)
+    assert a.input(two.encode(), 10000)
+    assert a.input(two.encode(), 11000)
+    assert a.readable() == 0 && !a.eof() && a.receive_window() == UTP_BUFFER - 2
+    let selective = emitted(mut a, 12000)?
+    assert selective.ack == 65534 && selective.sack == 3
+    assert b.input(selective.encode(), 13000)
+    assert b.in_flight() == 1 && b.buffered() == 3
+    assert a.input(one.encode(), 14000)
+    assert a.input(one.encode(), 15000)
+    assert std.bytes.eq(a.read(1), b"a")
+    assert !a.eof()
+    assert std.bytes.eq(a.read(100), b"bc") && a.eof()
+    a.close()
+    let end = emitted(mut a, 16000)?
+    assert end.kind == .Fin && end.ack == 1
+    assert b.input(end.encode(), 17000)
+    assert b.phase() == .Closed && b.buffered() == 0
+    assert b.input(end.encode(), 18000)
+    assert a.input(emitted(mut b, 19000)?.encode(), 20000)
+    assert a.phase() == .Closed && a.next_timer(20000).is_none()
+}
+
+test "utp three SACKs trigger fast retransmit without double charging" {
+    let a = Utp.connect(8)
+    let b = open_pair(mut a, 7)?
+    assert a.enqueue(b"a") == 1
+    let lost = emitted(mut a, 4000)?
+    for i in 0..3 {
+        assert a.enqueue(b"b") == 1
+        let later = emitted(mut a, 5000 + i)?
+        assert b.input(later.encode(), 6000 + i)
+    }
+    let ack = emitted(mut b, 7000)?
+    assert ack.sack == 7
+    assert a.input(ack.encode(), 8000)
+    assert a.buffered() == 4 && a.in_flight() == 1
+    let before = a.congestion_window()
+    let retry = emitted(mut a, 9000)?
+    assert retry.seq == lost.seq && std.bytes.eq(retry.payload, lost.payload)
+    assert a.congestion_window() == before / 2
+    assert a.input(ack.encode(), 10000)
+    assert a.poll(10001).is_none()
+    assert b.input(retry.encode(), 11000)
+    assert std.bytes.eq(b.read(10), b"abbb")
+    assert a.input(emitted(mut b, 12000)?.encode(), 13000)
+    assert a.buffered() == 0 && a.in_flight() == 0
+}
+
+test "utp delay across clock wrap yields then expires after two minutes" {
+    let a = Utp.connect(42)
+    let syn = emitted(mut a, 0)?
+    let b = Utp.accept(syn.encode(), 99, 0)?
+    let state = emitted(mut b, 1)?
+    state.difference = 4294967280
+    assert a.input(state.encode(), 3)
+    let chunk = Vec.filled<u8>(1200, 7)
+    assert a.enqueue(chunk) == 1200
+    assert b.input(emitted(mut a, 5)?.encode(), 6)
+    let reply = emitted(mut b, 7)?
+    reply.difference = 200000
+    let before = a.congestion_window()
+    assert a.input(reply.encode(), 8)
+    assert a.congestion_window() < before
+    let reduced = a.congestion_window()
+    assert a.enqueue(chunk) == 1200
+    assert b.input(emitted(mut a, 121000000)?.encode(), 121000001)
+    let fresh = emitted(mut b, 121000002)?
+    fresh.difference = 200000
+    assert a.input(fresh.encode(), 121000003)
+    assert a.congestion_window() > reduced
+}
+
+test "utp 1500 to 1280 IPv6 retains packet boundaries on PTB and silent loss" {
+    for mode in 0..2 {
+        let a = Utp.connect(10)
+        let b = open_pair(mut a, 50)?
+        let payload = Vec.filled<u8>(4000, 77)
+        assert a.enqueue(payload) == 4000
+        let lost = emitted(mut a, 4000)?
+        assert lost.payload.len() == 1200
+        let now: u64 = 4001
+        if mode == 0 {
+            assert !a.packet_too_big(20, 1280)
+            assert a.packet_too_big(lost.seq, 1280)
+        } else {
+            now = 504000
+            // No signal: the adapter silently lost the first datagram.
+            assert a.next_timer(now - 1).is_some()
+        }
+        let retry = emitted(mut a, now)?
+        assert retry.seq == lost.seq && std.bytes.eq(retry.payload, lost.payload)
+        assert retry.encode().len() + 48 <= 1280
+        if mode == 1 { assert a.congestion_window() == 150 && a.timeout_us() == 1000000 }
+        assert b.input(retry.encode(), now + 1)
+        assert a.input(emitted(mut b, now + 2)?.encode(), now + 3)
+        for i in 1..32 {
+            if a.buffered() == 0 { break }
+            let t = now + i * 1000
+            let packet = emitted(mut a, t)?
+            assert packet.encode().len() + 48 <= 1280
+            assert b.input(packet.encode(), t + 1)
+            assert a.input(emitted(mut b, t + 2)?.encode(), t + 3)
+        }
+        assert a.buffered() == 0 && a.phase() == .Open
+        assert std.bytes.eq(b.read(5000), payload)
+    }
+}
+
+test "utp bounded send and receive windows stop and resume the stream" {
+    let a = Utp.connect(11)
+    let b = open_pair(mut a, 0)?
+    let full = Vec.filled<u8>(UTP_BUFFER + 1, 123)
+    assert a.enqueue(full) == UTP_BUFFER && a.enqueue(b"x") == 0
+    for i in 0..100 {
+        if a.buffered() == 0 { break }
+        let t = 5000 + i * 1000
+        assert b.input(emitted(mut a, t)?.encode(), t + 1)
+        assert a.input(emitted(mut b, t + 2)?.encode(), t + 3)
+    }
+    assert a.buffered() == 0 && b.receive_window() == 0
+    assert a.enqueue(b"after") == 5
+    assert a.poll(105000).is_none()
+    assert std.bytes.eq(b.read(2), b"{{")
+    assert b.poll(106000).is_some()
+    let .Some(refresh) = b.next_timer(106000) else { fail UtpError.Header }
+    assert refresh == 1106000 && b.poll(refresh - 1).is_none()
+    assert a.input(emitted(mut b, refresh)?.encode(), refresh + 1)
+    let part = emitted(mut a, 1106002)?
+    assert std.bytes.eq(part.payload, b"af")
+    assert b.input(part.encode(), 1106003)
+    assert b.receive_window() == 0
+    assert b.read(UTP_BUFFER - 2).len() == UTP_BUFFER - 2
+    assert std.bytes.eq(b.read(10), b"af")
+    assert a.input(emitted(mut b, 1106004)?.encode(), 1106005)
+    assert std.bytes.eq(emitted(mut a, 1106006)?.payload, b"ter")
+}
+
+test "utp loss backoff terminates, passive opens expire and reset stops both sides" {
+    let c = Utp.connect(0)
+    let syn = emitted(mut c, 0)?
+    let b = Utp.accept(syn.encode(), 5, 0)?
+    assert b.poll(1).is_some()
+    assert b.poll(60000000).is_none() && b.phase() == .TimedOut
+    let t: u64 = 0
+    for i in 0..7 {
+        let .Some(end) = c.next_timer(t) else { fail UtpError.Header }
+        assert end > t && end <= t + 16000000
+        assert c.poll(end - 1).is_none()
+        assert c.poll(end).is_some() == (i < 6)
+        t = end
+    }
+    assert c.phase() == .TimedOut && c.next_timer(t).is_none()
+    let client = Utp.connect(3)
+    let server = open_pair(mut client, 7)?
+    assert server.input(client.reset(5000).encode(), 6000)
+    assert client.phase() == .Reset && server.phase() == .Reset
+    assert server.enqueue(b"no") == 0 && server.poll(6001).is_none()
+}
+
+test "utp three duplicate cumulative ACKs retransmit once and stale ACK cannot release new data" {
+    let a = Utp.connect(8)
+    let b = open_pair(mut a, 17)?
+    assert a.enqueue(b"first") == 5
+    let first = emitted(mut a, 4000)?
+    assert b.input(first.encode(), 5000)
+    let old = emitted(mut b, 6000)?
+    assert a.input(old.encode(), 7000)
+    assert a.enqueue(b"second") == 6
+    let second = emitted(mut a, 8000)?
+    for i in 0..3 {
+        assert a.input(old.encode(), 9000 + i)
+        if i < 2 { assert a.poll(9000 + i).is_none() }
+    }
+    let retry = emitted(mut a, 10000)?
+    assert retry.seq == second.seq && std.bytes.eq(retry.payload, b"second")
+    assert a.poll(10001).is_none()
+    assert b.input(retry.encode(), 11000)
+    assert a.input(emitted(mut b, 12000)?.encode(), 13000)
+    assert a.enqueue(b"third") == 5
+    assert a.poll(14000).is_some()
+    old.sack = 4294967295
+    assert a.input(old.encode(), 15000)
+    assert a.in_flight() == 5 && a.buffered() == 5
+}
+
+test "utp a permanently zero remote window cannot strand queued writes indefinitely" {
+    let a = Utp.connect(9)
+    let syn = emitted(mut a, 0)?
+    let b = Utp.accept(syn.encode(), 44, 1)?
+    let p = emitted(mut b, 2)?
+    p.window = 0
+    assert a.input(p.encode(), 3)
+    assert a.enqueue(b"waiting") == 7
+    assert a.poll(4).is_none()
+    let end: u64 = 60000004
+    let now: u64 = 4
+    let probes: u64 = 0
+    while now < end {
+        let .Some(due) = a.next_timer(now) else { fail UtpError.Header }
+        assert due > now && due <= end
+        assert a.poll(due - 1).is_none()
+        if due == end { break }
+        let packet = emitted(mut a, due)?
+        assert packet.kind == .State && packet.seq == 2 && packet.payload.is_empty()
+        assert a.poll(due).is_none()
+        assert a.buffered() == 7 && a.in_flight() == 0
+        p.timestamp = due.to_u32()
+        assert a.input(p.encode(), due)
+        probes += 1
+        assert probes <= 12
+        now = due
+    }
+    assert probes >= 5
+    assert a.poll(end).is_none() && a.phase() == .TimedOut
+    assert a.next_timer(end).is_none()
+}
+
+test "utp multi-buffer transfer with reversed bursts, duplicates, DATA and ACK loss" {
+    let a = Utp.connect(5000)
+    let b = open_pair(mut a, 40000)?
+    let source = Vec.filled<u8>(3 * UTP_BUFFER + 17, 0)
+    for i in 0..source.len() { source[i] = (i % 251).to_u8() }
+    let accepted: u64 = 0
+    let received: u64 = 0
+    let sent: u64 = 0
+    let discarded: u64 = 0
+    for tick in 1..2000 {
+        let now = tick * 100000
+        accepted += a.enqueue(source.view_of()[accepted..source.len()])
+        assert a.buffered() <= UTP_BUFFER && a.in_flight() <= a.buffered()
+        let burst: Vec<UtpPacket> = []
+        for i in 0..32 {
+            let .Some(p) = a.poll(now + i) else { break }
+            assert p.kind == .Data && p.encode().len() + 48 <= 1280
+            sent += 1
+            if sent % 17 == 0 {
+                discarded += 1
+            } else {
+                burst.push(move p)
+            }
+        }
+        for i in 0..burst.len() {
+            let raw = burst[burst.len() - i - 1].encode()
+            assert b.input(raw, now + 100 + i)
+            if i % 3 == 0 { assert b.input(raw, now + 100 + i) }
+        }
+        assert b.readable() + b.receive_window() <= UTP_BUFFER
+        let chunk = b.read(4093)
+        assert received + chunk.len() <= accepted
+        assert std.bytes.eq(chunk, source.view_of()[received..received + chunk.len()])
+        received += chunk.len()
+        if b.poll(now + 200) is .Some(ack) {
+            if tick % 11 != 0 { assert a.input(ack.encode(), now + 300) }
+        }
+        if received == source.len() && a.buffered() == 0 { break }
+    }
+    assert discarded > 0 && accepted == source.len() && received == accepted
+    assert a.buffered() == 0 && b.receive_window() == UTP_BUFFER
+}
+
+test "utp a wrapped fresh window survives stale zero, equal timestamp and stale ACK" {
+    let a = Utp.connect(8)
+    let syn = emitted(mut a, 0)?
+    let b = Utp.accept(syn.encode(), 90, 4294967293)?
+    let p = emitted(mut b, 4294967294)?
+    p.window = 0
+    assert a.input(p.encode(), 2)
+    assert a.enqueue(b"abcdef") == 6 && a.poll(3).is_none()
+    p.timestamp = 1
+    p.window = 2
+    assert a.input(p.encode(), 4)
+    p.timestamp = 4294967295
+    p.window = 0
+    assert a.input(p.encode(), 5)
+    p.timestamp = 1
+    assert a.input(p.encode(), 6)
+    p.timestamp = 4294967294
+    p.window = 5000
+    assert a.input(p.encode(), 7)
+    let data = emitted(mut a, 8)?
+    assert std.bytes.eq(data.payload, b"ab") && a.poll(9).is_none()
+    // Advancing the ACK takes precedence even if the peer clock reset.
+    p.ack = data.seq
+    p.timestamp = 4294967293
+    p.window = 1
+    assert a.input(p.encode(), 10)
+    p.ack = 1
+    p.timestamp = 9
+    p.window = 0
+    assert a.input(p.encode(), 11)
+    assert std.bytes.eq(emitted(mut a, 12)?.payload, b"c")
+    assert a.poll(13).is_none() && a.in_flight() == 1
+}
+
+test "utp persist before first DATA uses non-consuming STATE and does not promote passive open" {
+    let a = Utp.connect(65535)
+    let syn = emitted(mut a, 0)?
+    let b = Utp.accept(syn.encode(), 0, 1)?
+    let state = emitted(mut b, 2)?
+    state.window = 0
+    assert a.input(state.encode(), 3)
+    assert a.enqueue(b"go") == 2 && a.poll(4).is_none()
+    let .Some(due) = a.next_timer(4) else { fail UtpError.Header }
+    assert due == 500004 && a.poll(due - 1).is_none()
+    let probe = emitted(mut a, due)?
+    assert probe.kind == .State && probe.seq == 2 && probe.id == 0 && probe.ack == 65535
+    assert probe.encode().len() == 20 && a.poll(due).is_none()
+    assert b.input(probe.encode(), due + 1)
+    assert b.phase() == .Accepting
+    let credit = emitted(mut b, due + 2)?
+    assert credit.kind == .State && credit.seq == 0 && credit.ack == 1
+    assert b.poll(due + 2).is_none()
+    assert a.input(credit.encode(), due + 3)
+    let first = emitted(mut a, due + 4)?
+    assert first.kind == .Data && first.seq == 2 && std.bytes.eq(first.payload, b"go")
+    assert b.input(first.encode(), due + 5)
+    assert b.phase() == .Open && std.bytes.eq(b.read(2), b"go")
+    assert a.input(emitted(mut b, due + 6)?.encode(), due + 7)
+    assert a.next_timer(due + 7).is_none() && b.next_timer(due + 7).is_none()
+}
+
+test "utp reverse direction zero credit before first DATA recovers without ACK ping pong" {
+    let a = Utp.connect(12)
+    let b = open_pair(mut a, 23)?
+    assert a.enqueue(b"request") == 7
+    let first = emitted(mut a, 4000)?
+    first.window = 0
+    assert b.input(first.encode(), 4001)
+    assert b.enqueue(b"reply") == 5
+    assert a.input(emitted(mut b, 4002)?.encode(), 4003)
+    assert b.poll(4004).is_none()
+    let .Some(due) = b.next_timer(4004) else { fail UtpError.Header }
+    let probe = emitted(mut b, due)?
+    assert probe.kind == .State && probe.seq == 23
+    assert a.input(probe.encode(), due + 1)
+    let reply = emitted(mut a, due + 2)?
+    assert reply.kind == .State && a.poll(due + 2).is_none()
+    assert b.input(reply.encode(), due + 3)
+    let data = emitted(mut b, due + 4)?
+    assert data.kind == .Data && data.seq == 23 && std.bytes.eq(data.payload, b"reply")
+    assert b.poll(due + 5).is_none()
+}
+
+test "utp lost all reopening updates and first probe, duplicate DATA recovers exact remaining credit" {
+    let a = Utp.connect(11)
+    let b = open_pair(mut a, 0)?
+    let full = Vec.filled<u8>(UTP_BUFFER, 123)
+    assert a.enqueue(full) == UTP_BUFFER
+    let last: u16 = 0
+    let tail: Vec<u8> = []
+    for i in 0..100 {
+        if a.buffered() == 0 { break }
+        let t = 5000 + i * 1000
+        let p = emitted(mut a, t)?
+        last = p.seq
+        tail = p.payload.clone()
+        assert b.input(p.encode(), t + 1)
+        assert a.input(emitted(mut b, t + 2)?.encode(), t + 3)
+    }
+    assert b.receive_window() == 0 && a.buffered() == 0
+    assert a.enqueue(b"after") == 5 && a.poll(105000).is_none()
+    assert b.read(2).len() == 2
+    for i in 0..3 {
+        let update = emitted(mut b, 106000 + i * 1000000)?
+        assert update.window == 2 && update.kind == .State
+    }
+    assert b.next_timer(2106000).is_none()
+    let rtt = a.rtt_us()
+    let lost = emitted(mut a, 2106001)?
+    assert lost.seq == last && std.bytes.eq(lost.payload, tail)
+    assert a.poll(2106001).is_none()
+    let .Some(due) = a.next_timer(2106001) else { fail UtpError.Header }
+    assert due == 3106001
+    let probe = emitted(mut a, due)?
+    assert probe.kind == .Data && probe.seq == last && std.bytes.eq(probe.payload, tail)
+    assert a.in_flight() == 0 && a.buffered() == 5
+    assert b.input(probe.encode(), due + 1)
+    assert b.receive_window() == 2 && b.readable() == UTP_BUFFER - 2
+    let state = emitted(mut b, due + 2)?
+    assert state.ack == last && state.window == 2
+    assert a.input(state.encode(), due + 3)
+    assert a.rtt_us() == rtt && a.retransmissions() == 2
+    let fresh = emitted(mut a, due + 4)?
+    assert fresh.seq == last + 1 && std.bytes.eq(fresh.payload, b"af")
+    assert a.poll(due + 4).is_none() && a.in_flight() == 2
+    assert b.input(fresh.encode(), due + 5)
+    assert b.receive_window() == 0
+    assert b.read(UTP_BUFFER - 2).len() == UTP_BUFFER - 2
+    assert std.bytes.eq(b.read(5), b"af")
+    assert a.input(emitted(mut b, due + 6)?.encode(), due + 7)
+    let rest = emitted(mut a, due + 8)?
+    assert std.bytes.eq(rest.payload, b"ter")
+    assert b.input(rest.encode(), due + 9)
+    assert std.bytes.eq(b.read(100), b"ter")
+    assert a.input(emitted(mut b, due + 10)?.encode(), due + 11)
+    assert a.next_timer(due + 11).is_none() && a.buffered() == 0
+}
+
+test "utp delayed socket send moves SYN and DATA deadlines and excludes queue time from RTT" {
+    let a = Utp.connect(0)
+    let syn = emitted(mut a, 1)?
+    a.sent_at(syn.seq, 3000000)
+    let .Some(syn_due) = a.next_timer(3000000) else { fail UtpError.Header }
+    assert syn_due == 4000000 && a.poll(3000000).is_none()
+    let b = Utp.accept(syn.encode(), 40, 3000100)?
+    assert a.input(emitted(mut b, 3000101)?.encode(), 3000200)
+    assert a.rtt_us() == 200 && a.retransmissions() == 0
+    assert a.enqueue(b"queued") == 6
+    let data = emitted(mut a, 3000300)?
+    a.sent_at(data.seq, 6000000)
+    a.sent_at(syn.seq, 6000001)
+    let .Some(due) = a.next_timer(6000001) else { fail UtpError.Header }
+    assert due == 6500000 && a.poll(6000001).is_none()
+    assert b.input(data.encode(), 6000200)
+    assert a.input(emitted(mut b, 6000201)?.encode(), 6000600)
+    assert a.rtt_us() == 250 && a.buffered() == 0
+    a.sent_at(data.seq, 7000000)
+    assert a.next_timer(7000000).is_none() && a.rtt_us() == 250
+}
+
+test "utp ACK while a retransmit is retained cannot retime the next packet or sample a retry" {
+    let a = Utp.connect(7)
+    let b = open_pair(mut a, 88)?
+    assert a.enqueue(b"a") == 1
+    let first = emitted(mut a, 4000)?
+    assert a.enqueue(b"b") == 1
+    let second = emitted(mut a, 4100)?
+    assert b.input(first.encode(), 4200)
+    let ack = emitted(mut b, 4300)?
+    let retry = emitted(mut a, 504000)?
+    assert retry.seq == first.seq && a.retransmissions() == 1
+    a.sent_at(retry.seq, 600000)
+    let .Some(due) = a.next_timer(600000) else { fail UtpError.Header }
+    assert due == 1600000
+    let again = emitted(mut a, due)?
+    assert a.input(ack.encode(), due + 1)
+    assert a.rtt_us() == 3000 && a.in_flight() == 1
+    a.sent_at(again.seq, due + 2)
+    let .Some(other) = a.next_timer(due + 2) else { fail UtpError.Header }
+    assert other == 4100 + a.timeout_us()
+    assert b.input(second.encode(), due + 3)
+    assert a.input(emitted(mut b, due + 4)?.encode(), due + 5)
+    assert a.buffered() == 0 && a.next_timer(due + 6).is_none()
+}
+
+test "utp same-tick SACK prevents old credit replay, even after a retained packet was SACKed" {
+    let a = Utp.connect(12)
+    let b = open_pair(mut a, 5)?
+    assert a.enqueue(b"a") == 1
+    let first = emitted(mut a, 4000)?
+    assert a.enqueue(b"b") == 1
+    let second = emitted(mut a, 4001)?
+    assert b.input(second.encode(), 4002)
+    let p = emitted(mut b, 4003)?
+    assert p.sack == 1
+    p.window = 1
+    assert a.input(p.encode(), 4004)
+    let rtt = a.rtt_us()
+    a.sent_at(second.seq, 4005)
+    p.sack = 0
+    p.window = 2
+    assert a.input(p.encode(), 4006)
+    assert a.enqueue(b"c") == 1 && a.poll(4007).is_none()
+    assert a.in_flight() == 1 && a.buffered() == 3 && a.rtt_us() == rtt
+    assert b.input(first.encode(), 4008)
+    assert a.input(emitted(mut b, 4009)?.encode(), 4010)
+    assert a.rtt_us() == (7 * rtt + 10) / 8
+    assert std.bytes.eq(emitted(mut a, 4011)?.payload, b"c")
+}
+
+test "utp a zero reply to repeated DATA keeps the backoff and emits no extra ACK" {
+    let a = Utp.connect(8)
+    let b = open_pair(mut a, 11)?
+    assert a.enqueue(b"x") == 1
+    let x = emitted(mut a, 4000)?
+    assert b.input(x.encode(), 5000)
+    let state = emitted(mut b, 6000)?
+    state.window = 0
+    assert a.input(state.encode(), 7000)
+    assert a.enqueue(b"y") == 1 && a.poll(7001).is_none()
+    let now: u64 = 7001
+    let interval: u64 = 500000
+    for _ in 0..6 {
+        let .Some(due) = a.next_timer(now) else { fail UtpError.Header }
+        assert due == now + interval
+        let p = emitted(mut a, due)?
+        assert p.kind == .Data && p.seq == x.seq && std.bytes.eq(p.payload, b"x")
+        state.timestamp = due.to_u32()
+        assert a.input(state.encode(), due + 1)
+        assert a.poll(due + 1).is_none()
+        assert a.in_flight() == 0 && a.buffered() == 1
+        interval = std.num.min(8000000, interval * 2)
+        now = due
+    }
+    assert a.poll(60007001).is_none() && a.phase() == .TimedOut
+}

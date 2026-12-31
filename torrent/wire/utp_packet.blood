@@ -1,0 +1,108 @@
+namespace wire
+
+@derive(Copy, Eq)
+pub enum UtpKind {
+    Data
+    Fin
+    State
+    Reset
+    Syn
+}
+
+/// The connection tracks at most 32 packets. Higher SACK bits are outside
+/// its send window; decode validates the entire chain before skipping them.
+pub struct UtpPacket {
+    pub kind: UtpKind
+    pub id: u16
+    pub timestamp: u32
+    pub difference: u32
+    pub window: u32
+    pub seq: u16
+    pub ack: u16
+    pub sack: u32
+    pub payload: Vec<u8>
+}
+
+@derive(Copy)
+pub enum UtpError {
+    Header
+    Extension
+    Payload
+    ExpectedSyn
+}
+
+priv fn utp_body_ok(kind: UtpKind, bytes: u64) -> bool {
+    match kind {
+        .Data => bytes > 0
+        .Fin => true
+        _ => bytes == 0
+    }
+}
+
+pub fn UtpPacket.decode(bytes: [u8]) -> UtpPacket fails { UtpError } {
+    let n = bytes.len()
+    if n < 20 || n > 65507 { fail .Header }
+    let kind: UtpKind = match bytes[0] {
+        1 => .Data
+        17 => .Fin
+        33 => .State
+        49 => .Reset
+        65 => .Syn
+        _ => fail .Header
+    }
+    let ext = bytes[1]
+    let pos: u64 = 20
+    let mask: u32 = 0
+    let seen = false
+    while ext != 0 {
+        if pos + 2 > n { fail .Extension }
+        let size = bytes[pos + 1].to_u64()
+        if pos + 2 + size > n { fail .Extension }
+        if ext == 1 {
+            if seen || size < 4 || size % 4 != 0 { fail .Extension }
+            seen = true
+            mask = std.bytes.load_u32_le(bytes, pos + 2)
+        }
+        ext = bytes[pos]
+        pos += 2 + size
+    }
+    if !utp_body_ok(kind, n - pos) { fail .Payload }
+    UtpPacket {
+        kind: kind, id: std.bytes.load_u16_be(bytes, 2),
+        timestamp: std.bytes.load_u32_be(bytes, 4),
+        difference: std.bytes.load_u32_be(bytes, 8),
+        window: std.bytes.load_u32_be(bytes, 12),
+        seq: std.bytes.load_u16_be(bytes, 16), ack: std.bytes.load_u16_be(bytes, 18),
+        sack: mask, payload: bytes[pos..n].to_vec()
+    }
+}
+
+/// Canonical encoding. Invalid locally constructed packets yield no bytes.
+pub fn UtpPacket.encode(p: UtpPacket) -> std.bytes.Bytes {
+    let size: u64 = if p.sack == 0 { 20 } else { 26 }
+    if !utp_body_ok(p.kind, p.payload.len()) || p.payload.len() > 65507 - size {
+        return std.bytes.Bytes.new()
+    }
+    let out = std.bytes.Bytes.with_capacity(size + p.payload.len())
+    let tag: u8 = match p.kind {
+        .Data => 1
+        .Fin => 17
+        .State => 33
+        .Reset => 49
+        .Syn => 65
+    }
+    out.push_byte(tag)
+    out.push_byte(if p.sack == 0 { 0 } else { 1 })
+    out.push_u16_be(p.id)
+    out.push_u32_be(p.timestamp)
+    out.push_u32_be(p.difference)
+    out.push_u32_be(p.window)
+    out.push_u16_be(p.seq)
+    out.push_u16_be(p.ack)
+    if p.sack != 0 {
+        out.push_u16_be(4)
+        out.push_u32_le(p.sack)
+    }
+    out.push_bytes(p.payload)
+    out
+}

@@ -1,0 +1,96 @@
+namespace wire
+
+pub const FAST_BIT: u8 = 0x04
+pub const FAST_SET_LIMIT: u64 = 32
+
+/// Advertise BEP 6 on a complete local handshake without disturbing BEP 10,
+/// hybrid upgrade support or any other reserved flags.
+pub fn enable_fast(mut hello: std.bytes.Bytes) fails { Error } {
+    if hello.len() != 68 || !std.bytes.eq(hello.view_range(0, 20), b"\x13BitTorrent protocol") {
+        fail .BadHandshake
+    }
+    let last = hello.slice_mut(27, 28)
+    last[0] = last[0] | FAST_BIT
+}
+
+/// Pass reserved[7] (byte 27 of the handshake) from each validated hello.
+pub fn fast_enabled(local_last: u8, remote_last: u8) -> bool {
+    (local_last & remote_last & FAST_BIT) != 0
+}
+
+@derive(Copy, Eq)
+pub enum FastMessage {
+    Suggest { index: u32 }
+    HaveAll
+    HaveNone
+    Reject { block: Block }
+    Allowed { index: u32 }
+}
+
+/// Input excludes the four-byte prefix. None leaves non-Fast messages to
+/// decode(). All five Fast opcodes require bilateral negotiation. The caller
+/// enforces initial availability ordering and matches rejects to requests.
+pub fn decode_fast(body: [u8], pieces: u64, negotiated: bool) -> Option<FastMessage> fails { Error } {
+    if body.is_empty() || body[0] < 13 || body[0] > 17 { return .None }
+    if !negotiated { fail .BadHandshake }
+    let id = body[0]
+    if id == 16 {
+        let .Reject { block } = decode(body, pieces)? else { fail .BadBlock }
+        return .Some(.Reject { block })
+    }
+    if id == 14 || id == 15 {
+        if body.len() != 1 { fail .BadLength }
+        if id == 14 { return .Some(.HaveAll) }
+        return .Some(.HaveNone)
+    }
+    if body.len() != 5 { fail .BadLength }
+    let index = std.bytes.load_u32_be(body, 1)
+    if index.to_u64() >= pieces { fail .BadIndex }
+    if id == 13 { .Some(.Suggest { index }) } else { .Some(.Allowed { index }) }
+}
+
+priv fn fast_index(id: u8, index: u32) -> std.bytes.Bytes {
+    let out = header(5, id)
+    out.push_u32_be(index)
+    out
+}
+
+/// Includes the four-byte prefix. As with encode(), the sender checks the
+/// index against the torrent and sends only on a negotiated connection.
+pub fn encode_fast(message: FastMessage) -> std.bytes.Bytes {
+    match message {
+        .Suggest { index } => fast_index(13, index)
+        .HaveAll => header(1, 14)
+        .HaveNone => header(1, 15)
+        .Reject { block } => encode(.Reject { block })
+        .Allowed { index } => fast_index(17, index)
+    }
+}
+
+/// Receiver IP in network byte order. BEP 6 defines only IPv4; return no
+/// grants for other widths, invalid identities or unaddressable torrents.
+/// Cap work even for a collision-heavy stream: return the canonical prefix
+/// reached after 128 digests rather than inventing fallback indices.
+pub fn allowed_fast(ip: [u8], info_hash: [u8], pieces: u64, k: u64) -> Vec<u32> {
+    if ip.len() != 4 || info_hash.len() != 20 || pieces == 0 || pieces > 4294967296 || k == 0 {
+        return []
+    }
+    let target = std.num.min(FAST_SET_LIMIT, std.num.min(pieces, k))
+    let indices = Vec.with_capacity<u32>(target)
+    let seed: [u8; 24] = [0; 24]
+    for i in 0..3 { seed[i] = ip[i] }
+    for i in 0..20 { seed[4 + i] = info_hash[i] }
+    let digest = std.crypto.sha1(seed)
+    for round in 0..128 {
+        if round > 0 { digest = std.crypto.sha1(digest) }
+        for i in 0..5 {
+            let word = std.bytes.load_u32_be(digest, 4 * i)
+            let index = (word.to_u64() % pieces).to_u32()
+            if !indices.contains(index) {
+                indices.push(index)
+                if indices.len() == target { return move indices }
+            }
+        }
+    }
+    indices
+}

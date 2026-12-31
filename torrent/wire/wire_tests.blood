@@ -64,10 +64,11 @@ test "control messages match independent network byte vectors" {
     roundtrip(.Have { index: 16909060 }, b"\x00\x00\x00\x05\x04\x01\x02\x03\x04", 16909061)?
 }
 
-test "request and cancel preserve big endian offsets and lengths" {
+test "request, cancel and reject preserve big endian offsets and lengths" {
     let b = Block { index: 258, begin: 16909060, length: 16384 }
     roundtrip(.Request { block: b }, b"\x00\x00\x00\x0d\x06\x00\x00\x01\x02\x01\x02\x03\x04\x00\x00\x40\x00", 259)?
     roundtrip(.Cancel { block: b }, b"\x00\x00\x00\x0d\x08\x00\x00\x01\x02\x01\x02\x03\x04\x00\x00\x40\x00", 259)?
+    roundtrip(.Reject { block: b }, b"\x00\x00\x00\x0d\x10\x00\x00\x01\x02\x01\x02\x03\x04\x00\x00\x40\x00", 259)?
 }
 
 test "piece prefix counts payload, encoded header leaves it to caller" {
@@ -80,7 +81,7 @@ test "piece prefix counts payload, encoded header leaves it to caller" {
 }
 
 test "every fixed message rejects all shorter nonempty bodies and extra bytes" {
-    let ids: [u64; 7] = [0, 1, 2, 3, 4, 6, 8]
+    let ids: [u64; 8] = [0, 1, 2, 3, 4, 6, 8, 16]
     for id in ids {
         let size: u64 = if id <= 3 { 1 } else if id == 4 { 5 } else { 13 }
         let frame: [u8; 15] = [0; 15]
@@ -102,8 +103,8 @@ test "piece requires complete header and 1 through 16384 bytes" {
     assert (try decode(frame, 1)).is_err()
 }
 
-test "request and cancel reject zero, oversized and overflowing spans" {
-    let ids: [u64; 2] = [6, 8]
+test "request, cancel and reject reject zero, oversized and overflowing spans" {
+    let ids: [u64; 3] = [6, 8, 16]
     for id in ids {
         let body: [u8; 13] = [0; 13]
         body[0] = id.to_u8()
@@ -144,6 +145,7 @@ test "bitfield padding is low order for every partial byte width" {
 
 test "unsupported ids are identified without interpreting extension bytes" {
     for id in 9..256 {
+        if id == 16 { continue }
         let body: [u8; 3] = [id.to_u8(), 128, 255]
         let m = decode(body, 0)?
         assert m == .Unknown { id: id.to_u8() }

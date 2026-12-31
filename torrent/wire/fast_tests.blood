@@ -1,0 +1,138 @@
+namespace wire
+
+test "Fast handshake preserves existing extension and upgrade flags" {
+    let hello = handshake(HASH, LOCAL)
+    let flags = hello.slice_mut(20, 28)
+    flags[0] = 128
+    flags[5] = 16
+    flags[7] = 0x91
+    enable_fast(mut hello)?
+    enable_fast(mut hello)?
+    assert std.bytes.eq(hello.view_range(20, 28), b"\x80\x00\x00\x00\x00\x10\x00\x95")
+    assert std.bytes.eq(check_handshake(hello, HASH, REMOTE)?, LOCAL)
+    let bad = handshake(HASH, b"")
+    assert (try enable_fast(mut bad)).is_err()
+    let prefix = hello.slice_mut(0, 1)
+    prefix[0] = 18
+    assert (try enable_fast(mut hello)).is_err()
+}
+
+test "Fast requires reserved bit 2 at both ends independently of other bits" {
+    for local in 0..256 {
+        for remote in 0..256 {
+            let both = local % 8 >= 4 && remote % 8 >= 4
+            assert fast_enabled(local.to_u8(), remote.to_u8()) == both
+        }
+    }
+}
+
+priv fn fast_vector(message: FastMessage, expected: [u8], count: u64) fails { Error } {
+    let encoded = encode_fast(message)
+    assert std.bytes.eq(encoded, expected)
+    let body = encoded.view_range(4, encoded.len())
+    assert std.bytes.load_u32_be(encoded, 0).to_u64() == body.len()
+    assert decode_fast(body, count, true)? == .Some(message)
+    assert (try decode_fast(body, count, false)).is_err()
+}
+
+test "Fast wire vectors include big endian lengths indices and reject triples" {
+    fast_vector(.Suggest { index: 16909060 }, b"\x00\x00\x00\x05\x0d\x01\x02\x03\x04", 16909061)?
+    fast_vector(.HaveAll, b"\x00\x00\x00\x01\x0e", 0)?
+    fast_vector(.HaveNone, b"\x00\x00\x00\x01\x0f", 0)?
+    let block = Block { index: 1, begin: 258, length: 16384 }
+    fast_vector(.Reject { block }, b"\x00\x00\x00\x0d\x10\x00\x00\x00\x01\x00\x00\x01\x02\x00\x00\x40\x00", 2)?
+    fast_vector(.Allowed { index: std.u32.MAX }, b"\x00\x00\x00\x05\x11\xff\xff\xff\xff", 4294967296)?
+}
+
+test "Fast exact lengths and negotiation apply to every opcode" {
+    let body: [u8; 15] = [0; 15]
+    body[12] = 1
+    for id in 13..18 {
+        body[0] = id.to_u8()
+        let size: u64 = if id == 16 { 13 } else if id == 14 || id == 15 { 1 } else { 5 }
+        for n in 1..16 {
+            assert (try decode_fast(body[0..n], 1, true)).is_ok() == (n == size)
+            assert (try decode_fast(body[0..n], 1, false)).is_err()
+        }
+    }
+}
+
+test "Fast validates all indices and delegates reject block validation" {
+    let ids: [u8; 3] = [13, 16, 17]
+    for id in ids {
+        let body: [u8; 13] = [0; 13]
+        body[0] = id
+        body[4] = 3
+        body[12] = 1
+        let n: u64 = if id == 16 { 13 } else { 5 }
+        assert (try decode_fast(body[0..n], 3, true)).is_err()
+        assert (try decode_fast(body[0..n], 0, true)).is_err()
+        assert (try decode_fast(body[0..n], 4, true)).is_ok()
+    }
+    let reject: [u8; 13] = [0; 13]
+    reject[0] = 16
+    assert (try decode_fast(reject, 1, true)).is_err()
+    reject[11] = 64
+    reject[12] = 1
+    assert (try decode_fast(reject, 1, true)).is_err()
+}
+
+test "Fast dispatch leaves all other ids and keepalive untouched" {
+    assert decode_fast(b"", 0, false)?.is_none()
+    for id in 0..256 {
+        if id < 13 || id > 17 {
+            let body: [u8; 1] = [id.to_u8()]
+            assert decode_fast(body, 0, false)?.is_none()
+            assert decode_fast(body, 0, true)?.is_none()
+        }
+    }
+}
+
+test "Allowed Fast matches both published BEP 6 examples" {
+    let ip: [u8; 4] = [80, 4, 4, 200]
+    let hash: [u8; 20] = [170; 20]
+    let expected: [u32; 9] = [1059, 431, 808, 1217, 287, 376, 1188, 353, 508]
+    let seven = allowed_fast(ip, hash, 1313, 7)
+    let nine = allowed_fast(ip, hash, 1313, 9)
+    assert seven.len() == 7 && nine.len() == 9
+    for i in 0..7 { assert seven[i] == expected[i] }
+    for i in 0..9 { assert nine[i] == expected[i] }
+}
+
+test "Allowed Fast uses the remote IPv4 slash 24 and deterministic prefixes" {
+    let ip: [u8; 4] = [127, 0, 0, 1]
+    let full = allowed_fast(ip, HASH, 37, std.u64.MAX)
+    assert full.len() == FAST_SET_LIMIT
+    for k in 1..33 {
+        ip[3] = (k + 100).to_u8()
+        let subset = allowed_fast(ip, HASH, 37, k)
+        assert subset.len() == k
+        for i in 0..k { assert subset[i] == full[i] }
+    }
+    ip[2] = 1
+    assert allowed_fast(ip, HASH, 37, 10) != allowed_fast(b"\x7f\x00\x00\x01", HASH, 37, 10)
+}
+
+test "Allowed Fast clamps tiny torrents and suppresses duplicate indices" {
+    let ip: [u8; 4] = [80, 4, 4, 0]
+    for pieces in 0..34 {
+        let values = allowed_fast(ip, HASH, pieces, std.u64.MAX)
+        assert values.len() == std.num.min(pieces, FAST_SET_LIMIT)
+        let seen: [bool; 34] = [false; 34]
+        for index in values {
+            assert index.to_u64() < pieces && !seen[index.to_u64()]
+            seen[index.to_u64()] = true
+        }
+    }
+}
+
+test "Allowed Fast handles IPv6 invalid inputs and the u32 address boundary" {
+    let ip: [u8; 4] = [127, 0, 0, 1]
+    let v6: [u8; 16] = [0; 16]
+    assert allowed_fast(v6, HASH, 10, 10).is_empty()
+    assert allowed_fast(ip, b"short", 10, 10).is_empty()
+    assert allowed_fast(ip, HASH, 10, 0).is_empty()
+    assert allowed_fast(ip, HASH, std.u64.MAX, 10).is_empty()
+    assert allowed_fast(ip, HASH, 4294967297, 10).is_empty()
+    assert allowed_fast(ip, HASH, 4294967296, 10).len() == 10
+}

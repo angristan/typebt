@@ -32,6 +32,7 @@ pub enum Message {
     Request { block: Block }
     Piece { block: Block }
     Cancel { block: Block }
+    Reject { block: Block }
     Unknown { id: u8 }
 }
 
@@ -90,7 +91,7 @@ pub fn decode(body: [u8], pieces: u64) -> Message fails { Error } {
         if (body[n - 1].to_u64() & ((1 << spare) - 1)) != 0 { fail .BadPadding }
         return .Bitfield
     }
-    if id > 8 { return .Unknown { id: id } }
+    if id > 8 && id != 16 { return .Unknown { id: id } }
     if id == 4 {
         if n != 5 { fail .BadLength }
     } else if id == 7 {
@@ -107,7 +108,8 @@ pub fn decode(body: [u8], pieces: u64) -> Message fails { Error } {
     match id {
         6 => .Request { block: block }
         7 => .Piece { block: block }
-        _ => .Cancel { block: block }
+        8 => .Cancel { block: block }
+        _ => .Reject { block: block }
     }
 }
 
@@ -148,6 +150,7 @@ pub fn encode(message: Message) -> std.bytes.Bytes {
         .Request { block } => block_header(6, block)
         .Piece { block } => block_header(7, block)
         .Cancel { block } => block_header(8, block)
+        .Reject { block } => block_header(16, block)
         .Bitfield => std.bytes.Bytes.new()
         .Unknown { id: _ } => std.bytes.Bytes.new()
     }
