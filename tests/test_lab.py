@@ -7,7 +7,9 @@ import signal
 import struct
 import sys
 import tempfile
+import threading
 import unittest
+from unittest.mock import patch
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
@@ -79,6 +81,32 @@ class LabTests(unittest.TestCase):
                          b"d1:al2:\0\xffi0ee1:zi-5ee")
         with self.assertRaises(TypeError):
             bencode({"text": 1})
+
+    def test_tracker_exit_waits_for_an_accepted_announce(self):
+        parsing, release = threading.Event(), threading.Event()
+
+        def held(query):
+            parsing.set()
+            check(release.wait(3), "late announce blocked")
+            return {b"event": query.encode()}
+
+        def serve(pool):
+            with tracker() as (url, records):
+                response = pool.submit(announce, url, {"event": "stopped"})
+                self.assertTrue(parsing.wait(2))
+            return records.copy(), response
+
+        with patch("lab.parse_query", held), ThreadPoolExecutor(2) as pool:
+            closed = pool.submit(serve, pool)
+            try:
+                self.assertTrue(parsing.wait(2))
+                with self.assertRaises(TimeoutError):
+                    closed.result(timeout=0.15)
+            finally:
+                release.set()
+            records, response = closed.result(timeout=2)
+            self.assertEqual(records, [{b"event": b"event=stopped"}])
+            self.assertTrue(response.result(timeout=2))
 
     def test_vector(self):
         f = Fixture()

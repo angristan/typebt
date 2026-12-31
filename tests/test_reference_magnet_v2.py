@@ -2,12 +2,13 @@
 import hashlib
 import struct
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lab import PROTOCOL
-from reference_magnet_v2 import BLOCK, Session, Torrent, Trace
+from reference_magnet_v2 import BLOCK, WIDTH, Session, Torrent, Trace, received, verify_announces
 
 
 def frame(body):
@@ -158,6 +159,93 @@ class ObserverTests(unittest.TestCase):
         session.feed(True, self.reply[:-1])
         with self.assertRaisesRegex(ValueError, "truncated hash frame"):
             session.close()
+
+
+class VerdictTests(unittest.TestCase):
+    def setUp(self):
+        self.torrent = Torrent(hybrid=True, single=False)
+        self.trace = Trace(self.torrent)
+        self.port = 4242
+        self.started = {b"info_hash": self.torrent.info_hash, b"event": b"started", b"port": b"4242"}
+        self.v2 = digest(self.trace.info)[:20]
+
+    def test_completed_optional_but_started_and_all_identities_required(self):
+        stopped = {**self.started, b"info_hash": self.v2, b"event": b"stopped"}
+        self.assertEqual(verify_announces(self.torrent, [self.started, stopped], self.port),
+                         "v1:started,v2:stopped")
+        for records in ([], [stopped]):
+            with self.assertRaisesRegex(ValueError, "missing started"):
+                verify_announces(self.torrent, records, self.port)
+        for event in (b"started", b"completed", b"stopped", b""):
+            bad = {**stopped, b"info_hash": bytes(20), b"event": event}
+            with self.subTest(event=event), self.assertRaisesRegex(ValueError, "identity"):
+                verify_announces(self.torrent, [self.started, bad], self.port)
+        with self.assertRaisesRegex(ValueError, "port"):
+            verify_announces(self.torrent, [self.started], self.port + 1)
+
+    def test_incomplete_completed_or_recheck_rejected(self):
+        for left in (None, b"1"):
+            record = dict(self.started)
+            if left is not None:
+                record[b"left"] = left
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                verify_announces(self.torrent, [record], self.port, recheck=True)
+            record[b"event"] = b"completed"
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                verify_announces(self.torrent, [self.started, record], self.port)
+        verify_announces(self.torrent, [{**self.started, b"left": b"0"}], self.port, recheck=True)
+
+    def session(self):
+        session = Session(self.trace)
+        hello = PROTOCOL + bytes(8) + self.v2 + bytes(20)
+        session.feed(False, hello)
+        session.feed(True, hello + frame(b"\x14\x01" + self.trace.info))
+        return session
+
+    def blocks(self):
+        for start, length in self.torrent.spans:
+            for offset in range(start, start + length, BLOCK):
+                data = self.torrent.data[offset:min(offset + BLOCK, start + length)]
+                yield frame(struct.pack("!BII", 7, *divmod(offset, WIDTH)) + data)
+
+    def test_duplicates_cannot_cover_missing_tail_after_reconnect(self):
+        frames = list(self.blocks())
+        first = self.session()
+        first.feed(True, b"".join(frames[:-1]) + frames[0])
+        first.close()
+        with self.assertRaisesRegex(ValueError, "incomplete wire"):
+            self.trace.verify(fetching=False)
+        second = self.session()
+        second.feed(True, frames[-1])
+        second.close()
+        # Real bytes are complete; the alignment gaps were never sent.
+        self.trace.verify(fetching=False)
+        self.assertLess(sum(self.trace.covered), len(self.trace.covered))
+
+    def test_corrupt_wire_block_rejected(self):
+        block = bytearray(next(self.blocks()))
+        block[-1] ^= 1
+        with self.assertRaisesRegex(ValueError, "wrong wire payload"):
+            self.session().feed(True, block)
+        self.assertFalse(any(self.trace.covered))
+
+    def test_disk_verification_and_wire_coverage_are_both_required(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.torrent.write(root)
+            self.assertFalse(received(self.trace, root))
+            self.session().feed(True, b"".join(self.blocks()))
+            self.assertTrue(received(self.trace, root))
+            path, data = next(iter(self.torrent.files.items()))
+            file = root / path
+            for bad in (data[:-1], data + b"x", bytes([data[0] ^ 1]) + data[1:], None):
+                if bad is None:
+                    file.unlink()
+                else:
+                    file.write_bytes(bad)
+                self.assertFalse(received(self.trace, root))
+                with self.assertRaises(ValueError):
+                    self.torrent.verify_disk(root)
 
 
 if __name__ == "__main__":

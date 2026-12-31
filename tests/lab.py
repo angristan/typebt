@@ -256,6 +256,10 @@ def tracker(peer_port=None):
                 self.close_connection = True
 
     class Server(ThreadingHTTPServer):
+        # server_close must join requests accepted just before shutdown.
+        # The observer validates even late stopped events after context exit.
+        daemon_threads = False
+
         # HTTPServer normally does a reverse hostname lookup at bind time.
         def server_bind(self):
             TCPServer.server_bind(self)

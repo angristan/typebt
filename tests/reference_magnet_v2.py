@@ -50,6 +50,7 @@ class Trace:
         self.sessions = []
         self.metadata = set()
         self.payload = set()
+        self.covered = bytearray(len(torrent.data))
         self.exchanges = []
         self.requests = self.proofs = self.rejects = self.abandoned = 0
 
@@ -59,6 +60,10 @@ class Trace:
                 f" proofs={self.proofs} rejects={self.rejects} abandoned={self.abandoned}"
                 f" exchanges={','.join(self.exchanges)}")
 
+    def payload_complete(self):
+        # File-alignment gaps need not travel over the wire.
+        return all(all(self.covered[start:start + size]) for start, size in self.torrent.spans)
+
     def verify(self, fetching):
         check(self.metadata, f"missing metadata: {self.summary()}")
         check(self.requests == self.proofs + self.rejects + self.abandoned,
@@ -66,6 +71,7 @@ class Trace:
         check(not self.last_pending, "unanswered hash request at end of transfer")
         if not fetching:
             check(self.payload, f"missing payload: {self.summary()}")
+            check(self.payload_complete(), "incomplete wire payload")
         if fetching or len(self.torrent.ids) == 1:
             for root, covered in self.layers.items():
                 expected = len(self.torrent.meta[b"piece layers"][root]) // 32
@@ -120,9 +126,11 @@ class Session:
             check(9 < len(msg) <= 9 + BLOCK, "bad piece length")
             index, begin = struct.unpack("!II", msg[1:9])
             start = index * WIDTH + begin
+            end = start + len(msg) - 9
             check(begin + len(msg) - 9 <= WIDTH and
-                  trace.torrent.data[start:start + len(msg) - 9] == msg[9:], "wrong wire payload")
+                  trace.torrent.data[start:end] == msg[9:], "wrong wire payload")
             trace.payload.add(identity)
+            trace.covered[start:end] = b"\1" * (end - start)
 
     def hash_message(self, from_seed, msg):
         check(len(msg) >= HASH.size, "short hash header")
@@ -169,14 +177,14 @@ class Session:
         self.pending.clear()
 
 
-def observe(peer, port, trace, deadline, records=()):
+def observe(peer, port, trace, deadline, finished=None):
     """Relay one connection unchanged. qBittorrent may reconnect after BEP 9."""
     session = Session(trace)
     with peer.accept()[0] as raw, socket.create_connection((HOST, port), 3) as seed:
         raw.settimeout(3)
         while time.monotonic() < deadline:
             ready, _, _ = select.select([raw, seed], [], [], 0.1)
-            if not ready and clients.completed(records):
+            if not ready and finished and finished():
                 session.close()
                 return
             for sock in ready:
@@ -191,7 +199,7 @@ def observe(peer, port, trace, deadline, records=()):
 
 def fetch(binary, base, torrent, source):
     trace = Trace(torrent)
-    with qb(base, torrent, source, True) as (peer, port, _meta, _records), listen() as bridge:
+    with qb(base, torrent, source, True) as (peer, port, _meta, records), listen() as bridge:
         args = [binary, "magnet", "-", "--connect", f"{HOST}:{bridge.getsockname()[1]}"]
         with ThreadPoolExecutor(1) as pool:
             future = pool.submit(subprocess.run, args, input=uri(torrent).encode(), cwd=base,
@@ -206,6 +214,36 @@ def fetch(binary, base, torrent, source):
         check(result.stdout == encode(torrent.meta), "wrong info bytes or piece layers")
         print("  " + trace.summary(), end="", flush=True)
         trace.verify(fetching=True)
+    verify_announces(torrent, records, port, recheck=True)
+
+
+def verify_announces(torrent, records, port, *, recheck=False):
+    """Check all identities, including late stopped events from process shutdown."""
+    events = []
+    started = False
+    for record in records:
+        identity = torrent.ids.get(record.get(b"info_hash"))
+        check(identity, "missing or unknown tracker identity")
+        check(record.get(b"port") == str(port).encode(), "unexpected tracker port")
+        event = record.get(b"event", b"regular")
+        if event == b"started":
+            started = True
+        if event == b"completed" or (recheck and event == b"started"):
+            check(record.get(b"left") == b"0", "incomplete tracker report")
+        events.append(f"{identity}:{event.decode('ascii')}")
+    check(started, "missing started announce")
+    return ",".join(events)
+
+
+def received(trace, dest):
+    if not trace.payload_complete():
+        return False
+    try:
+        trace.torrent.verify_disk(dest)
+    except (FileNotFoundError, ValueError):
+        # qBittorrent may still be writing or renaming its partial files.
+        return False
+    return True
 
 
 def serve(binary, base, torrent, source):
@@ -218,22 +256,51 @@ def serve(binary, base, torrent, source):
         with listen() as bridge, tracker(bridge.getsockname()[1]) as (url, records):
             magnet = uri(torrent) + "&tr=" + quote(url, safe="")
             with listen() as peer, listen() as control:
+                peer_port = peer.getsockname()[1]
                 args = clients.client_command("qbittorrent", profile, dest, magnet,
-                                              peer.getsockname()[1], control.getsockname()[1])
+                                              peer_port, control.getsockname()[1])
             with clients.process(args, profile) as proc:
                 trace = Trace(torrent)
                 deadline = time.monotonic() + clients.LIMIT
-                while not clients.completed(records) and time.monotonic() < deadline:
+
+                ready_at = None
+
+                def finished():
+                    nonlocal ready_at
                     check(proc.poll() is None and seed.poll() is None, "reference process exited")
+                    if not received(trace, dest):
+                        return False
+                    # Let libtorrent send a queued announce before terminating it.
+                    if ready_at is None:
+                        ready_at = time.monotonic()
+                    return clients.completed(records) or time.monotonic() - ready_at >= 1
+
+                # Small magnets can finish without a distinct completed event.
+                # Require the actual data, even if a completed event does arrive.
+                while not finished():
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"missing exact magnet payload: {trace.summary()}")
                     if select.select([bridge], [], [], 0.1)[0]:
                         check(len(trace.sessions) < 16, "excessive reconnects")
-                        observe(bridge, port, trace, deadline, records)
+                        observe(bridge, port, trace, deadline, finished)
                 print("  " + trace.summary(), end="", flush=True)
                 trace.verify(fetching=False)
-                check(any(r[b"info_hash"] in torrent.ids and r.get(b"event") == b"completed"
-                          for r in records), "wrong completed identity")
-            torrent.verify_disk(dest)
+            check(proc.returncode == 0, f"qBittorrent exited {proc.returncode}")
             check(seed.poll() is None, "TypeBT seed exited")
+    events = verify_announces(torrent, records, peer_port)
+    print(f" tracker={events}", end="", flush=True)
+    torrent.verify_disk(dest)
+
+    # TypeBT and the original tracker are gone. The new profile has no resume
+    # state, and qb() supplies a private tracker with an empty peer list.
+    fresh = base / "recheck"
+    fresh.mkdir()
+    with qb(fresh, torrent, dest, True) as (recheck, port, _, records):
+        check(recheck.poll() is None, "recheck exited before verification")
+    check(recheck.returncode == 0, f"qBittorrent recheck exited {recheck.returncode}")
+    verify_announces(torrent, records, port, recheck=True)
+    torrent.verify_disk(dest)
+    print(" recheck=ok", end="", flush=True)
 
 
 def main():

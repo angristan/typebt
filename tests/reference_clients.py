@@ -5,8 +5,10 @@ dogrun --no-cache --packages qbittorrent-nox,transmission_4,python3 -- \
 Replace baseline with inbound, outbound, download, relay or all followed by ./typebt.
 Directions refer to the TCP connection made by TypeBT when seeding.
 Inbound strictly requires the client to dial the seed from a compact announce.
-Transmission 4.1.4 cannot dial in a loopback-only guest. For Transmission,
-baseline and all use the explicitly labeled relay case in place of inbound.
+Transmission 4.1.4 filters loopback addresses from tracker replies. For a
+direct Transmission-initiated transfer via its own saved peer cache, run
+tests/reference_transmission.py ./typebt. Here baseline and all use the
+explicitly labeled relay case in place of inbound for Transmission.
 Use inbound ./typebt --client transmission to retest native discovery. The relay
 opens both sockets and checks the seed's advertised handshake flags.
 """

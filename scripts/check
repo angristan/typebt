@@ -37,6 +37,7 @@ if [[ ${TYPEBT_BROWSER:-0} == 1 ]]; then
 fi
 if [[ ${TYPEBT_REFERENCE:-0} == 1 ]]; then
   python3 -I -B tests/reference_clients.py all build/typebt
+  python3 -I -B tests/reference_transmission.py build/typebt
   python3 -I -B tests/reference_v2.py build/typebt
   python3 -I -B tests/reference_magnet.py build/typebt --serve
   python3 -I -B tests/reference_magnet_v2.py build/typebt
