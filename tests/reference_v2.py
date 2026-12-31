@@ -80,6 +80,24 @@ class Torrent:
         check(not (root / "demo/.pad").exists(), "unexpected physical padding files")
 
 
+def verify_announces(torrent, records, port, *, recheck=False):
+    """Check all identities, including late stopped events from process shutdown."""
+    events = []
+    started = False
+    for record in records:
+        identity = torrent.ids.get(record.get(b"info_hash"))
+        check(identity, "missing or unknown tracker identity")
+        check(record.get(b"port") == str(port).encode(), "unexpected tracker port")
+        event = record.get(b"event", b"regular")
+        if event == b"started":
+            started = True
+        if event == b"completed" or (recheck and event == b"started"):
+            check(record.get(b"left") == b"0", "incomplete tracker report")
+        events.append(f"{identity}:{event.decode('ascii')}")
+    check(started, "missing started announce")
+    return ",".join(events)
+
+
 @contextmanager
 def qb(base, torrent, root, seed):
     home = base / "profile"
@@ -103,8 +121,10 @@ def qb(base, torrent, root, seed):
 
             clients.wait_for(proc, started, "qBittorrent initial verification and announce")
             yield proc, port, meta, records
-        announced = {torrent.ids[r[b"info_hash"]] for r in records}
-        print("  announced=" + ",".join(sorted(announced)), end="", flush=True)
+        check(proc.returncode == 0, f"qBittorrent exited {proc.returncode}")
+    verify_announces(torrent, records, port, recheck=seed)
+    announced = {torrent.ids[r[b"info_hash"]] for r in records}
+    print("  announced=" + ",".join(sorted(announced)), end="", flush=True)
 
 
 def python_seed(sock, torrent):
@@ -202,8 +222,11 @@ def baseline(torrent, seed, port, proc, records):
             if seed:
                 python_seed(sock, torrent)
                 clients.wait_for(proc, lambda: clients.completed(records), "libtorrent completion")
-            else:
-                Leecher(torrent).download(sock, timeout=clients.LIMIT)
+                # The relay also exits on completed. Keep this socket alive until
+                # it stops forwarding late HAVE messages. Closing with unread
+                # data can issue a reset while its select() is still in flight.
+                return future.result()
+            Leecher(torrent).download(sock, timeout=clients.LIMIT)
         return future.result()
 
 
@@ -248,12 +271,12 @@ def run(torrent, seed, binary):
                 transferred = baseline(torrent, seed, port, proc, records)
         if binary or seed:
             torrent.verify_disk(dest)
-        if binary and not seed:
             # Require a fresh libtorrent session to hash the downloaded files from disk.
             recheck = base / "recheck"
             recheck.mkdir()
             with qb(recheck, torrent, dest, True):
                 pass
+            torrent.verify_disk(dest)
     print(f"  verified={torrent.size} wire={transferred} {time.monotonic() - start:.2f}s", flush=True)
 
 

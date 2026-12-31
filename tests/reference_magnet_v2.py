@@ -15,7 +15,7 @@ from urllib.parse import quote
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import reference_clients as clients
 from lab import HOST, check, listen, tracker
-from reference_v2 import BLOCK, WIDTH, Torrent, qb
+from reference_v2 import BLOCK, WIDTH, Torrent, qb, verify_announces
 from v2_proof import response, tree
 from v2_vectors import encode
 
@@ -199,7 +199,7 @@ def observe(peer, port, trace, deadline, finished=None):
 
 def fetch(binary, base, torrent, source):
     trace = Trace(torrent)
-    with qb(base, torrent, source, True) as (peer, port, _meta, records), listen() as bridge:
+    with qb(base, torrent, source, True) as (peer, port, _meta, _), listen() as bridge:
         args = [binary, "magnet", "-", "--connect", f"{HOST}:{bridge.getsockname()[1]}"]
         with ThreadPoolExecutor(1) as pool:
             future = pool.submit(subprocess.run, args, input=uri(torrent).encode(), cwd=base,
@@ -214,25 +214,6 @@ def fetch(binary, base, torrent, source):
         check(result.stdout == encode(torrent.meta), "wrong info bytes or piece layers")
         print("  " + trace.summary(), end="", flush=True)
         trace.verify(fetching=True)
-    verify_announces(torrent, records, port, recheck=True)
-
-
-def verify_announces(torrent, records, port, *, recheck=False):
-    """Check all identities, including late stopped events from process shutdown."""
-    events = []
-    started = False
-    for record in records:
-        identity = torrent.ids.get(record.get(b"info_hash"))
-        check(identity, "missing or unknown tracker identity")
-        check(record.get(b"port") == str(port).encode(), "unexpected tracker port")
-        event = record.get(b"event", b"regular")
-        if event == b"started":
-            started = True
-        if event == b"completed" or (recheck and event == b"started"):
-            check(record.get(b"left") == b"0", "incomplete tracker report")
-        events.append(f"{identity}:{event.decode('ascii')}")
-    check(started, "missing started announce")
-    return ",".join(events)
 
 
 def received(trace, dest):
@@ -295,10 +276,9 @@ def serve(binary, base, torrent, source):
     # state, and qb() supplies a private tracker with an empty peer list.
     fresh = base / "recheck"
     fresh.mkdir()
-    with qb(fresh, torrent, dest, True) as (recheck, port, _, records):
+    with qb(fresh, torrent, dest, True) as (recheck, _, _, _):
         check(recheck.poll() is None, "recheck exited before verification")
     check(recheck.returncode == 0, f"qBittorrent recheck exited {recheck.returncode}")
-    verify_announces(torrent, records, port, recheck=True)
     torrent.verify_disk(dest)
     print(" recheck=ok", end="", flush=True)
 
