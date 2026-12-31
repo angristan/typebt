@@ -1,0 +1,42 @@
+namespace typebtd
+
+// The state lock serializes daemon generations. After an unclean exit, only
+// remove our own socket after the kernel confirms there is no listener.
+priv fn discard_stale(state: str) needs { std.os.Libc, std.sys.Net } fails { std.sys.IoError } {
+    let dir = storage.open_root(state)?
+    defer dir.close_quiet()
+    let st = dir.fstatat("control.sock", std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } if code == std.os.ENOENT => return
+        std.os.Errno { code } => fail std.sys.io(.Other { code }, "local socket")
+    }
+    if (std.sys.stat_mode(st) & 0o170000) != 0o140000 || std.os.current_euid() != .Some(std.sys.stat_uid(st)) {
+        fail std.sys.io(.Denied, "unexpected file at control socket path")
+    }
+    let probe = std.os.unix_connect_nonblocking("$state/control.sock") catch {
+        std.os.Errno { code } if code == std.os.ECONNREFUSED => {
+            dir.unlink_at("control.sock", 0) catch {
+                std.os.Errno { code: cause } => fail std.sys.io(.Other { code: cause }, "stale control socket")
+            }
+            return
+        }
+        std.os.Errno { code } => fail std.sys.io(.Other { code }, "cannot confirm stale control socket")
+    }
+    std.sys.Net.close_quiet(move probe)
+    fail std.sys.io(.Exists, "control socket in use")
+}
+
+priv fn local_listener(state: str) -> std.os.Fd
+    needs { std.os.Libc, std.sys.Net } fails { std.sys.IoError } {
+    discard_stale(state)?
+    let fd = std.os.unix_listen_with_mode("$state/control.sock", 16, 0o600) catch {
+        std.os.Errno { code } => fail std.sys.io(.Other { code }, "cannot bind local socket; use a short state path")
+    }
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    move fd
+}
+
+priv fn owner_peer(fd: std.os.Fd) -> bool needs { std.os.Libc } {
+    let peer = std.os.unix_peer(fd) catch { std.os.Errno { .. } => return false }
+    std.os.current_euid() == .Some(peer.uid())
+}

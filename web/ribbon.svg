@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 256 256" role="img" aria-labelledby="title">
+  <title id="title">TypeBT — folded transfer ribbon</title>
+  <defs>
+    <linearGradient id="drop" x1="25%" y1="0%" x2="70%" y2="100%">
+      <stop stop-color="#ff753e"/>
+      <stop offset=".46" stop-color="#ff3044"/>
+      <stop offset="1" stop-color="#c00845"/>
+    </linearGradient>
+    <linearGradient id="fold" x1="20%" y1="100%" x2="80%" y2="0%">
+      <stop stop-color="#ff8296"/>
+      <stop offset=".5" stop-color="#ffe4dd"/>
+      <stop offset="1" stop-color="#ff9388"/>
+    </linearGradient>
+    <linearGradient id="shade" x2="0" y2="1">
+      <stop stop-color="#ad002f" stop-opacity=".5"/>
+      <stop offset="1" stop-color="#930637" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="light" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#ffb167" stop-opacity=".86"/>
+      <stop offset="1" stop-color="#ff6332" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#drop)" d="M128 8C104 51 36 102 36 156a92 92 0 0 0 184 0C220 102 152 51 128 8Z"/>
+  <path fill="url(#light)" d="M128 8C104 51 36 102 36 156c0 12 2 23 6 33C49 114 141 87 128 8Z"/>
+  <path fill="url(#shade)" d="M56 133 112 65 176 107 200 152 144 220 80 178 80 157Z"/>
+  <path fill="url(#fold)" d="M80 178 144 87 176 107 112 198Z"/>
+  <path fill="#fff" d="M112 65 56 133H80V178L112 198ZM144 220 200 152H176V107L144 87Z"/>
+</svg>

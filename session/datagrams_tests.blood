@@ -1,0 +1,18 @@
+namespace session
+
+test "a blocked datagram gets the actual wire timestamp without changing other fields" {
+    let packet = wire.UtpPacket {
+        kind: .Data, id: 17, timestamp: 42, difference: 8, window: 2000, seq: 11,
+        ack: 15, sack: 1, payload: [1, 2, 3]
+    }
+    let pending = packet.encode()
+    let times: [u64; 3] = [1000042, 4294967296, 4294967380]
+    for now in times {
+        restamp(mut pending, now)
+        let decoded = wire.UtpPacket.decode(pending)?
+        assert decoded.timestamp == (now % 4294967296).to_u32()
+        assert decoded.seq == packet.seq && decoded.payload == packet.payload
+        packet.timestamp = decoded.timestamp
+        assert std.bytes.eq(pending, packet.encode())
+    }
+}

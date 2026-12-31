@@ -1,0 +1,309 @@
+namespace session
+
+pub linear struct Engine {
+    pub bind: std.sys.SocketAddr
+    pub jobs: Vec<Job>
+    priv by_id: std.SecureMap<str, u64>
+    priv work: Work = Work {}
+    priv metadata_bytes: u64 = 0
+    priv listener: std.os.Fd
+    priv udp: Option<std.os.Fd>
+    priv datagrams: DatagramState = DatagramState {}
+    priv poll: std.sys.Poller
+    priv peers: Vec<Peer>
+    priv exchanges: Vec<Exchange>
+    priv next_tracker: u64 = 0
+    priv tracker_cursor: u64 = 0
+    priv pick_cursor: u64 = 0
+    priv tracker_timeouts: u64 = 0
+    priv shutting_down: bool = false
+    priv events: Vec<std.sys.PollEvent> = []
+    priv next_generation: u64 = 1
+    priv next_token: u64 = 1
+    priv pool: Pool = Pool {}
+    priv next_sample: u64 = 0
+    priv event_time: u64 = 0
+    priv removed: Totals = Totals {}
+    pub notifications: Vec<u64> = []
+    pub dropped: u64 = 0
+}
+
+pub fn Engine.open(bind: std.sys.SocketAddr) -> Engine
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+    Engine.listen(bind, .Tcp)?
+}
+
+@derive(Copy, Eq)
+pub enum PeerProtocol { Tcp, Utp }
+
+/// The selected protocol is used for outgoing peers. A µTP listener shares
+/// its advertised port with TCP, including when the caller requests port 0.
+pub fn Engine.listen(bind: std.sys.SocketAddr, protocol: PeerProtocol) -> Engine
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+    if !local(bind) { fail std.sys.io(.Denied, "peer listener requires loopback") }
+    let by_id = std.SecureMap.new<str, u64>()?
+    let listener = std.sys.Net.listen(bind, std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let poll = std.sys.Poll.open()?
+    errdefer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 0 }, interests(false))?
+    let udp: Option<std.os.Fd> = if protocol == .Utp { .Some(open_udp(mut poll, bind.with_port(port))?) } else { .None }
+    Engine {
+        bind: bind.with_port(port), udp: move udp, jobs: [], by_id: move by_id, listener: move listener, poll: move poll,
+        peers: Vec.new_linear<Peer>(), exchanges: Vec.new_linear<Exchange>()
+    }
+}
+
+pub fn Engine.close(move engine: Engine) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let Engine { listener, poll, peers, exchanges, udp, .. } = move engine
+    if move udp is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    std.sys.Net.close_quiet(move listener)
+    for x in move exchanges { close_exchange(move x) }
+    for peer in move peers { close_peer(move peer) }
+    std.sys.Poll.close(mut poll)?
+}
+
+pub fn Engine.find(engine: Engine, hash: str) -> Option<u64> {
+    if (hash.len() != 40 && hash.len() != 64) || !hash.is_char_boundary(40) { return .None }
+    let .Some(index) = engine.by_id.get_cloned_str(hash[..40]) else { return .None }
+    if engine.jobs[index].id == hash { .Some(index) } else { .None }
+}
+
+priv fn available_id(engine: Engine, m: torrent.Meta) -> bool {
+    if engine.by_id.get_cloned_str(std.enc.hex_str(m.info_hash)).is_some() { return false }
+    if m.format != .Hybrid { return true }
+    let other = m.v2_key()
+    other != m.info_hash && engine.by_id.get_cloned_str(std.enc.hex_str(other)).is_none()
+}
+
+priv fn index_job(mut ids: std.SecureMap<str, u64>, m: torrent.Meta, index: u64) {
+    ids.insert(std.enc.hex_str(m.info_hash), index)
+    if m.format == .Hybrid { ids.insert(std.enc.hex_str(m.v2_key()), index) }
+}
+
+pub fn Engine.can_add(engine: Engine, j: Job) -> bool {
+    if engine.udp.is_some() && j.target is .Some(target) && target.family() != engine.bind.family() { return false }
+    engine.jobs.len() < JOB_LIMIT && engine.next_generation <= std.u32.MAX.to_u64() &&
+        j.cost <= METADATA_LIMIT - engine.metadata_bytes && available_id(engine, j.meta)
+}
+
+pub fn Engine.add(mut engine: Engine, move job: Job) fails { std.sys.IoError } {
+    if !engine.can_add(job) { fail std.sys.io(.Invalid, "duplicate transfer or session limit") }
+    if job.state == .Checking || job.ready_to_publish() { work_schedule(mut engine.work, engine.jobs.len()) }
+    index_job(mut engine.by_id, job.meta, engine.jobs.len())
+    engine.metadata_bytes += job.cost
+    job.generation = engine.next_generation
+    engine.next_generation += 1
+    engine.next_tracker = 0
+    engine.jobs.push(move job)
+}
+
+priv fn attach(mut e: Engine, move fd: std.os.Fd, addr: std.sys.SocketAddr,
+    job: Option<u64>, phase: Phase, now: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    errdefer std.sys.Net.close_quiet(move fd)
+    if e.peers.len() >= PEER_LIMIT || !allowed_peer(addr) { fail std.sys.io(.Denied, "peer limit or policy") }
+    let token = e.next_token
+    e.next_token += 1
+    let writing = job.is_some()
+    std.sys.Poll.register_fd(mut e.poll, fd.borrow(), std.sys.Token { raw: token }, interests(writing))?
+    add_peer(mut e, .Tcp(move fd), addr, job, phase, token, now)
+}
+
+priv fn add_peer(mut e: Engine, move stream: PeerStream, addr: std.sys.SocketAddr,
+    job: Option<u64>, phase: Phase, token: u64, now: u64) {
+    let direction = if job.is_some() { Direction.Outbound } else { Direction.Inbound }
+    let writing = direction == .Outbound
+    let data = ChannelState { token, rates: Rates { sampled: now } }
+    if job is .Some(i) { data.tx = peer_hello(e.jobs[i], e.jobs[i].meta.info_hash) }
+    e.peers.push_linear(Peer {
+        stream: move stream, addr, token, direction, job, phase, data: move data, writing,
+        opened: now, last_rx: now, last_tx: now
+    })
+}
+
+priv fn disconnect(mut e: Engine, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let peer = e.peers.swap_remove(i) catch { std.NotFound {} => return }
+    if peer.job is .Some(index) {
+        release_fetch(mut peer.data.fetch, mut e.jobs[index], mut e.pool)
+        let active = for other in e.peers {
+            if other.job == .Some(index) { break true }
+        } else { false }
+        if !active { e.jobs[index].meta.release_hashes() }
+    }
+    if peer.stream is .Utp { connection } {
+        e.datagrams.retries += connection.view().retransmissions()
+        if peer.job is .Some(index) && e.jobs[index].active() && e.udp is .Some(fd) {
+            if reset_stream(fd, mut peer, e.event_time) { e.datagrams.sent += 1 }
+        }
+    }
+    if peer.stream is .Tcp { fd } {
+        if (try std.sys.Poll.deregister_fd(mut e.poll, fd.borrow())).is_err() { e.dropped += 1 }
+    }
+    close_peer(move peer)
+}
+
+priv fn accept(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc }
+    fails { std.sys.IoError } {
+    for _ in 0..8 {
+        let fd = std.sys.Net.accept_nonblocking(e.listener) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return
+            std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ECONNABORTED => continue
+            err => fail err
+        }
+        let addr = remote_addr(fd) catch {
+            std.os.Errno { .. } => {
+                std.sys.Net.close_quiet(move fd)
+                continue
+            }
+        }
+        if (try attach(mut e, move fd, addr, .None, .Handshake, now)).is_err() { e.dropped += 1 }
+    }
+}
+
+priv fn dial(mut e: Engine, index: u64, addr: std.sys.SocketAddr, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+    if !allowed_peer(addr) || addr == e.bind { fail std.sys.io(.Denied, "peer address") }
+    if e.peers.len() >= PEER_LIMIT { return }
+    for peer in e.peers {
+        if peer.job == .Some(index) && peer.addr == addr { return }
+    }
+    if e.udp.is_some() {
+        dial_utp(mut e, index, addr, now)?
+        return
+    }
+    let start = std.sys.Net.connect_start(addr)?
+    match move start {
+        .Connected { fd } => attach(mut e, move fd, addr, .Some(index), .Handshake, now)?
+        .InProgress { fd } => attach(mut e, move fd, addr, .Some(index), .Connecting, now)?
+    }
+}
+
+priv fn update_interest(mut poll: std.sys.Poller, mut peer: Peer) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let .Tcp { fd } = peer.stream else { return }
+    let write = wants_write(peer)
+    // A non-reading peer must not repeatedly wake the poller just because
+    // it keeps sending more requests while its receive buffer is full.
+    let paused = peer.rx.len() >= FRAME_LIMIT + 4 + READ_QUANTUM
+    if write == peer.writing && paused == peer.read_paused { return }
+    let token = std.sys.Token { raw: peer.token }
+    let interest = if paused && write { std.sys.Interest.of(.Writable) } else { interests(write) }
+    std.sys.Poll.modify_fd(mut poll, fd.borrow(), token, interest)?
+    peer.writing = write
+    peer.read_paused = paused
+}
+
+priv fn maintain(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    e.next_sample = now + SECOND
+    let i = e.peers.len()
+    while i > 0 {
+        i -= 1
+        if e.peers[i].phase == .Closing {
+            if now - e.peers[i].opened >= 30 * SECOND { disconnect(mut e, i) }
+            continue
+        }
+        if (e.peers[i].phase != .Ready && now - e.peers[i].opened >= 10 * SECOND) ||
+            now - e.peers[i].last_rx >= 180 * SECOND ||
+            (e.peers[i].data.fetch.index.is_some() && now - e.peers[i].data.fetch.progress >= 30 * SECOND) {
+            disconnect(mut e, i)
+            continue
+        }
+        if e.peers[i].job is .Some(index) {
+            if !e.jobs[index].active() {
+                disconnect(mut e, i)
+                continue
+            }
+        }
+        if e.peers[i].phase == .Ready && e.peers[i].job is .Some(job) {
+            if yield_partial(e, i, job, now) {
+                release_fetch(mut e.peers[i].data.fetch, mut e.jobs[job], mut e.pool)
+            }
+            request_more(mut e.peers[i].data, e.jobs[job], now)
+            if (try update_interest(mut e.poll, mut e.peers[i])).is_err() {
+                disconnect(mut e, i)
+                continue
+            }
+        }
+        sample(mut e.peers[i].data.rates, now)
+        if e.peers[i].phase == .Ready && now - e.peers[i].last_tx >= 60 * SECOND && !wants_write(e.peers[i]) {
+            e.peers[i].data.tx.push_u32_be(0)
+            if (try update_interest(mut e.poll, mut e.peers[i])).is_err() { disconnect(mut e, i) }
+        }
+    }
+    for index in 0..e.jobs.len() {
+        sample(mut e.jobs[index].rates, now)
+        if !e.jobs[index].active() || e.jobs[index].next_dial > now { continue }
+        if e.jobs[index].target is .Some(target) {
+            if (try dial(mut e, index, target, now)).is_err() { e.dropped += 1 }
+            e.jobs[index].next_dial = now + e.jobs[index].retry_seconds * SECOND
+            e.jobs[index].retry_seconds = std.num.min(60, e.jobs[index].retry_seconds * 2)
+        }
+    }
+}
+
+priv fn dispatch(mut e: Engine, event: std.sys.PollEvent, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    if event.token.raw >= CONTROL {
+        e.notifications.push(event.token.raw - CONTROL)
+        return
+    }
+    if event.token.raw >= TRACKER_BASE {
+        dispatch_tracker(mut e, event, now)
+        return
+    }
+    if event.token.raw == UDP_TOKEN {
+        receive_datagrams(mut e, event, now)?
+        return
+    }
+    if e.shutting_down { return }
+    if event.token.raw == 0 {
+        accept(mut e, now)?
+        return
+    }
+    // A close and accept can reuse a descriptor in this batch. Tokens are
+    // monotone and never refer to a replacement socket.
+    for i in 0..e.peers.len() {
+        if e.peers[i].token != event.token.raw { continue }
+        let result = try service_peer(mut e.peers[i], event, mut e.jobs, e.by_id, mut e.pool, now)
+        if e.peers[i].job is .Some(job) {
+            if e.jobs[job].ready_to_publish() { work_schedule(mut e.work, job) }
+        }
+        if result.is_err() || (try update_interest(mut e.poll, mut e.peers[i])).is_err() {
+            e.dropped += 1
+            disconnect(mut e, i)
+        }
+        return
+    }
+}
+
+pub fn Engine.tick(mut e: Engine, timeout_ns: u64)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    e.event_time = now
+    schedule_trackers(mut e, now)
+    if now >= e.next_sample {
+        if e.shutting_down { e.next_sample = now + SECOND } else { maintain(mut e, now) }
+    }
+    e.pool.loaded = 0
+    e.pool.operations = 0
+    let working = !e.shutting_down && (!e.pool.writes.is_empty() || !e.pool.reads.is_empty())
+    if working {
+        advance_read(mut e)
+        advance_write(mut e)
+    }
+    if !e.shutting_down && e.pool.repick { schedule_downloads(mut e, now) }
+    e.notifications.clear()
+    let wait = if working || (!e.shutting_down && e.pool.repick) { 0 } else { std.num.min(timeout_ns, e.next_sample - now) }
+    if e.udp.is_some() {
+        wait = service_datagrams(mut e, now, wait)?
+    }
+    let n = std.sys.Poll.wait(mut e.poll, mut e.events, .Some(wait))?
+    let ready = std.sys.Clock.now()
+    e.event_time = ready
+    for i in 0..n {
+        let event = e.events[i]
+        dispatch(mut e, event, ready)?
+    }
+}

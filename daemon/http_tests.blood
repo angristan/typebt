@@ -1,0 +1,31 @@
+namespace typebtd
+
+test "HTTP control requests require the exact listener authority, origin and role" {
+    let auth = Credentials { token: "1111111111111111111111111111111111111111111111111111111111111111", viewer: "2222222222222222222222222222222222222222222222222222222222222222" }
+    let host = "127.0.0.1:8000"
+    let get = "GET /v1/snapshot HTTP/1.1\r\nHost: $host"
+    let post = "POST /v1/transfers HTTP/1.1\r\nHost: $host"
+    let op = "\r\nAuthorization: Bearer ${auth.token}"
+    let viewer = "\r\nAuthorization: Bearer ${auth.viewer}"
+    assert (try parse_head(get, host, auth)).is_err()
+    assert parse_head("$get$viewer", host, auth)?.access == .Viewer
+    assert (try parse_head("$post$viewer", host, auth)).is_err()
+    assert parse_head("$post$op\r\nOrigin: http://$host", host, auth)?.access == .Operator
+    assert (try parse_head("$post$op\r\nOrigin: null", host, auth)).is_err()
+    assert (try parse_head("$post$op$op", host, auth)).is_err()
+    assert (try parse_head("$get$op\r\nHost: $host", host, auth)).is_err()
+    assert (try parse_head("$get$op", "other", auth)).is_err()
+    assert parse_head("GET / HTTP/1.1\r\nHost: $host", host, auth)?.access == .None
+}
+
+test "control messages reject ambiguous body length and unsupported framing" {
+    let auth = Credentials { token: "1111111111111111111111111111111111111111111111111111111111111111", viewer: "" }
+    let start = "POST /v1/transfers HTTP/1.1\r\nHost: local\r\nAuthorization: Bearer ${auth.token}\r\nContent-Type: application/json\r\n"
+    let cases: Vec<str> = [
+        "Content-Length: 1\r\nContent-Length: 1", "Content-Length: +7",
+        "Content-Length: 32769", "Transfer-Encoding: chunked",
+        "Content-Length : 2", "Content-Length: 6\r\n bad", "Expect: 100-continue"
+    ]
+    for bad in cases { assert (try parse_head("$start$bad", "local", auth)).is_err() }
+    assert parse_head("${start}Content-Length: 23", "local", auth)?.length == 23
+}

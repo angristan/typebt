@@ -1,0 +1,375 @@
+function renderInspector(){
+  const t=selectedItem();
+  const open=expanded && !!t && !document.body.classList.contains('empty');
+  if(!open||view!==3||filePage?.id!==t.id)resetFiles();
+  $('#inspector').hidden=!open;
+  document.body.classList.toggle('detail',open);
+  if(!open){
+    if(observed===null){
+      $('#name').textContent=$('#name').title='';
+      $('#panel').replaceChildren();
+      $('#compact-status').replaceChildren();
+      $('.tabs').replaceChildren();
+    }
+    return;
+  }
+  if($('#name').textContent!==t.title)$('#name').textContent=t.title;
+  $('#name').title=t.title;
+  update($('#act'),t.paused?icon('play',15)+'Resume':icon('pause',15)+'Pause');
+  update($('#compact-status'),`${statusCell(t)}<span>${bytes(t.size)} · ${progress(t)}</span><span>Ratio ${ratio(t)}</span>`);
+  update($('.tabs'),tabs.map((label,i)=>`<button role="tab" id="tab${i}" aria-selected="${i===view}" tabindex="${i===view?0:-1}" aria-controls="panel" data-view="${i}">${label}${i===1?` <span>${t.peers}</span>`:''}</button>`).join(''));
+  const panel=$('#panel');
+  panel.setAttribute('aria-labelledby','tab'+view);
+  panel.tabIndex=0;
+  const context=t.id+':'+view;
+  if(panel.dataset.context!==context){
+    panel.scrollTop=0;panel.replaceChildren();panel.dataset.context=context;
+  }
+  if(online&&view===3&&t.file_count&&!t.files.length&&!filePage){
+    loadFiles(0);
+    return;
+  }
+  update(panel,[
+    t=>`<div class="activity">${reasonBody(t)}${activityChart(t)}</div>`,
+    peersBody,trackersBody,filesBody
+  ][view](t));
+  bindHistory(t);
+  sizeGrip();
+}
+function setView(i){
+  view=i;
+  renderInspector();
+  $('#tab'+i).focus({preventScroll:true});
+}
+function render(){
+  renderFilters();
+  renderRates();
+  controls();
+  renderLibrary();
+  renderInspector();
+}
+// In a tall, single-column workspace keep the session totals in sight.
+function placeRates(){
+  const rates=$('#rates');
+  if(tallTablet.matches)$('.library').append(rates);
+  else $('.rail-end').prepend(rates);
+}
+function focusSelection(){
+  if(!rowTarget()&&selectedItem()){
+    const index=shown.findIndex(t=>t.id===selected);
+    port.scrollTop=index*rowHeight();
+    renderWindow(true);
+  }
+  const target=rowTarget()||(!$('#clear').hidden?$('#clear'):$('#menu').offsetWidth?$('#menu'):$('#session'));
+  target.focus({preventScroll:true});
+  const row=target.closest('[data-row]')??target;
+  if(port.contains(row))row.scrollIntoView({block:'nearest'});
+}
+function choose(id,focus=true){
+  selected=id;
+  expanded=true;
+  if(narrow.matches)view=0;
+  for(const row of $$('#rows [data-row]')){
+    const active=row.dataset.row===id;
+    row.classList.toggle('selected',active);
+    const button=row.querySelector('button');
+    button.setAttribute('aria-pressed',active);
+    button.tabIndex=active?0:-1;
+  }
+  renderInspector();
+  if(!focus)return;
+  if(narrow.matches)$('#name').focus();
+  else focusSelection();
+}
+function closeInspector(){
+  const anchor=topRecord;
+  expanded=false;
+  renderInspector();renderLibrary();
+  if(narrow.matches)restorePosition(anchor);
+  focusSelection();
+}
+function announce(message){
+  const n=$('#notice');
+  n.hidden=!message;
+  n.textContent=message;
+  if(message){
+    const button=document.createElement('button');
+    button.className='icon';button.setAttribute('aria-label','Dismiss message');button.innerHTML=icon('cross');
+    button.onclick=()=>{announce('');if(narrow.matches&&expanded)$('#name').focus();else focusSelection()};
+    n.append(button);
+  }
+}
+function filterRows(){
+  announce('');
+  renderLibrary(true);renderInspector();
+}
+function setFilter(key){
+  filter=key;view=0;
+  if(narrow.matches)expanded=false;
+  renderFilters();filterRows();
+  if(drawer.matches) menu(false);
+  else $(`[data-filter="${filter}"]`).focus({preventScroll:true});
+}
+function menu(open){
+  document.body.classList.toggle('drawer-open',open);
+  $('#rail').inert=drawer.matches&&!open;
+  $('main').inert=open;
+  $('#veil').hidden=!open;
+  $('#menu').setAttribute('aria-expanded',open);
+  if(open) $('#dismiss').focus();
+  else if(drawer.matches) $('#menu').focus();
+}
+function showSearch(show){
+  $('.toolbar').classList.toggle('searching',show);
+  $('#toggle-search').setAttribute('aria-expanded',show);
+  $('#toggle-search').setAttribute('aria-label',show?'Close search':'Search transfers');
+  $('#toggle-search').innerHTML=icon(show?'cross':'search');
+  if(show)$('#q').focus();
+  else {
+    $('#q').value='';filterRows();
+    $('#toggle-search').focus();
+  }
+}
+const dialog=$('#dialog');
+function showDialog(title,content){
+  dialog.innerHTML=`<div class="modal-head"><h2 id="modal-title">${title}</h2><button class="icon" aria-label="Close dialog" data-close>${icon('cross')}</button></div>${content}`;
+  for(const b of dialog.querySelectorAll('[data-close]'))b.onclick=()=>dialog.close();
+  controls();
+  if(dialog.open)dialog.querySelector('[data-close]').focus();
+  else dialog.showModal();
+}
+const stamp=()=>observed===null?'No observations':new Date(observed).toLocaleTimeString();
+function storageSummary(){
+  const total=key=>sum(data,t=>t[key]);
+  showDialog('Storage activity',`<div class="storage-summary">
+    <p>All transfers · Snapshot at ${esc(stamp())}</p>
+    <dl><dt>Uploaded</dt><dd>${bytes(total('uploaded'))}</dd>
+    <dt>Downloaded</dt><dd>${bytes(total('downloaded'))}</dd>
+    <dt>Bytes read</dt><dd>${bytes(total('read_bytes'))}</dd>
+    <dt>Cache hits</dt><dd>${count(total('cache_hits'))}</dd>
+    <dt>Cache misses</dt><dd>${count(total('cache_misses'))}</dd>
+    <dt>Reads for uploads</dt><dd>${bytes(total('seed_read_bytes'))}</dd>
+    <dt>Pending uploads</dt><dd>${count(total('pending'))}</dd>
+    <dt>Outstanding downloads</dt><dd>${count(total('outstanding'))}</dd></dl>
+    <p>Totals include only transfers in this session. File reads may be served by the operating system’s cache.</p>
+    <div class="modal-end"><button class="control" data-close>Done</button></div></div>`);
+}
+function about(){
+  showDialog('Local session',`<p>${online?`Snapshot ${sequence} · ${esc(stamp())}`:'Disconnected'}</p>
+    <p>Local lab only. The token stays in this tab’s session storage.</p>
+    <form id="auth" autocomplete="off">
+      <label>Daemon token<input type="password" autocomplete="off" spellcheck="false" required pattern="[0-9a-fA-F]{64}" title="64 hexadecimal characters"></label>
+      <p role="alert"></p>
+      <div class="modal-end">${credential()?'<button type="button" class="control" id="forget">Forget token</button>':''}<button class="primary">Connect</button></div>
+    </form>
+    <dl class="shortcuts"><dt>Search</dt><dd><kbd>/</kbd></dd><dt>Move selection</dt><dd><kbd>↑</kbd> <kbd>↓</kbd></dd><dt>Open or close</dt><dd><kbd>Enter</kbd> <kbd>Esc</kbd></dd></dl>
+    <p>Scrub the last minute to read each observation. Blank intervals have no data. Peer counts share a scale; each rate uses its own peak.</p>`);
+  const input=$('#auth input');
+  if(!online)$('#auth [role=alert]').textContent=authError;
+  $('#auth').onsubmit=e=>{
+    e.preventDefault();
+    try{sessionStorage.setItem('typebt.token',input.value)}
+    catch{$('#auth [role=alert]').textContent='Allow session storage to connect.';return}
+    input.value='';
+    dialog.close();
+    reconnect();
+  };
+  if($('#forget'))$('#forget').onclick=()=>{
+    sessionStorage.removeItem('typebt.token');
+    dialog.close();
+    reconnect();
+  };
+  if(!credential()||readOnly)input.focus();
+}
+dialog.addEventListener('close',()=>{if(!dialog.open)dialog.replaceChildren()});
+function add(){
+  showDialog('Add torrent',`<p>Use absolute paths under the daemon’s allowed root.</p>
+    <form id="import" autocomplete="off">
+      <label>Torrent file<input name="metadata" required spellcheck="false"></label>
+      <label>Data root<input name="root" required spellcheck="false"></label>
+      <label>Mode<select name="mode"><option value="seed">Seed existing files</option><option value="download">Download to disk</option></select></label>
+      <label>Local peer (optional)<input name="connect" placeholder="127.0.0.1:PORT or [::1]:PORT" spellcheck="false"></label>
+      <label class="announce"><input name="announce" type="checkbox">Announce to loopback trackers</label>
+      <p class="hint">For private torrents, enable tracker discovery and leave the peer blank.</p>
+      <p role="alert"></p>
+      <div class="modal-end"><button type="button" class="control" data-close>Cancel</button><button class="primary" data-write>Add torrent</button></div>
+    </form>`);
+  $('#import input').focus();
+  $('#import').onsubmit=e=>{
+    e.preventDefault();
+    const body=Object.fromEntries(new FormData(e.target));
+    body.announce=e.target.elements.announce.checked;
+    const port=/^(?:127\.0\.0\.1|\[::1\]):([1-9]\d{0,4})$/.exec(body.connect);
+    if(body.connect&&(!port||Number(port[1])>65535)){
+      $('#import [role=alert]').textContent='Use 127.0.0.1 or [::1] and a port from 1 to 65535.';
+      return;
+    }
+    mutate('add',null,body);
+  };
+}
+function actions(){
+  const t=selectedItem();
+  if(!t)return;
+  showDialog('Transfer actions',`<div class="storage-summary">
+    <bdi>${esc(t.title)}</bdi>
+    <div class="hash"><code>${t.id}</code><button class="link" id="copy">Copy hash</button></div>
+    <p role="status"></p><p>Snapshot at ${esc(stamp())}</p>
+    <dl><dt>Downloaded</dt><dd>${bytes(t.downloaded)}</dd>
+    <dt>Uploaded</dt><dd>${bytes(t.uploaded)}</dd>
+    <dt>Ratio (up / down)</dt><dd>${ratio(t)}</dd>
+    <dt>Bytes read</dt><dd>${bytes(t.read_bytes)}</dd>
+    <dt>Cache hits / misses</dt><dd>${count(t.cache_hits)} / ${count(t.cache_misses)}</dd>
+    <dt>Reads for uploads</dt><dd>${bytes(t.seed_read_bytes)}</dd>
+    <dt>Requests / canceled</dt><dd>${count(t.requests)} / ${count(t.canceled)}</dd>
+    <dt>Pending uploads</dt><dd>${count(t.pending)}</dd>
+    <dt>Outstanding downloads</dt><dd>${count(t.outstanding)}</dd>
+    <dt>Piece length</dt><dd>${bytes(t.piece_length)}</dd>
+    <dt>Hash failures</dt><dd>${count(t.hash_failures)}</dd></dl></div>
+    <p role="alert"></p><div class="modal-end"><button class="control" id="recheck" data-write>Recheck</button>
+    <button class="control danger" id="remove" data-write>Remove…</button></div>`);
+  const status=dialog.querySelector('[role=status]');
+  $('#copy').onclick=async()=>{
+    try{await navigator.clipboard.writeText(t.id);status.textContent='Hash copied.'}
+    catch{status.textContent='Clipboard unavailable. Select the hash to copy it.'}
+  };
+  $('#recheck').onclick=()=>mutate('recheck',t);
+  $('#remove').onclick=()=>{
+    showDialog('Remove from session?',`<p><bdi>${esc(t.title)}</bdi></p><code>${t.id}</code>
+      <p>Only this session entry will be removed. Files on disk will be kept.</p>
+      <p role="alert"></p><div class="modal-end"><button class="control" data-close>Cancel</button>
+      <button class="primary" id="confirm" data-write>Remove entry</button></div>`);
+    $('#confirm').onclick=()=>mutate('remove',t);
+  };
+}
+const grip=$('.grip');
+const bounds=()=>{
+  const css=getComputedStyle($('#inspector'));
+  return [parseFloat(css.minHeight),parseFloat(css.maxHeight)];
+};
+function sizeGrip(height){
+  if(narrow.matches||$('#inspector').hidden)return;
+  const [lo,hi]=bounds();
+  if(height!==undefined) $('#inspector').style.setProperty('--height',Math.max(lo,Math.min(height,hi))+'px');
+  const current=$('#inspector').offsetHeight;
+  grip.setAttribute('aria-valuenow',Math.round(Math.max(0,Math.min(1,(current-lo)/Math.max(1,hi-lo)))*100));
+  grip.setAttribute('aria-valuetext',`${current} pixels`);
+}
+grip.onpointerdown=e=>{
+  if(e.button!==0)return;
+  grip.setPointerCapture(e.pointerId);
+  grip.onpointermove=ev=>sizeGrip(innerHeight-ev.clientY);
+};
+grip.onlostpointercapture=()=>{grip.onpointermove=null};
+grip.onkeydown=e=>{
+  if(!['ArrowUp','ArrowDown','Home','End'].includes(e.key))return;
+  e.preventDefault();
+  const [lo,hi]=bounds();
+  sizeGrip(e.key==='Home'?lo:e.key==='End'?hi:$('#inspector').offsetHeight+(e.key==='ArrowUp'?24:-24));
+};
+grip.ondblclick=()=>{$('#inspector').style.removeProperty('--height');sizeGrip()};
+$('#filters').onclick=e=>{const b=e.target.closest('[data-filter]');if(b)setFilter(b.dataset.filter)};
+$('#q').oninput=filterRows;
+$('#clear').onclick=()=>{$('#q').value='';setFilter('all');focusSelection()};
+$('#session').onclick=about;
+$('.session-inline').onclick=about;
+$('#add').onclick=add;
+$('#menu').onclick=()=>menu(true);
+$('#dismiss').onclick=$('#veil').onclick=()=>menu(false);
+$('#toggle-search').onclick=()=>showSearch(!$('.toolbar').classList.contains('searching'));
+$('#theme').onclick=()=>{manualTheme=true;setTheme(document.documentElement.dataset.theme!=='dark')};
+dark.onchange=e=>{if(!manualTheme)setTheme(e.matches)};
+drawer.onchange=()=>{if(document.body.classList.contains('drawer-open'))menu(false);else $('#rail').inert=drawer.matches};
+let focusedRow=null;
+port.addEventListener('focusin',event=>{
+  focusedRow=event.target.closest('[data-row]')?.dataset.row??null;
+});
+port.addEventListener('focusout',()=>{
+  if(renderedNarrow===narrow.matches)focusedRow=null;
+});
+narrow.onchange=()=>{
+  const anchor=topRecord;
+  const restoreFocus=focusedRow;
+  const fromDetails=!narrow.matches&&expanded;
+  expanded=!narrow.matches;
+  const active=narrow.matches&&!!$('#q').value;
+  $('.toolbar').classList.toggle('searching',active);
+  $('#toggle-search').setAttribute('aria-expanded',active);
+  $('#toggle-search').setAttribute('aria-label',active?'Close search':'Search transfers');
+  $('#toggle-search').innerHTML=icon(active?'cross':'search');
+  $('#records').replaceChildren();$('#rows').replaceChildren();
+  render();
+  if(fromDetails&&selectedItem())renderWindow(true,true);
+  else restorePosition(anchor);
+  if(restoreFocus)rowTarget(restoreFocus)?.focus({preventScroll:true});
+};
+window.addEventListener('resize',()=>sizeGrip());
+$('#cols').onclick=e=>{
+  const b=e.target.closest('[data-sort]');
+  if(!b)return;
+  const k=b.dataset.sort;
+  dir=sortKey===k?-dir:['title','state'].includes(k)?1:-1;
+  sortKey=k;
+  port.scrollTop=0;
+  renderLibrary();
+};
+$('#scroller').onclick=e=>{const row=e.target.closest('[data-row]');if(row)choose(row.dataset.row)};
+$('#rows').onkeydown=$('#records').onkeydown=e=>{
+  if(!['ArrowUp','ArrowDown','Home','End'].includes(e.key))return;
+  e.preventDefault();
+  const list=shown,active=e.target.closest('[data-row]').dataset.row;
+  const i=list.findIndex(t=>t.id===active);
+  if(!list.length)return;
+  const idx=e.key==='Home'?0:e.key==='End'?list.length-1:i+(e.key==='ArrowDown'?1:-1);
+  const id=list[Math.max(0,Math.min(list.length-1,idx))].id;
+  if(narrow.matches){
+    selected=id;
+    renderWindow(true);
+    focusSelection();
+  }else choose(id);
+};
+$('#more').onclick=actions;
+$('#act').onclick=()=>{
+  const t=selectedItem();
+  if(t)mutate(t.paused?'resume':'pause',t);
+};
+$('#collapse').onclick=$('#back').onclick=closeInspector;
+$('.tabs').onclick=e=>{const b=e.target.closest('[data-view]');if(b)setView(+b.dataset.view)};
+$('.tabs').onkeydown=e=>{
+  if(!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;
+  e.preventDefault();
+  setView(e.key==='Home'?0:e.key==='End'?tabs.length-1:(view+(e.key==='ArrowLeft'?-1:1)+tabs.length)%tabs.length);
+};
+$('#panel').onclick=e=>{
+  const page=e.target.closest('[data-offset]');
+  if(page)return loadFiles(Number(page.dataset.offset));
+  const button=e.target.closest('[data-jump]');
+  if(button)return setView(+button.dataset.jump);
+};
+document.addEventListener('keydown',e=>{
+  if(dialog.open||e.altKey||e.ctrlKey||e.metaKey||e.defaultPrevented)return;
+  if(document.body.classList.contains('drawer-open')){
+    if(e.key==='Escape')menu(false);
+    return;
+  }
+  if(e.key==='Escape'){
+    if($('.toolbar').classList.contains('searching') && !narrow.matches && e.target!==$('#q'))$('.toolbar').classList.remove('searching');
+    if(e.target===$('#q')){
+      e.preventDefault();
+      if($('#q').value){$('#q').value='';filterRows()}
+      else if(narrow.matches)showSearch(false);
+      else focusSelection();
+    } else if(expanded)closeInspector();
+    return;
+  }
+  if(e.key==='/'&&e.target!==$('#q')){
+    e.preventDefault();
+    if(narrow.matches&&expanded)closeInspector();
+    showSearch(true);
+  }
+  if(e.key==='Enter'&&e.target===$('#q')&&selectedItem())choose(selected);
+  if(e.key==='?'&&e.target!==$('#q'))about();
+});
+setTheme(dark.matches);
+$('#rail').inert=drawer.matches;
+placeRates();
+tallTablet.onchange=placeRates;

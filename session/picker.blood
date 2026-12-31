@@ -1,0 +1,154 @@
+namespace session
+
+// One turn per peer examines at most 4 KiB of each bitmap. Resume where
+// we stopped and remember an exhausted search until a missing piece
+// becomes available. A huge, mostly complete torrent can otherwise stall
+// every other transfer and the control socket on each HAVE or keepalive.
+priv const SEARCH_BITS: u64 = 32768
+priv const ASSIGNMENTS: u64 = 8
+
+@derive(Copy)
+priv struct Search {
+    epoch: u64 = 0
+    at: u64 = 0
+    left: u64 = 0
+}
+
+priv fn scan(mut s: Search, offered: [u8], verified: [u8], reserved: [u8],
+    count: u64, origin: u64, epoch: u64) -> Option<u64> {
+    if s.epoch != epoch {
+        s.epoch = epoch
+        s.at = origin
+        s.left = count
+    }
+    let budget = std.num.min(s.left, SEARCH_BITS)
+    while budget > 0 {
+        let pos = s.at / 8
+        let width = std.num.min(budget, count - s.at)
+        let skip = s.at % 8
+        let step = std.num.min(width, 8 - skip)
+        if skip == 0 && width >= 64 {
+            let busy = std.bytes.load_u64_be(verified, pos) | std.bytes.load_u64_be(reserved, pos)
+            let word = std.bytes.load_u64_be(offered, pos) & (std.u64.MAX ^ busy)
+            if word != 0 { return .Some(s.at + word.leading_zeros()) }
+            step = 64
+        } else {
+            let mask = (255 >> skip).to_u8()
+            let bits = offered[pos] & mask & (255 ^ (verified[pos] | reserved[pos]))
+            let first = bits.leading_zeros().to_u64()
+            if first < skip + step { return .Some(pos * 8 + first) }
+        }
+        budget -= step
+        s.left -= step
+        s.at += step
+        if s.at == count { s.at = 0 }
+    }
+    .None
+}
+
+// Each slot belongs to an assembling piece or its queued write. Disconnecting
+// after the final response transfers ownership to storage without freeing
+// the slot. There is always capacity for an admitted piece to finish.
+priv fn reserve_download(mut pool: Pool, size: u64) -> bool {
+    if size == 0 || pool.slots >= PEER_LIMIT || size > DOWNLOAD_LIMIT - pool.reserved { return false }
+    room(mut pool, size)
+    pool.slots += 1
+    pool.reserved += size
+    true
+}
+
+priv fn release_download(mut pool: Pool, size: u64) {
+    pool.slots -= 1
+    pool.reserved -= size
+    pool.repick = true
+}
+
+@derive(Copy, Eq)
+priv enum Admission { Skip, Searching, Full, Assigned }
+
+priv fn assign(mut c: ChannelState, mut j: Job, mut pool: Pool, now: u64) -> Admission {
+    if j.state != .Downloading || !j.active() || j.ready_to_publish() ||
+        c.fetch.index.is_some() || c.fetch.writing || c.fetch.available.is_empty() || (c.fetch.choked && c.fetch.allowed.is_empty()) {
+        return .Skip
+    }
+    if pool.slots == PEER_LIMIT || pool.reserved == DOWNLOAD_LIMIT { return .Full }
+    let count = j.meta.piece_count()
+    let selected = hinted(c.fetch, j)
+    if selected.is_none() {
+        if c.fetch.choked { return .Skip }
+        selected = scan(mut c.fetch.search, c.fetch.available, j.bitfield, j.reserved, count, j.next_piece, j.pick_epoch)
+    }
+    let .Some(i) = selected else {
+        return if c.fetch.search.left == 0 { .Skip } else { .Searching }
+    }
+    let size = j.meta.piece_size(i)
+    if !reserve_download(mut pool, size) { return .Full }
+    c.fetch.bytes = std.bytes.Bytes.zeroed(size)
+    c.fetch.index = .Some(i)
+    c.fetch.suggested.retain { hint => hint.to_u64() != i }
+    c.fetch.progress = now
+    c.fetch.search = Search {}
+    set_bit(mut j.reserved, i, true)
+    j.next_piece = (i + 1) % count
+    request_more(mut c, j, now)
+    .Assigned
+}
+
+// A short choke should cost only the missing requests. Keep partial data
+// until the peer resumes, a competing peer can use the reservation, or
+// the normal progress deadline expires. The engine's fixed peer limit
+// bounds this check, which runs only on the one-second maintenance pass.
+priv fn yield_partial(e: Engine, i: u64, job: u64, now: u64) -> bool {
+    let owner = e.peers[i].data.fetch
+    let .Some(index) = owner.index else { return false }
+    if permitted(owner, index) || !owner.pending.is_empty() || now - owner.progress < 2 * SECOND {
+        return false
+    }
+    for p in e.peers {
+        if p.phase != .Ready || p.token == e.peers[i].token { continue }
+        let .Some(other) = p.job else { continue }
+        let f = p.data.fetch
+        if f.writing || f.index.is_some() || f.available.is_empty() || !e.jobs[other].active() ||
+            e.jobs[other].state != .Downloading || e.jobs[other].ready_to_publish() { continue }
+        if other == job && bit(f.available, index) && permitted(f, index) { return true }
+        if other != job && !f.choked && (e.pool.slots == PEER_LIMIT ||
+            e.jobs[other].meta.piece_length > DOWNLOAD_LIMIT - e.pool.reserved) { return true }
+    }
+    false
+}
+
+// Return freed capacity to the next eligible peer. Reassigning it directly
+// to the writer that just finished can starve all other large downloads.
+priv fn schedule_downloads(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    e.pool.repick = false
+    let start = e.pick_cursor
+    let budget = ASSIGNMENTS
+    for offset in 0..e.peers.len() {
+        let i = (start + offset) % e.peers.len()
+        if e.peers[i].phase != .Ready { continue }
+        let .Some(job) = e.peers[i].job else { continue }
+        match assign(mut e.peers[i].data, mut e.jobs[job], mut e.pool, now) {
+            .Skip => continue
+            .Searching => e.pool.repick = true
+            .Full => {
+                // Keep this turn until the next release. Repeated small
+                // allocations must not forever crowd out a larger piece.
+                e.pick_cursor = i
+                e.pool.repick = false
+                return
+            }
+            .Assigned => {
+                e.pick_cursor = i + 1
+                if (try update_interest(mut e.poll, mut e.peers[i])).is_err() {
+                    disconnect(mut e, i)
+                    return
+                }
+                budget -= 1
+                if budget == 0 {
+                    e.pool.repick = true
+                    return
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,4 @@
+Package {
+    name: "control"
+    caps: [.Fs, .Clock, .Net, .Scheduler]
+}

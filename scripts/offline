@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Copy a trusted Blood distribution into an offline test checkout. Keep
+# mutable compiler databases and downloaded packages out of the source tree.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+toolchain=${TYPEBT_OFFLINE_TOOLCHAIN:-"$PWD/.tools"}
+[[ -x $toolchain/blood && -d $toolchain/std-store && -d $toolchain/share ]] || {
+  echo 'Set TYPEBT_OFFLINE_TOOLCHAIN to a Blood 0.0.28 distribution with blood, std-store and share.' >&2
+  exit 1
+}
+packages=llvmPackages.clang,llvmPackages.lld,python3,git,nodejs
+browser=0 reference=0
+for option in "$@"; do
+  case $option in
+    --browser)
+      browser=1
+      ;;
+    --reference)
+      reference=1
+      packages+=,qbittorrent-nox,transmission_4
+      ;;
+    *) echo "Usage: scripts/offline [--browser] [--reference]" >&2; exit 2 ;;
+  esac
+done
+mkdir -p .tools
+stage=$(mktemp -d .tools/check.XXXXXXXX)
+trap 'chmod -R u+w "$stage"; rm -rf -- "$stage"' EXIT
+cp -r "$toolchain"/{blood,std-store,share} "$stage/"
+dogrun --no-cache --packages "$packages" -- bash -euo pipefail -c '
+  export BLOOD_TOOLCHAIN=local BLOOD_OFFLINE=1 BLOOD_JOBS=6
+  export BLOOD_CC="$(command -v clang)" PATH="/workspace/$1:$PATH"
+  export TYPEBT_REFERENCE="$2"
+  bash scripts/check
+' -- "$stage" "$reference"
+
+# Chromium needs an interface other than lo to report online. Keep its
+# isolated namespace separate from reference clients, which require lo only.
+if [[ $browser == 1 ]]; then
+  dogrun --no-cache --browser-group "typebt-check-$$" \
+    --packages nodejs,playwright-browsers,playwright-driver -- bash -euo pipefail -c '
+      paths=(/nix/store/*-playwright-core-*)
+      [[ ${#paths[@]} == 1 && -d ${paths[0]} ]]
+      export PLAYWRIGHT_PATH="${paths[0]}"
+      TYPEBTD="$PWD/build/typebtd" node --test web/tests/*.test.cjs
+    '
+fi

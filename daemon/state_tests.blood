@@ -1,0 +1,25 @@
+namespace typebtd
+
+test "failed manifest sync before rename keeps the old visible generation" {
+    provide { std.sim.SimDisk() } {
+        provide { std.sys.SimFs } {
+            let lib = Library { state: "", allowed: "/data" }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 2, space: 0 })
+            assert (try save(mut lib)).is_err()
+            assert !lib.unconfirmed
+            assert !std.sys.Fs.exists("/session.json")?
+        }
+    }
+}
+
+test "directory sync failure fences further mutations after a visible rename" {
+    provide { std.sim.SimDisk() } {
+        provide { std.sys.SimFs } {
+            let lib = Library { state: "", allowed: "/data" }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 3, space: 0 })
+            assert (try save(mut lib)).is_err()
+            assert lib.unconfirmed
+            assert std.sys.Fs.read_text("/session.json")? == std.json.encode(lib.manifest)
+        }
+    }
+}

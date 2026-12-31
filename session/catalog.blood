@@ -1,0 +1,46 @@
+namespace session
+
+/// Called only with the daemon-owned metadata path, after parsing and before
+/// the job enters the engine. Download checks still use a complete table.
+pub fn Job.saved_copy(mut j: Job, path: str) {
+    j.metadata_path = path.clone()
+    if j.mode == .Seed { j.meta.index_hashes() }
+    j.cost = j.meta.resident_cost() + path.len()
+}
+
+priv fn require_hash(mut j: Job, index: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(page) = j.meta.missing_page(index) else { return }
+    let fd = std.sys.Fs.open(j.metadata_path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.kind != .File || st.len < page.offset + page.length || st.len > torrent.META_LIMIT {
+        fail std.sys.io(.Invalid, "saved metadata")
+    }
+    let data = std.bytes.Bytes.with_capacity(page.length)
+    while data.len() < page.length {
+        let offset = data.len()
+        let n = std.sys.Fs.read_at(fd, page.offset + offset, page.length - offset, mut data)?
+        if n == 0 { fail std.sys.io(.UnexpectedEof, "saved metadata") }
+        j.metadata_read_bytes += n
+    }
+    if !j.meta.install_page(page, move data) {
+        fail std.sys.io(.Invalid, "saved piece hashes changed")
+    }
+}
+
+/// Compact completed download tables as soon as the seed transition succeeds.
+pub fn Engine.compact_seed(mut e: Engine, i: u64) {
+    if i >= e.jobs.len() || e.jobs[i].state != .Seeding || e.jobs[i].metadata_path.is_empty() { return }
+    e.metadata_bytes -= e.jobs[i].cost
+    e.jobs[i].meta.index_hashes()
+    e.jobs[i].cost = e.jobs[i].meta.resident_cost() + e.jobs[i].metadata_path.len()
+    e.metadata_bytes += e.jobs[i].cost
+}
+
+/// A standalone client may read verified info blocks from the original
+/// path. Keep the piece hash table resident since it has no private copy.
+pub fn Job.source(mut j: Job, path: str) {
+    j.metadata_path = path.clone()
+    j.cost = j.meta.resident_cost() + path.len()
+}

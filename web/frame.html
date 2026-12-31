@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src HASHES; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<script>BOOTSTRAP</script>
+<title>Transfers · TypeBT</title>
+<link rel="icon" href="data:image/svg+xml,ICON">
+<style>
+STYLE
+</style>
+</head>
+<body>
+<div class="sr" id="live" role="status"></div>
+<div class="shell">
+  <aside id="rail" aria-label="Transfer filters and local session">
+    <div class="brand"><img alt="" width="31" height="31" src="data:image/svg+xml,ICON">TypeBT<button class="icon only-small" id="dismiss" aria-label="Close filters" data-icon="cross"></button></div>
+    <nav aria-label="Library" id="filters"></nav>
+    <div class="rail-end">
+      <section id="rates" aria-label="Session speeds" title="All transfers in this session"></section>
+      <div class="session-controls">
+        <button id="session" title="Local session and token" class="with-icon"><span data-icon="flask"></span>Local lab</button>
+        <button id="theme" class="icon" aria-label="Switch theme"></button>
+      </div>
+    </div>
+  </aside>
+  <div id="veil" hidden></div>
+  <main>
+    <div id="viewer" hidden><span>Viewer · Read only</span><button class="link">Change token</button></div>
+    <div id="connection" role="status" hidden></div>
+    <div id="notice" role="status" hidden></div>
+    <section class="library" aria-label="Transfers">
+      <header class="toolbar">
+        <button id="menu" class="icon only-small" data-icon="menu" aria-label="Show filters" aria-controls="rail" aria-expanded="false"></button>
+        <img class="compact-logo" src="data:image/svg+xml,ICON" alt="TypeBT" width="27" height="27">
+        <h1 id="scope">Transfers</h1>
+        <span id="matches" aria-live="polite"></span>
+        <div class="tools">
+          <button class="only-small session-inline" type="button" aria-label="Local session and token">Local<span>&nbsp;lab</span></button>
+          <label class="find"><span data-icon="search"></span><input type="search" id="q" placeholder="Search transfers" aria-label="Search transfer names" autocomplete="off" spellcheck="false"><kbd>/</kbd></label>
+          <button id="toggle-search" class="icon" aria-label="Search transfers" aria-expanded="false" data-icon="search"></button>
+          <button id="add" class="primary with-icon" aria-label="Add torrent"><span data-icon="plus"></span><span class="add-label">Add torrent</span></button>
+        </div>
+      </header>
+
+      <div id="scroller" tabindex="-1">
+        <table class="transfers">
+          <caption class="sr">Select a transfer to inspect it. Use up and down to move between transfers.</caption>
+          <colgroup><col><col class="size"><col class="completion"><col class="state"><col class="peers"><col class="speed"><col class="speed"><col class="ratio"></colgroup>
+          <thead><tr id="cols"></tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
+        <div class="records" id="records" role="list" aria-label="Transfer records"></div>
+        <div id="empty" hidden><strong>No matching transfers</strong><p id="empty-copy"></p><button class="control" id="clear">Show all transfers</button></div>
+      </div>
+    </section>
+    <section id="inspector" class="inspector" aria-label="Transfer details" hidden>
+      <div class="grip" role="separator" aria-label="Inspector height" aria-orientation="horizontal" tabindex="0" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50"></div>
+      <div class="detail-title">
+        <button id="back" class="icon" data-icon="back" aria-label="Back to transfers"></button>
+        <h2 tabindex="-1" id="name"></h2>
+        <button id="act" class="control with-icon"></button>
+        <button id="more" class="icon" data-icon="more" aria-label="Transfer actions" aria-haspopup="dialog"></button>
+        <button id="collapse" class="icon" data-icon="cross" title="Close details (Esc)" aria-label="Close details"></button>
+      </div>
+      <div id="compact-status"></div>
+      <div class="tabs" role="tablist" aria-label="Transfer detail views"></div>
+      <div id="panel" role="tabpanel"></div>
+    </section>
+  </main>
+</div>
+<dialog id="dialog" aria-labelledby="modal-title"></dialog>
+<script>CODE</script>
+</body>
+</html>

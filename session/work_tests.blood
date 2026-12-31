@@ -1,0 +1,31 @@
+namespace session
+
+test "checks share the scheduler fairly and only four hold buffers" {
+    let w = Work {}
+    for i in 0..10000 { work_schedule(mut w, i) }
+    for i in 0..40 {
+        assert work_take_turn(mut w) == .Some(i % ACTIVE_CHECKS)
+        assert w.active.len() == ACTIVE_CHECKS
+    }
+    work_cancel(mut w, 0)
+    work_relocate(mut w, 9999, 0)
+    assert w.pending.get(0) && !w.pending.get(9999)
+    for _ in 0..4 { let _ = work_take_turn(mut w) }
+    assert w.active.contains(4) && !w.active.contains(0)
+    work_cancel(mut w, 1)
+    work_relocate(mut w, 4, 1)
+    assert w.active.contains(1) && !w.active.contains(4)
+}
+
+test "a small job can finish during a long check without duplicate turns" {
+    let w = Work {}
+    work_schedule(mut w, 17)
+    assert work_take_turn(mut w) == .Some(17)
+    work_schedule(mut w, 4)
+    work_schedule(mut w, 17)
+    assert work_take_turn(mut w) == .Some(4)
+    work_cancel(mut w, 4)
+    assert work_take_turn(mut w) == .Some(17)
+    work_cancel(mut w, 17)
+    assert work_take_turn(mut w).is_none()
+}

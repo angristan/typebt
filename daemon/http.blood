@@ -1,0 +1,168 @@
+namespace typebtd
+
+priv const HEADER_LIMIT: u64 = 16 * 1024
+priv const BODY_LIMIT: u64 = 32 * 1024
+priv const RESPONSE_LIMIT: u64 = 32 * 1024 * 1024
+
+@derive(Copy, Eq)
+priv enum Access { Operator, Viewer, None }
+
+priv struct Credentials {
+    token: str
+    viewer: str
+}
+
+priv struct Request {
+    post: bool
+    route: str
+    access: Access
+    length: u64
+    json: bool
+}
+
+@derive(Copy)
+priv struct BadRequest { status: u16 = 400 }
+
+priv struct Reply {
+    status: u16 = 200
+    kind: str = "application/json; charset=utf-8"
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn problem(status: u16, error: str) -> Reply {
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"ok\":false,\"error\":")
+    std.json.push_str(mut body, error)
+    body.push_byte('}')
+    Reply { status, body: move body }
+}
+
+priv fn ack() -> Reply {
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"ok\":true}")
+    Reply { body: move body }
+}
+
+priv fn status_text(status: u16) -> str {
+    match status {
+        200 => "OK"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        409 => "Conflict"
+        413 => "Content Too Large"
+        415 => "Unsupported Media Type"
+        431 => "Request Header Fields Too Large"
+        500 => "Internal Server Error"
+        503 => "Service Unavailable"
+        _ => "Bad Request"
+    }
+}
+
+priv fn response_header(reply: Reply) -> std.bytes.Bytes {
+    let tx = std.bytes.Bytes.with_capacity(512)
+    tx.push_str("HTTP/1.1 ${reply.status} ${status_text(reply.status)}\r\n")
+    tx.push_str("Content-Type: ${reply.kind}\r\nContent-Length: ${reply.body.len()}\r\n")
+    tx.push_str("Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n")
+    tx.push_str("Content-Security-Policy: frame-ancestors 'none'; base-uri 'none'; object-src 'none'\r\n")
+    tx.push_str("X-Frame-Options: DENY\r\nCross-Origin-Resource-Policy: same-origin\r\n")
+    if reply.status == 401 { tx.push_str("WWW-Authenticate: Bearer\r\n") }
+    tx.push_str("Connection: close\r\n\r\n")
+    tx
+}
+
+priv fn authenticate(value: str, credentials: Credentials) -> Access {
+    if !value.starts_with("Bearer ") || value.len() != 71 { return .None }
+    let supplied = value[7..].clone()
+    let operator = std.crypto.ct_eq(supplied, credentials.token)
+    let viewer = std.crypto.ct_eq(supplied, credentials.viewer)
+    if operator { .Operator } else if viewer { .Viewer } else { .None }
+}
+
+priv fn field_name(value: str) -> bool {
+    if value.is_empty() { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' && c != '_' { return false }
+    }
+    true
+}
+
+priv fn content_length(value: str) -> u64 fails { BadRequest } {
+    if value.is_empty() { fail BadRequest {} }
+    for i in 0..value.len() {
+        if value.byte(i) < '0' || value.byte(i) > '9' { fail BadRequest {} }
+    }
+    let n = std.num.parse_u64(value) catch { _ => fail BadRequest {} }
+    if n > BODY_LIMIT { fail BadRequest { status: 413 } }
+    n
+}
+
+// Deliberately small HTTP/1 subset. One request per connection. No proxy
+// targets, upgrades, encodings, pipelining, cookies, fallback hosts or CORS.
+priv fn parse_head(head: str, authority: str, credentials: Credentials) -> Request fails { BadRequest } {
+    if head.len() > HEADER_LIMIT { fail BadRequest { status: 431 } }
+    let lines = head.split("\r\n")
+    if lines.len() < 2 || lines.len() > 80 { fail BadRequest {} }
+    let start = lines[0].split(" ")
+    if start.len() != 3 || !(start[2] == "HTTP/1.1" || start[2] == "HTTP/1.0") ||
+        !start[1].starts_with("/") || start[1].len() > 128 { fail BadRequest {} }
+    let post = start[0] == "POST"
+    if !post && start[0] != "GET" { fail BadRequest { status: 405 } }
+    let host = false
+    let origin = false
+    let content_type = false
+    let length: Option<u64> = .None
+    let authorization = false
+    let access = Access.None
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let colon = line.find(":") catch { _ => fail BadRequest {} }
+        let key = std.text.ascii_lower_str(line[..colon].clone())
+        if !field_name(key) { fail BadRequest {} }
+        for j in colon + 1..line.len() {
+            let b = line.byte(j)
+            if (b < 32 && b != 9) || b == 127 { fail BadRequest {} }
+        }
+        let value = line[colon + 1..].trim()
+        match key {
+            "host" => {
+                if host || value != authority { fail BadRequest { status: 403 } }
+                host = true
+            }
+            "origin" => {
+                if origin || value != "http://$authority" { fail BadRequest { status: 403 } }
+                origin = true
+            }
+            "authorization" => {
+                if authorization { fail BadRequest {} }
+                access = authenticate(value, credentials)
+                authorization = true
+            }
+            "content-length" => {
+                if length.is_some() { fail BadRequest {} }
+                length = .Some(content_length(value)?)
+            }
+            "content-type" => {
+                if content_type { fail BadRequest {} }
+                let media = std.text.ascii_lower_str(value)
+                if media != "application/json" && media != "application/json; charset=utf-8" {
+                    fail BadRequest { status: 415 }
+                }
+                content_type = true
+            }
+            "transfer-encoding" | "content-encoding" | "upgrade" | "expect" => fail BadRequest {}
+            _ => {}
+        }
+    }
+    if !host { fail BadRequest {} }
+    let size = length ?? 0
+    if !post && size != 0 { fail BadRequest {} }
+    if post && size != 0 && !content_type { fail BadRequest { status: 415 } }
+    if post || start[1] != "/" {
+        if access == .None { fail BadRequest { status: 401 } }
+        if post && access != .Operator { fail BadRequest { status: 403 } }
+    }
+    Request { post, route: start[1].clone(), access, length: size, json: content_type }
+}

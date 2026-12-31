@@ -1,0 +1,58 @@
+namespace session
+
+// Only these jobs may retain verification buffers and per-file snapshots.
+// Peers, discovery and control sockets still run between every step.
+priv const ACTIVE_CHECKS: u64 = 4
+
+priv struct Work {
+    pending: std.BitSet = std.BitSet.new()
+    active: Vec<u64> = []
+    next: u64 = 0
+    cursor: u64 = 0
+}
+
+priv fn work_schedule(mut w: Work, index: u64) {
+    if !w.active.contains(index) { let _ = w.pending.set(index) }
+}
+
+priv fn work_cancel(mut w: Work, index: u64) {
+    let _ = w.pending.clear(index)
+    for i in 0..w.active.len() {
+        if w.active[i] != index { continue }
+        let _ = w.active.swap_remove(i) catch { std.NotFound {} => return }
+        if i < w.next { w.next = i }
+        return
+    }
+}
+
+// Job indices are dense. A transfer removed with swap_remove leaves the
+// previous final transfer, possibly midway through a check, in its slot.
+priv fn work_relocate(mut w: Work, from: u64, to: u64) {
+    if from == to { return }
+    if w.pending.get(from) {
+        let _ = w.pending.clear(from)
+        let _ = w.pending.set(to)
+    }
+    for i in 0..w.active.len() {
+        if w.active[i] == from { w.active[i] = to }
+    }
+}
+
+priv fn work_take_turn(mut w: Work) -> Option<u64> {
+    while w.active.len() < ACTIVE_CHECKS {
+        let found = w.pending.next_set(w.cursor)
+        if found.is_none() && w.cursor != 0 { found = w.pending.first_set() }
+        let .Some(index) = found else { break }
+        let _ = w.pending.clear(index)
+        w.active.push(index)
+        w.cursor = index + 1
+    }
+    if w.active.is_empty() { return .None }
+    let pos = w.next % w.active.len()
+    w.next = pos + 1
+    .Some(w.active[pos])
+}
+
+pub fn Engine.next_check(mut e: Engine) -> Option<u64> { work_take_turn(mut e.work) }
+
+pub fn Engine.finish_check(mut e: Engine, index: u64) { work_cancel(mut e.work, index) }

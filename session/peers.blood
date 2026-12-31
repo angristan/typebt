@@ -1,0 +1,331 @@
+namespace session
+
+priv const FRAME_LIMIT: u64 = 256 * 1024
+priv const READ_QUANTUM: u64 = 64 * 1024
+priv const WRITE_QUANTUM: u64 = 16
+priv const HANDSHAKE: u64 = 68
+
+@derive(Copy, Eq)
+priv enum Direction { Inbound, Outbound }
+
+@derive(Copy, Eq)
+priv enum Phase { Connecting, Handshake, Ready, Closing }
+
+priv linear struct Peer {
+    stream: PeerStream
+    pending_udp: std.bytes.Bytes = std.bytes.Bytes.new()
+    token: u64
+    addr: std.sys.SocketAddr
+    direction: Direction
+    phase: Phase
+    job: Option<u64>
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    data: ChannelState
+    writing: bool = false
+    read_paused: bool = false
+    opened: u64
+    last_rx: u64
+    last_tx: u64
+}
+
+priv struct ChannelState {
+    rates: Rates
+    token: u64 = 0
+    waiting: Option<u64> = .None
+    fetch: Fetch = Fetch {}
+    v2: bool = false
+    fast: bool = false
+    grants: Vec<u32> = []
+    ext: Extensions = Extensions {}
+    proofs: Vec<torrent.HashPlan> = []
+    proof_waiting: Option<u64> = .None
+    interested: bool = false
+    unchoked: bool = false
+    seen_message: bool = false
+    blocks: wire.Queue = wire.Queue.new()
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    payload_start: u64 = 0
+    payload_end: u64 = 0
+}
+
+priv fn remote_addr(fd: std.os.Fd) -> std.sys.SocketAddr needs { std.os.Libc } fails { std.os.Errno } {
+    let addr = std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0; 120] }
+    let size = std.os.SockLen { len: 128 }
+    let _ = std.os.Libc.getpeername(fd.borrow().raw_fd(), mut addr, mut size)?
+    std.os.sockaddr_decode(addr, size.len)?
+}
+
+priv fn protocol_error() -> std.sys.IoError { std.sys.io(.Invalid, "peer protocol") }
+
+priv fn wants_write(peer: Peer) -> bool {
+    peer.phase == .Connecting || peer.data.tx.len() > peer.data.sent || !peer.data.fetch.tx.is_empty() ||
+        !peer.data.ext.queue.is_empty() || !peer.data.proofs.is_empty() || peer.data.blocks.len() > 0
+}
+
+priv fn interests(write: bool) -> std.sys.Interest {
+    let read = std.sys.Interest.of(.Readable)
+    if write { read.with(.Writable) } else { read }
+}
+
+priv fn close_peer(move peer: Peer) needs { std.sys.Net } {
+    let Peer { stream, .. } = move peer
+    if move stream is .Tcp { fd } { std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn peer_handshake(mut p: Peer, jobs: [Job], by_id: std.SecureMap<str, u64>) fails { std.sys.IoError } {
+    let bytes = p.rx.view_range(0, HANDSHAKE)
+    if p.job.is_none() { p.job = by_id.get_cloned_str(std.enc.hex_str(bytes[28..48])) }
+    let .Some(index) = p.job else { fail protocol_error() }
+    if !jobs[index].active() { fail protocol_error() }
+    let j = jobs[index]
+    // Hashes in the incoming handshake always have to name this transfer.
+    // On a hybrid the initiator can offer an upgrade when sending the v1
+    // hash; the receiver accepts by sending the truncated v2 hash back.
+    let hybrid = j.meta.format == .Hybrid
+    let received_v2 = j.meta.format == .V2 || (hybrid && std.bytes.eq(bytes[28..48], j.meta.v2_key()))
+    let received_key = if received_v2 { j.meta.v2_key() } else { j.meta.info_hash }
+    let _ = wire.check_handshake(bytes, received_key, j.peer_id) catch { _ => fail protocol_error() }
+    let v2 = received_v2 || (hybrid && p.direction == .Inbound && (bytes[27] & 16) != 0)
+    p.data.v2 = v2
+    let key = if v2 { j.meta.v2_key() } else { j.meta.info_hash }
+    if p.direction == .Inbound { p.data.tx.push_bytes(peer_hello(j, key)) }
+    advertise(mut p.data, j, p.addr, key, bytes[27])
+    negotiate(mut p.data, j, bytes[25])?
+    if jobs[index].state == .Downloading { p.data.tx.push_bytes(wire.encode(.Interested)) }
+    p.phase = .Ready
+    p.rx.consume(HANDSHAKE)
+}
+
+priv fn accept_message(mut channel: ChannelState, mut job: Job, body: [u8], mut pool: Pool, now: u64) -> bool
+    fails { std.sys.IoError } {
+    if body.is_empty() { return true }
+    let id = body[0]
+    // Some peers negotiate BEP 10 before reporting availability, including
+    // magnet peers that do not yet know the number of pieces.
+    if id == 20 { return on_extension(mut channel, job, body[1..])? }
+    if id == 21 { return proof_request(mut channel, job, body)? }
+    if channel.fast && !channel.seen_message && id != 5 && id != 14 && id != 15 {
+        fail protocol_error()
+    }
+    if id >= 13 && id <= 17 {
+        handle_fast(mut channel, mut job, mut pool, body, now)?
+    } else if !ordinary_message(mut channel, mut job, body, mut pool, now)? {
+        return false
+    }
+    channel.seen_message = true
+    // Keep received blocks across explicit chokes. A peer can still
+    // unchoke us after the last reply; maintenance arbitrates contention.
+    if channel.fetch.index is .Some(i) && channel.fetch.received == 0 &&
+        channel.fetch.pending.is_empty() && !permitted(channel.fetch, i) {
+        release_fetch(mut channel.fetch, mut job, mut pool)
+    }
+    if channel.tx.len() > FRAME_LIMIT + HANDSHAKE + 8 { fail protocol_error() }
+    true
+}
+
+priv fn ordinary_message(mut channel: ChannelState, mut job: Job, body: [u8], mut pool: Pool, now: u64) -> bool
+    fails { std.sys.IoError } {
+    let message = wire.decode(body, job.meta.piece_count()) catch { _ => fail protocol_error() }
+    match message {
+        .KeepAlive => return true
+        .Bitfield => {
+            if channel.seen_message { fail protocol_error() }
+            if job.state == .Downloading {
+                channel.fetch.available = body[1..].to_vec()
+                channel.fetch.search = Search {}
+                pool.repick = true
+            }
+        }
+        .Have { index } => {
+            if job.state == .Downloading {
+                if channel.fetch.available.is_empty() {
+                    channel.fetch.available = Vec.filled(job.bitfield.len(), 0)
+                }
+                if !bit(channel.fetch.available, index.to_u64()) {
+                    set_bit(mut channel.fetch.available, index.to_u64(), true)
+                    channel.fetch.search = Search {}
+                    pool.repick = true
+                }
+            }
+        }
+        .Choke => {
+            if accepts_reject(channel) {
+                explicit_choke(mut channel.fetch)?
+            } else {
+                choke(mut channel.fetch)
+                release_fetch(mut channel.fetch, mut job, mut pool)
+            }
+        }
+        .Unchoke => {
+            channel.fetch.choked = false
+            pool.repick = true
+        }
+        .Piece { block } => receive_piece(mut channel, mut job, mut pool, block, body[9..], now)?
+        .Interested => {
+            channel.interested = true
+            if !channel.unchoked && job.state == .Seeding {
+                channel.tx.push_bytes(wire.encode(.Unchoke))
+                channel.unchoked = true
+            }
+        }
+        .NotInterested => {
+            channel.interested = false
+            while channel.blocks.len() > 0 {
+                let .Some(block) = channel.blocks.pop() else { break }
+                if accepts_reject(channel) { channel.tx.push_bytes(wire.encode(.Reject(block))) }
+            }
+        }
+        .Request { block } => {
+            let index = block.index.to_u64()
+            // Hybrid torrents explicitly authenticate their zero padding.
+            // libtorrent can request a full 16 KiB block across that boundary
+            // even after a v2 upgrade. Pure-v2 alignment gaps have no bytes.
+            let size = job.meta.piece_size(index)
+            let valid = wire.valid_block(block, job.meta.piece_count(), size)
+            if !valid && !accepts_reject(channel) { fail protocol_error() }
+            let slot = (channel.unchoked && channel.interested) || (!channel.unchoked && channel.grants.contains(block.index))
+            if valid && slot && job.state == .Seeding && !channel.blocks.contains(block) {
+                if !channel.blocks.push(block) { return false }
+                job.requests += 1
+            } else if accepts_reject(channel) {
+                channel.tx.push_bytes(wire.encode(.Reject(block)))
+            }
+        }
+        .Cancel { block } => {
+            if channel.blocks.cancel(block) {
+                job.canceled += 1
+                if accepts_reject(channel) { channel.tx.push_bytes(wire.encode(.Reject(block))) }
+            }
+        }
+        .Reject { .. } => fail protocol_error()
+        .Unknown { .. } => {}
+    }
+    true
+}
+
+priv fn frames(mut peer: Peer, mut jobs: Vec<Job>, by_id: std.SecureMap<str, u64>, mut pool: Pool, now: u64)
+    fails { std.sys.IoError } {
+    if peer.phase == .Handshake && peer.rx.len() >= HANDSHAKE { peer_handshake(mut peer, jobs, by_id)? }
+    if peer.phase != .Ready { return }
+    let .Some(index) = peer.job else { fail protocol_error() }
+    if !jobs[index].active() { fail protocol_error() }
+    let pos: u64 = 0
+    while peer.rx.len() - pos >= 4 {
+        let n = std.bytes.load_u32_be(peer.rx, pos).to_u64()
+        if n > FRAME_LIMIT { fail protocol_error() }
+        let end = pos + 4 + n
+        if end > peer.rx.len() { break }
+        let body = peer.rx.view_range(pos + 4, end)
+        if !accept_message(mut peer.data, mut jobs[index], body, mut pool, now)? { break }
+        pos = end
+    }
+    peer.rx.consume(pos)
+    request_more(mut peer.data, jobs[index], now)
+}
+
+priv fn credit(mut c: ChannelState, mut j: Job, n: u64) {
+    c.rates.uploaded += n
+    j.rates.uploaded += n
+}
+
+priv fn flush(mut link: PeerStream, mut c: ChannelState, mut j: Job) -> u64
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    if c.sent == c.tx.len() { return 0 }
+    let n = stream_write(mut link, c.tx, c.sent)?
+    let start = std.num.max(c.sent, c.payload_start)
+    let end = std.num.min(c.sent + n, c.payload_end)
+    if end > start { credit(mut c, mut j, end - start) }
+    extension_progress(mut c.ext, n)
+    c.sent += n
+    if c.sent == c.tx.len() {
+        c.tx.clear()
+        c.sent = 0
+        c.payload_start = 0
+        c.payload_end = 0
+    }
+    n
+}
+
+// The common path lends the cache page to sendmsg. A stalled socket keeps
+// only its unsent suffix; no slow receiver can pin a whole piece in the pool.
+priv fn send_block(mut link: PeerStream, mut c: ChannelState, mut j: Job,
+    block: wire.Block, payload: [u8]) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let header = wire.encode(.Piece(block))
+    let n = stream_pair(mut link, header, payload)?
+    let sent = if n > header.len() { n - header.len() } else { 0 }
+    credit(mut c, mut j, sent)
+    if sent < payload.len() {
+        if n < header.len() { c.tx.push_bytes(header.view_range(n, header.len())) }
+        c.payload_start = c.tx.len()
+        c.tx.push_bytes(payload[sent..])
+        c.payload_end = c.tx.len()
+    }
+    n
+}
+
+priv fn send_ready(mut p: Peer, mut job: Job, mut pool: Pool, now: u64)
+    needs { std.sys.Net, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    // Keep frame boundaries intact when a control message is queued while a
+    // request is only partially on the wire.
+    if p.data.fetch.sent > 0 {
+        if flush_requests(mut p.stream, mut p.data.fetch)? > 0 { p.last_tx = now }
+        if !p.data.fetch.tx.is_empty() { return }
+    }
+    if flush(mut p.stream, mut p.data, mut job)? > 0 { p.last_tx = now }
+    if !p.data.tx.is_empty() { return }
+    if flush_requests(mut p.stream, mut p.data.fetch)? > 0 { p.last_tx = now }
+    if !p.data.fetch.tx.is_empty() { return }
+    if !p.data.ext.queue.is_empty() {
+        share_block(mut p.data, mut job)?
+        if flush(mut p.stream, mut p.data, mut job)? > 0 { p.last_tx = now }
+    }
+    if p.data.tx.is_empty() && !p.data.proofs.is_empty() {
+        serve_proof(mut p.data, mut job, mut pool)?
+        if flush(mut p.stream, mut p.data, mut job)? > 0 { p.last_tx = now }
+    }
+    for _ in 0..WRITE_QUANTUM {
+        if p.data.tx.len() != 0 || job.state != .Seeding { return }
+        let .Some(block) = p.data.blocks.front() else { return }
+        let selected = load(mut pool, mut job, block.index.to_u64(), mut p.data.waiting) catch {
+            err => {
+                stop_error(mut job, "Storage check failed for piece ${block.index}")
+                fail err
+            }
+        }
+        let .Some(key) = selected else { return }
+        let .Some(page) = pool.pages.get_view(key) else { fail protocol_error() }
+        let _ = p.data.blocks.pop()
+        let start = block.begin.to_u64()
+        let payload = page.view_range(start, start + block.length.to_u64())
+        if send_block(mut p.stream, mut p.data, mut job, block, payload)? > 0 { p.last_tx = now }
+    }
+}
+
+priv fn receive(mut peer: Peer, now: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let room = FRAME_LIMIT + 4 + READ_QUANTUM - peer.rx.len()
+    if room == 0 { return }
+    let .Tcp { fd } = peer.stream else { fail protocol_error() }
+    let n = std.sys.Net.recv_upto(fd, mut peer.rx, std.num.min(READ_QUANTUM, room)) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return
+        err => fail err
+    }
+    if n == 0 { fail std.sys.io(.UnexpectedEof, "peer") }
+    peer.last_rx = now
+}
+
+priv fn service_peer(mut peer: Peer, event: std.sys.PollEvent, mut jobs: Vec<Job>, by_id: std.SecureMap<str, u64>, mut pool: Pool, now: u64)
+    needs { std.sys.Net, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    if peer.phase == .Connecting {
+        let .Tcp { fd } = peer.stream else { fail protocol_error() }
+        std.sys.Net.connect_finish(fd)?
+        peer.phase = .Handshake
+    }
+    if event.readable { receive(mut peer, now)? }
+    frames(mut peer, mut jobs, by_id, mut pool, now)?
+    if peer.job is .Some(i) {
+        if !jobs[i].active() { fail protocol_error() }
+        if wants_write(peer) { send_ready(mut peer, mut jobs[i], mut pool, now)? }
+    }
+    if event.error || (event.hangup && !event.readable) { fail std.sys.io(.BrokenPipe, "peer") }
+}

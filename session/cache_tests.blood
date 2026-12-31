@@ -1,0 +1,27 @@
+namespace session
+
+test "a striped 132-piece working set fits and invalidation is generation-specific" {
+    let pool = Pool {}
+    for i in 0..132 {
+        room(mut pool, 16)
+        pool.pages.insert((1 << 32) | i, std.bytes.Bytes.zeroed(16))
+        pool.bytes += 16
+    }
+    pool.pages.insert(2 << 32, std.bytes.Bytes.zeroed(32))
+    pool.bytes += 32
+    assert pool.pages.len() == 133
+    forget(mut pool, 1)
+    assert pool.bytes == 32 && pool.pages.len() == 1
+    assert pool.pages.contains(2 << 32)
+}
+
+test "oldest page leaves before a concurrent download can exceed the pool" {
+    let pool = Pool { reserved: DOWNLOAD_LIMIT }
+    for i in 0..3 {
+        pool.pages.insert(i, std.bytes.Bytes.zeroed(32))
+        pool.bytes += 32
+    }
+    room(mut pool, POOL_LIMIT - DOWNLOAD_LIMIT - 64)
+    assert pool.pages.len() == 2 && pool.bytes == 64
+    assert !pool.pages.contains(0) && pool.pages.contains(1)
+}

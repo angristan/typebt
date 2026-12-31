@@ -1,0 +1,232 @@
+namespace typebtd
+
+priv const CLIENT_LIMIT: u64 = 16
+priv const CLIENT_TIMEOUT: u64 = 5_000_000_000
+priv const BACKLOG_LIMIT: u64 = 48 * 1024 * 1024
+
+priv linear struct Client {
+    fd: std.os.Fd
+    key: u64
+    local: bool
+    expires: u64
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    offset: u64 = 0
+    request: Option<Request> = .None
+    header: std.bytes.Bytes = std.bytes.Bytes.new()
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+}
+
+priv linear struct Server {
+    listener: std.os.Fd
+    local_listener: std.os.Fd
+    authority: str
+    keys: Credentials
+    web: std.bytes.Bytes
+    metrics: bool
+    next: u64 = 2
+    queued: u64 = 0
+    sequence: u64 = 0
+    clients: Vec<Client>
+}
+
+priv fn open_server(mut e: session.Engine, state: str, bind: std.sys.SocketAddr, move keys: Credentials,
+    move web: std.bytes.Bytes, metrics: bool) -> Server
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { std.sys.IoError } {
+    if !session.local(bind) { fail std.sys.io(.Denied, "control interface must be loopback") }
+    let listener = std.sys.Net.listen(bind, std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let authority = bind.with_port(std.sys.Net.local_port(listener)?).text()
+    let local = local_listener(state)?
+    errdefer std.sys.Net.close_quiet(move local)
+    e.watch(listener, 0)?
+    e.watch(local, 1)?
+    Server {
+        listener: move listener, local_listener: move local, authority: move authority, keys: move keys, web: move web,
+        metrics, clients: Vec.new_linear<Client>()
+    }
+}
+
+priv fn close_client(move c: Client, mut e: session.Engine) needs { std.sys.Net, std.sys.Poll } {
+    let Client { fd, .. } = move c
+    e.unwatch(fd)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn close_server(move s: Server, mut e: session.Engine) needs { std.sys.Net, std.sys.Poll } {
+    let Server { listener, local_listener, clients, .. } = move s
+    for client in move clients { close_client(move client, mut e) }
+    e.unwatch(local_listener)
+    std.sys.Net.close_quiet(move local_listener)
+    e.unwatch(listener)
+    std.sys.Net.close_quiet(move listener)
+}
+
+priv fn accept(mut s: Server, mut e: session.Engine, now: u64, local: bool)
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { std.sys.IoError } {
+    for _ in 0..8 {
+        let fd = try {
+            if local { std.sys.Net.accept_nonblocking(s.local_listener)? }
+            else { std.sys.Net.accept_nonblocking(s.listener)? }
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return
+            std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ECONNABORTED => continue
+            err => fail err
+        }
+        if local && !owner_peer(fd) {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        let key = s.next
+        s.next += 1
+        if s.clients.len() >= CLIENT_LIMIT || (try e.watch(fd, key)).is_err() {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        s.clients.push_linear(Client { fd: move fd, key, local, expires: now + CLIENT_TIMEOUT })
+    }
+}
+
+priv fn route(mut s: Server, mut lib: Library, mut e: session.Engine,
+    request: Request, body: [u8]) -> Reply
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let path = request.route
+    if !request.post {
+        if path == "/" && !s.web.is_empty() {
+            return Reply { kind: "text/html; charset=utf-8", body: s.web.clone() }
+        }
+        if path == "/metrics" && s.metrics {
+            return Reply { kind: "text/plain; version=0.0.4; charset=utf-8", body: e.metrics() }
+        }
+        if path == "/v1/snapshot" {
+            s.sequence += 1
+            let observed = std.num.max(0, std.sys.Clock.wall().ns / 1_000_000).to_u64()
+            return snapshot(e, request.access, s.sequence, observed)
+        }
+    }
+    if path == "/v1/transfers" && request.post && request.json {
+        return import_transfer(mut lib, mut e, body)
+    }
+    let parts = path.split("/")
+    if parts.len() == 5 && parts[1] == "v1" && parts[2] == "transfers" && control.transfer_id(parts[3]) {
+        if request.post {
+            if !body.is_empty() { return problem(400, "Unexpected action body.") }
+            return change(mut lib, mut e, parts[3], parts[4])
+        }
+        if parts[4].starts_with("files?offset=") {
+            let at = std.num.parse_u64(parts[4][13..].clone()) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return problem(400, "Invalid offset.")
+            }
+            let .Some(index) = e.find(parts[3]) else { return problem(404, "Unknown transfer.") }
+            if at >= e.jobs[index].meta.files.len() { return problem(400, "Offset outside file list.") }
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"offset\":$at,")
+            files(mut out, e.jobs[index].meta, at)
+            out.push_byte('}')
+            return Reply { body: move out }
+        }
+    }
+    problem(404, "Unknown endpoint.")
+}
+
+priv fn read_request(mut c: Client, s: Server) -> bool
+    needs { std.sys.Net } fails { std.sys.IoError, BadRequest } {
+    let previous = c.rx.len()
+    let room = HEADER_LIMIT + 4 + BODY_LIMIT - previous
+    if room == 0 { fail BadRequest { status: 413 } }
+    let n = std.sys.Net.recv_upto(c.fd, mut c.rx, std.num.min(16 * 1024, room)) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return false
+        err => fail err
+    }
+    if n == 0 { fail std.sys.io(.UnexpectedEof, "control request") }
+    if c.request.is_none() {
+        let from = if previous >= 3 { previous - 3 } else { 0 }
+        let end = std.bytes.find(c.rx, from, c.rx.len(), "\r\n\r\n")
+        if end == c.rx.len() {
+            if end > HEADER_LIMIT + 3 { fail BadRequest { status: 431 } }
+            return false
+        }
+        let head = c.rx.to_str_range(0, end) catch { _ => fail BadRequest {} }
+        c.request = .Some(parse_head(head, if c.local { "typebt" } else { s.authority }, s.keys)?)
+        c.offset = end + 4
+    }
+    let .Some(request) = c.request else { fail BadRequest {} }
+    let nbytes = c.rx.len() - c.offset
+    if nbytes > request.length { fail BadRequest {} }
+    nbytes == request.length
+}
+
+priv fn serve(mut c: Client, mut s: Server, mut lib: Library, mut e: session.Engine) -> bool
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError } {
+    if c.header.is_empty() {
+        let reply = try {
+            if !read_request(mut c, s)? { return true }
+            let .Some(request) = c.request else { return false }
+            if s.queued + 4096 > BACKLOG_LIMIT {
+                problem(503, "Too many pending responses.")
+            } else {
+                route(mut s, mut lib, mut e, request, c.rx.view_range(c.offset, c.rx.len()))
+            }
+        } catch {
+            BadRequest { status } => problem(status, status_text(status))
+            err => fail err
+        }
+        c.rx = std.bytes.Bytes.new()
+        c.request = .None
+        if s.queued + reply.body.len() + 512 > BACKLOG_LIMIT {
+            reply = problem(503, "Too many pending responses.")
+        }
+        c.header = response_header(reply)
+        let Reply { body, .. } = move reply
+        c.tx = move body
+        e.writable(c.fd, c.key)?
+    }
+    let n = try {
+        if c.sent < c.header.len() {
+            std.sys.Net.send_vectored2(c.fd, c.header.view_range(c.sent, c.header.len()), c.tx)?
+        } else {
+            std.sys.Net.send_from(c.fd, c.tx, c.sent - c.header.len())?
+        }
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return true
+        err => fail err
+    }
+    c.sent += n
+    n != 0 && c.sent < c.header.len() + c.tx.len()
+}
+
+priv fn process(mut s: Server, mut lib: Library, mut e: session.Engine)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    for k in 0..e.notifications.len() {
+        let key = e.notifications[k]
+        if key <= 1 {
+            accept(mut s, mut e, now, key == 1)?
+            continue
+        }
+        for i in 0..s.clients.len() {
+            if s.clients[i].key != key { continue }
+            let c = s.clients.swap_remove(i) catch { std.NotFound {} => break }
+            s.queued -= c.header.len() + c.tx.len()
+            let keep = std.sys.Clock.now() < c.expires &&
+                (serve(mut c, mut s, mut lib, mut e) catch { std.sys.IoError { .. } => false })
+            if keep {
+                s.queued += c.header.len() + c.tx.len()
+                s.clients.push_linear(move c)
+            } else { close_client(move c, mut e) }
+            if lib.unconfirmed { fail std.sys.io(.Invalid, "cannot confirm state directory sync; reload required") }
+            break
+        }
+    }
+    let i = s.clients.len()
+    while i > 0 {
+        i -= 1
+        if now < s.clients[i].expires { continue }
+        let c = s.clients.swap_remove(i) catch { std.NotFound {} => continue }
+        s.queued -= c.header.len() + c.tx.len()
+        close_client(move c, mut e)
+    }
+}

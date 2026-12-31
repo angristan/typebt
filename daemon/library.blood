@@ -1,0 +1,137 @@
+namespace typebtd
+
+priv fn import_transfer(mut lib: Library, mut e: session.Engine, body: [u8]) -> Reply
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let args = std.json.decode_bytes<control.Import>(body) catch { std.json.Bad { .. } => return problem(400, "Invalid import fields.") }
+    if !permitted(lib, args.metadata) || !permitted(lib, args.root) {
+        return problem(400, "Use absolute paths under the allowed data root.")
+    }
+    if lib.manifest.transfers.len() >= LIBRARY_LIMIT { return problem(409, "Session is full.") }
+    let kind = mode(args.mode) catch { std.sys.IoError { .. } => return problem(400, "Choose seed or download.") }
+    let addr = target(args.connect) catch { std.sys.IoError { .. } => return problem(400, "Use a numeric loopback peer and port.") }
+    let bytes = storage.read_metadata(args.metadata) catch { std.sys.IoError { .. } => return problem(400, "Cannot read the torrent file.") }
+    let meta = torrent.inspect(bytes) catch {
+        torrent.Error { reason, .. } => return problem(400, "Invalid metadata: $reason.")
+    }
+    if !source_ok(lib, args.root, meta) { return problem(400, "The data path conflicts with daemon state.") }
+    let dir = storage.open_root(args.root) catch { std.sys.IoError { .. } => return problem(400, "The data directory is unavailable.") }
+    defer dir.close_quiet()
+    if meta.private_torrent && (!args.announce || addr.is_some()) {
+        return problem(400, "Private transfers require tracker discovery with no manual peer.")
+    }
+    if args.announce && meta.tracker_count() == 0 { return problem(400, "No trackers are listed.") }
+    if kind == .Download && (std.sys.Fs.exists(std.path.join(args.root, meta.name)) ?? true) {
+        return problem(409, "The destination already exists. Use seed to verify existing files.")
+    }
+    let id = meta.id()
+    if e.find(id).is_some() { return problem(409, "This torrent is already in the session.") }
+    let job = session.Job.new(move meta, args.root, kind, addr) catch { std.sys.IoError { .. } => return problem(400, "Cannot prepare transfer.") }
+    let digest = std.enc.hex_str(std.crypto.sha256(bytes))
+    job.saved_copy("${lib.state}/$digest.torrent")
+    if !e.can_add(job) { return problem(409, "Session metadata budget reached.") }
+    job.tracking = args.announce
+    if args.announce { job.tracker_status = "Waiting for verification" }
+    durable("${lib.state}/$digest.torrent", bytes) catch { std.sys.IoError { .. } => return problem(503, "Cannot save metadata.") }
+    lib.manifest.transfers.push(Entry {
+        id: move id, digest: move digest, root: args.root, mode: args.mode, connect: args.connect,
+        announce: args.announce, paused: false, publishing: false
+    })
+    save(mut lib) catch {
+        std.sys.IoError { .. } => {
+            let _ = lib.manifest.transfers.pop() catch { std.NotFound {} => return problem(500, "Invalid session.") }
+            return problem(503, "Could not confirm the session write.")
+        }
+    }
+    e.add(move job) catch { std.sys.IoError { .. } => return problem(500, "Restart the daemon to reload the saved session.") }
+    lib.revision += 1
+    ack()
+}
+
+priv fn change(mut lib: Library, mut e: session.Engine, id: str, action: str) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(index) = e.find(id) else { return problem(404, "Transfer no longer exists.") }
+    if !control.action(action) { return problem(404, "Unknown transfer action.") }
+    let prior = lib.manifest.transfers[index].paused
+    if action == "remove" {
+        let removed = lib.manifest.transfers.swap_remove(index) catch { std.NotFound {} => return problem(500, "Invalid session.") }
+        save(mut lib) catch {
+            std.sys.IoError { .. } => {
+                let last = lib.manifest.transfers.len()
+                lib.manifest.transfers.push(move removed)
+                lib.manifest.transfers.swap(index, last)
+                return problem(503, "Could not confirm removal.")
+            }
+        }
+        e.stop_tracking(index)
+        e.remove(index)
+        // The metadata copy is daemon-owned. Never unlink the source file,
+        // staged data or payload. Removal has already been committed.
+        if (try std.sys.Fs.remove("${lib.state}/${removed.digest}.torrent")).is_err() {
+            lib.revision += 1
+            return problem(500, "Entry removed. Its private metadata copy could not be cleaned up.")
+        }
+    } else {
+        if action != "recheck" {
+            let paused = action == "pause"
+            if paused == prior && (e.jobs[index].state == .Paused) == paused && e.jobs[index].state != .Error {
+                return ack()
+            }
+            lib.manifest.transfers[index].paused = paused
+            save(mut lib) catch {
+                std.sys.IoError { .. } => {
+                    lib.manifest.transfers[index].paused = prior
+                    return problem(503, "Could not confirm the session write.")
+                }
+            }
+        }
+        e.stop_tracking(index)
+        if action == "pause" { e.suspend(index) } else {
+            let physical = std.sys.Fs.exists(std.path.join(e.jobs[index].root, e.jobs[index].meta.name)) ?? false
+            if lib.manifest.transfers[index].publishing && physical { e.jobs[index].mode = .Seed }
+            e.recheck(index)
+        }
+    }
+    lib.revision += 1
+    ack()
+}
+
+priv fn advance(mut lib: Library, mut e: session.Engine) -> bool
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, storage.PublishPosix }
+    fails { std.sys.IoError } {
+    let .Some(i) = e.next_check() else { return false }
+    if e.jobs[i].state == .Checking {
+        e.jobs[i].check_next()
+        if e.jobs[i].state == .Checking { return true }
+        if lib.manifest.transfers[i].publishing && e.jobs[i].state == .Seeding {
+            lib.manifest.transfers[i].mode = "seed"
+            e.jobs[i].recovering = false
+            lib.manifest.transfers[i].publishing = false
+            save(mut lib)?
+            e.compact_seed(i)
+        }
+        e.wake_trackers()
+        if e.jobs[i].state != .Error && lib.manifest.transfers[i].paused { e.suspend(i) }
+    } else if e.jobs[i].ready_to_publish() {
+        if !lib.manifest.transfers[i].publishing {
+            e.jobs[i].recovering = true
+            lib.manifest.transfers[i].publishing = true
+            save(mut lib)?
+        }
+        e.jobs[i].publish_and_seed()
+        if e.jobs[i].state == .Seeding {
+            lib.manifest.transfers[i].mode = "seed"
+            e.jobs[i].recovering = false
+            lib.manifest.transfers[i].publishing = false
+            save(mut lib)?
+            e.compact_seed(i)
+            e.completed(i)
+            // Renegotiate with a complete bitfield and upload slots.
+            e.refresh_peers(i)
+        }
+    }
+    // A resumed stage may already be complete. Keep it scheduled until it
+    // has passed the independent publication pass.
+    if !e.jobs[i].ready_to_publish() { e.finish_check(i) }
+    lib.revision += 1
+    true
+}

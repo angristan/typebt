@@ -1,0 +1,174 @@
+namespace typebtd
+
+priv const MANIFEST_LIMIT: u64 = 32 * 1024 * 1024
+priv const LIBRARY_LIMIT: u64 = 10_000
+
+@derive(std.Json)
+priv struct Entry {
+    id: str
+    digest: str
+    root: str
+    mode: str
+    connect: str
+    announce: bool
+    paused: bool
+    publishing: bool
+}
+
+@derive(std.Json)
+priv struct Manifest {
+    version: u64
+    transfers: Vec<Entry>
+}
+
+priv struct Library {
+    state: str
+    allowed: str
+    manifest: Manifest = Manifest { version: 1, transfers: [] }
+    unconfirmed: bool = false
+    revision: u64 = 0
+}
+
+priv fn inside(path: str, parent: str) -> bool {
+    path == parent || path.starts_with("$parent/")
+}
+
+priv fn clean_absolute(path: str) -> bool {
+    path.starts_with("/") && path.len() > 1 && path.len() <= 4095 &&
+        !path.contains("\x00") && path == std.path.normalize(path) && !path.ends_with("/")
+}
+
+priv fn permitted(lib: Library, path: str) -> bool {
+    clean_absolute(path) && inside(path, lib.allowed) && !inside(path, lib.state)
+}
+
+priv fn ensure_directories(state: str, allowed: str) needs { std.os.Libc, std.sys.Fs }
+    fails { std.sys.IoError } {
+    if !clean_absolute(state) || !clean_absolute(allowed) || inside(allowed, state) ||
+        std.sys.Fs.resolve(state)? != state || std.sys.Fs.resolve(allowed)? != allowed {
+        fail std.sys.io(.Denied, "use absolute, non-symlink directories for state and allowed root")
+    }
+    let base = storage.open_root(allowed)?
+    defer base.close_quiet()
+    if !std.sys.Fs.exists(state)? { std.sys.Fs.create_dir_mode(state, 0o700)? }
+    let dir = storage.open_root(state)?
+    defer dir.close_quiet()
+    let st = dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW) catch {
+        _ => fail std.sys.io(.Denied, "cannot inspect state directory")
+    }
+    if (std.sys.stat_mode(st) & 0o077) != 0 || std.os.current_euid() != .Some(std.sys.stat_uid(st)) {
+        fail std.sys.io(.Denied, "state directory must be owned by this account and have mode 0700")
+    }
+}
+
+priv fn durable(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let output = std.sys.AtomicFile.create(path, 0o600)?
+    output.write_all(data) catch {
+        e => {
+            output.abort()
+            fail e
+        }
+    }
+    output.commit_durable(.Stable)?
+}
+
+priv fn secret(path: str) -> str needs { std.sys.Fs, std.os.Libc, std.sys.Random }
+    fails { std.sys.IoError } {
+    control.read_token(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            let bytes = std.sys.Random.bytes(32) catch { _ => fail std.sys.io(.Other { code: 0 }, "randomness") }
+            let key = std.enc.hex_str(bytes)
+            durable(path, "$key\n")?
+            key
+        }
+        err => fail err
+    }
+}
+
+priv fn read_keys(state: str) -> Credentials needs { std.sys.Fs, std.os.Libc, std.sys.Random }
+    fails { std.sys.IoError } {
+    let token = secret("$state/token")?
+    let viewer = secret("$state/viewer-token")?
+    if std.crypto.ct_eq(token, viewer) { fail std.sys.io(.Invalid, "duplicate control credentials") }
+    Credentials { token: move token, viewer: move viewer }
+}
+
+priv fn save(mut lib: Library) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let json = std.json.encode(lib.manifest)
+    if json.len() > MANIFEST_LIMIT { fail std.sys.io(.Invalid, "session limit") }
+    let output = std.sys.AtomicFile.create("${lib.state}/session.json", 0o600)?
+    output.write_all(json) catch {
+        e => {
+            output.abort()
+            fail e
+        }
+    }
+    output.commit_durable_staged(.Stable) catch {
+        err => {
+            // A parent-sync failure leaves the new file visible. Stop the
+            // writer before any later command can overwrite that generation.
+            lib.unconfirmed = err.is_published()
+            fail err.into_io_error()
+        }
+    }
+}
+
+priv fn read_manifest(state: str) -> Manifest needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow("$state/session.json", MANIFEST_LIMIT) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return Manifest { version: 1, transfers: [] }
+        err => fail err
+    }
+    let manifest = std.json.decode_bytes<Manifest>(data) catch {
+        _ => fail std.sys.io(.Invalid, "damaged session manifest")
+    }
+    if manifest.version != 1 || manifest.transfers.len() > LIBRARY_LIMIT {
+        fail std.sys.io(.Invalid, "unsupported session manifest")
+    }
+    manifest
+}
+
+priv fn target(value: str) -> Option<std.sys.SocketAddr> fails { std.sys.IoError } {
+    if value.is_empty() { .None } else { .Some(session.endpoint(value, false)?) }
+}
+
+priv fn mode(value: str) -> session.Mode fails { std.sys.IoError } {
+    match value {
+        "seed" => .Seed
+        "download" => .Download
+        _ => fail std.sys.io(.Invalid, "unknown transfer mode")
+    }
+}
+
+priv fn source_ok(lib: Library, root: str, meta: torrent.Meta) -> bool {
+    if !permitted(lib, root) || std.text.ascii_lower_str(meta.name).starts_with(".typebt-") { return false }
+    let payload = std.path.join(root, meta.name)
+    !inside(lib.state, payload) && !inside(payload, lib.state)
+}
+
+priv fn restore(mut lib: Library, mut e: session.Engine)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    lib.manifest = read_manifest(lib.state)?
+    for i in 0..lib.manifest.transfers.len() {
+        let entry = lib.manifest.transfers[i]
+        let invalid = "invalid saved transfer $i"
+        if !control.transfer_id(entry.id) || !control.hex(entry.digest, 64) { fail std.sys.io(.Invalid, invalid) }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow("${lib.state}/${entry.digest}.torrent", torrent.META_LIMIT)?
+        if std.enc.hex_str(std.crypto.sha256(bytes)) != entry.digest { fail std.sys.io(.Invalid, invalid) }
+        let meta = torrent.inspect(bytes) catch { _ => fail std.sys.io(.Invalid, invalid) }
+        if !source_ok(lib, entry.root, meta) || meta.id() != entry.id ||
+            (meta.private_torrent && !entry.announce) { fail std.sys.io(.Invalid, invalid) }
+        let kind = mode(entry.mode)?
+        // A crash between exclusive rename and the second manifest commit
+        // leaves 'publishing' set. A visible result must pass a full seed check.
+        if entry.publishing && std.sys.Fs.exists(std.path.join(entry.root, meta.name))? {
+            kind = .Seed
+        }
+        let job = session.Job.new(move meta, entry.root, kind, target(entry.connect)?)?
+        job.recovering = entry.publishing
+        job.saved_copy("${lib.state}/${entry.digest}.torrent")
+        if entry.paused { job.state = .Paused }
+        job.tracking = entry.announce
+        if entry.announce { job.tracker_status = "Waiting for verification" }
+        e.add(move job)?
+    }
+}

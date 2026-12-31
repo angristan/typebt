@@ -2,6 +2,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export BLOOD_OFFLINE=1
+export BLOOD_TOOLCHAIN=local
+# Tests pass directory paths through the same no-follow checks as the CLI.
+TMPDIR=$(python3 -I -B -c 'from pathlib import Path; import tempfile; print(Path(tempfile.gettempdir()).resolve(strict=True))')
+export TMPDIR
 
 case "$(blood --version)" in
   'blood 0.0.28 '*) ;;
@@ -10,8 +14,29 @@ esac
 blood --frozen check
 blood --frozen lint
 blood --frozen test --engine native
+blood --frozen test --release --engine native
 mkdir -p build
 blood --frozen build --release typebt.main -o build/typebt
 python3 -I -B tests/fixtures/check-vector.py
 python3 -I -B tests/test_cli.py build/typebt
 python3 -I -B tests/test_lab.py
+blood --frozen build --release typebtd.main -o build/typebtd
+node web/build.cjs
+python3 -I -B tests/test_network.py build/typebt
+python3 -I -B tests/test_utp.py build/typebt
+python3 -I -B tests/test_magnet.py build/typebt
+python3 -I -B tests/test_reference_magnet_v2.py
+python3 -I -B tests/interop.py build/typebt
+python3 -I -B tests/test_daemon.py build/typebtd build/typebt build/index.html
+
+if [[ ${TYPEBT_BROWSER:-0} == 1 ]]; then
+  TYPEBTD="$PWD/build/typebtd" node --test web/tests/*.test.cjs
+fi
+if [[ ${TYPEBT_REFERENCE:-0} == 1 ]]; then
+  python3 -I -B tests/reference_clients.py all build/typebt
+  python3 -I -B tests/reference_v2.py build/typebt
+  python3 -I -B tests/reference_magnet.py build/typebt --serve
+  python3 -I -B tests/reference_magnet_v2.py build/typebt
+  python3 -I -B tests/reference_utp.py baseline
+  python3 -I -B tests/reference_utp.py build/typebt
+fi

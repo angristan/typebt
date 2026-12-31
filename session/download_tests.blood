@@ -1,0 +1,104 @@
+namespace session
+
+test "choke drops every unsent request and finishes only a partial frame" {
+    for sent in 0..(3 * REQUEST_FRAME) {
+        let f = Fetch { sent, choked: false }
+        for i in 0..3 {
+            let b = wire.Block { index: 4, begin: (i * 16384).to_u32(), length: 16384 }
+            assert f.pending.push(b)
+            f.tx.push_bytes(wire.encode(.Request(b)))
+        }
+        choke(mut f)
+        assert f.choked && f.pending.len() == 0
+        assert f.tx.len() - f.sent == (REQUEST_FRAME - sent % REQUEST_FRAME) % REQUEST_FRAME
+        assert f.retired.len() == 3
+        choke(mut f)
+        assert f.tx.len() - f.sent == (REQUEST_FRAME - sent % REQUEST_FRAME) % REQUEST_FRAME
+    }
+}
+
+test "rejected requests preserve progress and ignore an earlier choke's late replies" {
+    let a = wire.Block { index: 4, begin: 0, length: 16384 }
+    let b = wire.Block { index: 4, begin: 16384, length: 16384 }
+    let f = Fetch { index: .Some(4), choked: false, requested: 49152, received: 16384 }
+    assert f.pending.push(a) && f.pending.push(b)
+    rejected_block(mut f, a, 17)?
+    assert f.retry.len() == 1 && f.pending.len() == 1
+    assert f.pending.contains(b) && f.retry.contains(a)
+    assert f.received == 16384 && f.requested == 49152
+    assert (try rejected_block(mut f, a, 27)).is_err()
+    choke(mut f)
+    assert f.retry.is_empty()
+    rejected_block(mut f, b, 61)?
+    assert f.retired.len() == 0 && f.retry.is_empty()
+}
+
+test "Fast chokes preserve exactly the requests started on the stream" {
+    for sent in 0..=(3 * REQUEST_FRAME) {
+        let f = Fetch { index: .Some(4), sent, choked: false }
+        for i in 0..3 {
+            let b = wire.Block { index: 4, begin: (i * 16384).to_u32(), length: 16384 }
+            assert f.pending.push(b)
+            f.tx.push_bytes(wire.encode(.Request(b)))
+        }
+        let count = (sent + REQUEST_FRAME - 1) / REQUEST_FRAME
+        explicit_choke(mut f)?
+        assert f.choked && f.pending.len() == count
+        assert f.retry.len() == 3 - count && f.retired.is_empty()
+        assert f.tx.len() - f.sent == (REQUEST_FRAME - sent % REQUEST_FRAME) % REQUEST_FRAME
+        explicit_choke(mut f)?
+        for i in 0..3 {
+            let b = wire.Block { index: 4, begin: (i * 16384).to_u32(), length: 16384 }
+            assert f.pending.contains(b) == (i < count)
+            assert f.retry.contains(b) == (i >= count)
+            assert (try rejected_block(mut f, b, 11)).is_ok() == (i < sent / REQUEST_FRAME)
+        }
+    }
+}
+
+test "Allowed Fast grants keep requests live through a choke and remain bounded" {
+    let f = Fetch { index: .Some(4), choked: false }
+    let b = wire.Block { index: 4, begin: 0, length: 16384 }
+    assert f.pending.push(b)
+    f.tx.push_bytes(wire.encode(.Request(b)))
+    for i in 0..256 {
+        assert remember_hint(mut f.allowed, i.to_u32()) == (i < wire.FAST_SET_LIMIT)
+        assert !remember_hint(mut f.allowed, i.to_u32())
+    }
+    explicit_choke(mut f)?
+    assert f.choked && permitted(f, 4) && !permitted(f, 64)
+    assert f.tx.len() == REQUEST_FRAME && f.pending.contains(b) && f.retry.is_empty()
+    assert (try rejected_block(mut f, b, 22)).is_err()
+    f.tx.clear()
+    rejected_block(mut f, b, 24)?
+    assert f.pending.is_empty() && f.retry.contains(b)
+}
+
+
+test "queued Fast cancels and duplicate requests each answer exactly once" {
+    let src = "d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:xxxxxxxxxxxxxxxxxxxxee"
+    let job = Job {
+        id: "local", generation: 1, cost: 0, root: "/", meta: torrent.inspect(src)?,
+        mode: .Seed, state: .Seeding, peer_id: [0; 20], rates: Rates { sampled: 1 }
+    }
+    let b = wire.Block { index: 0, begin: 0, length: 1 }
+    let request = wire.encode(.Request(b))
+    let cancel = wire.encode(.Cancel(b))
+    let reject = wire.encode(.Reject(b))
+    let pool = Pool {}
+    let c = ChannelState { rates: Rates { sampled: 1 }, fast: true, interested: true, unchoked: true }
+    assert ordinary_message(mut c, mut job, request.view_range(4, request.len()), mut pool, 1)?
+    assert ordinary_message(mut c, mut job, request.view_range(4, request.len()), mut pool, 1)?
+    assert std.bytes.eq(c.tx, reject)
+    assert c.blocks.len() == 1
+    c.tx.clear()
+    assert ordinary_message(mut c, mut job, cancel.view_range(4, cancel.len()), mut pool, 1)?
+    assert ordinary_message(mut c, mut job, cancel.view_range(4, cancel.len()), mut pool, 1)?
+    assert std.bytes.eq(c.tx, reject)
+    assert c.blocks.is_empty() && job.canceled == 1
+    c.tx.clear()
+    assert ordinary_message(mut c, mut job, request.view_range(4, request.len()), mut pool, 1)?
+    assert ordinary_message(mut c, mut job, [3], mut pool, 2)?
+    assert std.bytes.eq(c.tx, reject)
+    assert c.blocks.is_empty() && !c.interested
+}

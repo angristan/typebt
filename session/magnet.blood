@@ -1,0 +1,352 @@
+namespace session
+
+priv const MAGNET_ID: u8 = 3
+priv const MAGNET_WINDOW: u64 = 4
+priv const MAGNET_IO: u64 = 2 * SECOND
+priv const MAGNET_TOTAL: u64 = 12 * SECOND
+
+priv fn magnet_error(reason: str) -> std.sys.IoError { std.sys.io(.Invalid, reason) }
+
+priv struct MagnetWindow {
+    v2: bool = false
+    extensions: bool = true
+    remote: u8 = 0
+    mapping: torrent.ExtensionHandshake = torrent.ExtensionHandshake {}
+    size: u64 = 0
+    limit: u64 = MAGNET_WINDOW
+    next: u64 = 0
+    pending: [u64; 4] = [0; 4]
+    deadlines: [u64; 4] = [0; 4]
+    count: u64 = 0
+}
+
+priv fn magnet_apply(mut w: MagnetWindow, h: torrent.ExtensionHandshake) fails { std.sys.IoError } {
+    w.mapping.apply(h) catch { _ => fail magnet_error("conflicting peer extension IDs") }
+    if h.ut_metadata is .Some(id) {
+        if id == 0 { fail magnet_error("peer disabled ut_metadata") }
+        w.remote = id
+    }
+    if h.metadata_size is .Some(size) {
+        if w.size != 0 && size != w.size { fail magnet_error("peer changed metadata size") }
+        w.size = size
+    }
+    if h.reqq is .Some(q) {
+        if q == 0 { fail magnet_error("peer has no metadata request capacity") }
+        w.limit = std.num.min(q.to_u64(), MAGNET_WINDOW)
+    }
+}
+
+priv fn magnet_request(mut w: MagnetWindow, deadline: u64) -> Option<u64> {
+    if w.remote == 0 || w.size == 0 || w.count >= w.limit || w.next * torrent.METADATA_BLOCK >= w.size {
+        return .None
+    }
+    let piece = w.next
+    w.pending[w.count] = piece
+    w.deadlines[w.count] = deadline
+    w.count += 1
+    w.next += 1
+    .Some(piece)
+}
+
+priv fn magnet_deadline(w: MagnetWindow, until: u64) -> u64 {
+    let deadline = until
+    for i in 0..w.count { deadline = std.num.min(deadline, w.deadlines[i]) }
+    deadline
+}
+
+priv fn magnet_accept(mut w: MagnetWindow, piece: u64) -> bool {
+    for i in 0..w.count {
+        if w.pending[i] == piece {
+            w.count -= 1
+            w.pending[i] = w.pending[w.count]
+            w.deadlines[i] = w.deadlines[w.count]
+            return true
+        }
+    }
+    false
+}
+
+priv fn magnet_remaining(deadline: u64) -> u64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail std.sys.io(.TimedOut, "magnet peer deadline") }
+    deadline - now
+}
+
+priv fn magnet_wait(mut poll: std.sys.Poller, deadline: u64)
+    needs { std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let delay = magnet_remaining(deadline)?
+        if std.sys.Poll.wait(mut poll, mut events, .Some(delay))? != 0 { return }
+    }
+}
+
+priv fn magnet_send(fd: std.os.Fd, mut poll: std.sys.Poller, tx: std.bytes.Bytes, until: u64)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let deadline = std.num.min(until, std.sys.Clock.now() + MAGNET_IO)
+    let sent: u64 = 0
+    while sent < tx.len() {
+        let _ = magnet_remaining(deadline)?
+        let n = std.sys.Net.send_from(fd, tx, sent) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.sys.Poll.modify_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+                magnet_wait(mut poll, deadline)?
+                continue
+            }
+            e => fail e
+        }
+        if n == 0 { fail std.sys.io(.BrokenPipe, "magnet peer write") }
+        sent += n
+    }
+}
+
+priv fn magnet_read(fd: std.os.Fd, mut poll: std.sys.Poller, mut rx: std.bytes.Bytes, size: u64, deadline: u64)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    rx.clear()
+    while rx.len() < size {
+        let _ = magnet_remaining(deadline)?
+        let remaining = size - rx.len()
+        let n = std.sys.Net.recv_upto(fd, mut rx, remaining) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.sys.Poll.modify_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+                magnet_wait(mut poll, deadline)?
+                continue
+            }
+            e => fail e
+        }
+        if n == 0 { fail std.sys.io(.UnexpectedEof, "magnet peer closed connection") }
+    }
+}
+
+priv fn extension_frame(mut tx: std.bytes.Bytes, payload: [u8]) {
+    tx.push_u32_be(1 + payload.len().to_u32())
+    tx.push_byte(20)
+    tx.push_bytes(payload)
+}
+
+@derive(Copy)
+priv struct MagnetBudget {
+    until: u64
+    frames: u64 = 8192
+    bytes: u64
+}
+
+// Only successful requested responses bypass this allowance. Metadata blocks
+// are bounded by METADATA_LIMIT; each layer response advances a checked target.
+// The byte budget and absolute deadlines apply to every frame on both sockets.
+priv fn magnet_extra(mut budget: MagnetBudget) fails { std.sys.IoError } {
+    if budget.frames == 0 { fail magnet_error("too many magnet frames") }
+    budget.frames -= 1
+}
+
+@derive(Copy, Eq)
+priv enum MagnetPhase { Negotiating, Info, Layers }
+
+// Both acquisition phases may receive reciprocal requests. Never serve data
+// during discovery, and never extend the caller's deadline to send a reject.
+// In Layers, a successful return leaves the ID 22/23 response in rx.
+priv fn magnet_next(fd: std.os.Fd, mut poll: std.sys.Poller, mut rx: std.bytes.Bytes,
+    mut budget: MagnetBudget, mut w: MagnetWindow, phase: MagnetPhase, deadline: u64)
+    -> Option<torrent.MetadataPacket> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, torrent.Error } {
+    let tx = std.bytes.Bytes.new()
+    loop {
+        magnet_read(fd, mut poll, mut rx, 4, deadline)?
+        let size = std.bytes.load_u32_be(rx, 0).to_u64()
+        if size > FRAME_LIMIT || size > budget.bytes { fail magnet_error("oversized magnet frame") }
+        budget.bytes -= size
+        if size == 0 {
+            magnet_extra(mut budget)?
+            continue
+        }
+        magnet_read(fd, mut poll, mut rx, size, deadline)?
+        let body = rx.view_of()
+        if body[0] == 22 || body[0] == 23 {
+            if phase != .Layers { fail magnet_error("unsolicited hash response") }
+            return .None
+        }
+        if body[0] == 21 && w.v2 {
+            magnet_extra(mut budget)?
+            if size != 49 { fail magnet_error("invalid hash request") }
+            tx.clear()
+            tx.push_u32_be(49)
+            tx.push_byte(23)
+            tx.push_bytes(body[1..])
+            magnet_send(fd, mut poll, tx, deadline)?
+            continue
+        }
+        if body[0] != 20 || !w.extensions {
+            magnet_extra(mut budget)?
+            continue
+        }
+        if size < 2 { fail magnet_error("missing extension ID") }
+        if body[1] == 0 {
+            let update = torrent.parse_extension_handshake(body[1..size])?
+            if phase == .Layers {
+                // Metadata is complete. A disable is now a valid mapping
+                // update, and other fields cannot change the pinned size.
+                if update.ut_metadata is .Some(id) { w.remote = id }
+                magnet_extra(mut budget)?
+                continue
+            }
+            let previous = w.limit
+            magnet_apply(mut w, update)?
+            if phase == .Negotiating && w.remote != 0 && w.size != 0 { return .None }
+            magnet_extra(mut budget)?
+            if phase == .Info && w.limit > previous && w.count < w.limit { return .None }
+            continue
+        }
+        if body[1] != MAGNET_ID {
+            magnet_extra(mut budget)?
+            continue
+        }
+        let packet = torrent.parse_metadata_payload(body[1..size], MAGNET_ID, w.size)?
+        if packet.message is .Request {
+            magnet_extra(mut budget)?
+            if w.remote != 0 {
+                tx.clear()
+                extension_frame(mut tx, torrent.metadata_payload(w.remote, w.size, packet.piece, .Reject)?)
+                magnet_send(fd, mut poll, tx, deadline)?
+            }
+            continue
+        }
+        if packet.message is .Unknown {
+            magnet_extra(mut budget)?
+            continue
+        }
+        if phase != .Info { fail magnet_error("unsolicited metadata response") }
+        return .Some(move packet)
+    }
+}
+
+priv fn magnet_open(address: std.sys.SocketAddr, info_hash: [u8; 20], extensions: bool, until: u64)
+    -> (std.os.Fd, std.sys.Poller)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { std.sys.IoError } {
+    let deadline = std.num.min(until, std.sys.Clock.now() + MAGNET_IO)
+    let id = random_id()?
+    let connection = std.sys.Net.connect_start(address)?
+    let (fd, pending) = match move connection {
+        .Connected { fd } => (move fd, false)
+        .InProgress { fd } => (move fd, true)
+    }
+    errdefer std.sys.Net.close_quiet(move fd)
+    let poll = std.sys.Poll.open()?
+    errdefer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+    if pending {
+        magnet_wait(mut poll, deadline)?
+        std.sys.Net.connect_finish(fd)?
+    }
+    let tx = wire.handshake(info_hash, id)
+    if extensions {
+        let reserved = tx.slice_mut(25, 26)
+        reserved[0] = 16
+    }
+    magnet_send(fd, mut poll, tx, deadline)?
+    let rx = std.bytes.Bytes.new()
+    magnet_read(fd, mut poll, mut rx, 68, deadline)?
+    let _ = wire.check_handshake(rx, info_hash, id) catch { _ => fail magnet_error("invalid magnet handshake") }
+    if extensions && (rx.view_of()[25] & 16) == 0 { fail magnet_error("peer lacks extension protocol") }
+    (move fd, move poll)
+}
+
+priv fn fetch_layers(fd: std.os.Fd, mut poll: std.sys.Poller, mut budget: MagnetBudget,
+    mut w: MagnetWindow, move layers: torrent.V2Layers) -> Vec<u8>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError, torrent.Error } {
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    while layers.next() is .Some(request) {
+        let deadline = std.num.min(budget.until, std.sys.Clock.now() + MAGNET_IO)
+        tx.clear()
+        tx.push_u32_be(request.len().to_u32())
+        tx.push_bytes(request)
+        magnet_send(fd, mut poll, tx, deadline)?
+        let _ = magnet_next(fd, mut poll, mut rx, mut budget, mut w, .Layers, deadline)?
+        let _ = layers.put(rx)?
+    }
+    let source = layers.finish()?
+    let _ = magnet_remaining(budget.until)?
+    move source
+}
+
+priv fn fetch_info(fd: std.os.Fd, mut poll: std.sys.Poller, mut budget: MagnetBudget, mut w: MagnetWindow, move link: torrent.Magnet)
+    -> torrent.MagnetPayload needs { std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError, torrent.Error } {
+    let tx = std.bytes.Bytes.new()
+    let rx = std.bytes.Bytes.new()
+    extension_frame(mut tx, torrent.extension_handshake(torrent.ExtensionHandshake { ut_metadata: .Some(MAGNET_ID) })?)
+    magnet_send(fd, mut poll, tx, budget.until)?
+    let hello_deadline = std.num.min(budget.until, std.sys.Clock.now() + MAGNET_IO)
+    let _ = magnet_next(fd, mut poll, mut rx, mut budget, mut w, .Negotiating, hello_deadline)?
+    let assembly = torrent.MetadataAssembly.new(move link, w.size)?
+    loop {
+        tx.clear()
+        while magnet_request(mut w, std.sys.Clock.now() + MAGNET_IO) is .Some(piece) {
+            extension_frame(mut tx, torrent.metadata_payload(w.remote, w.size, piece, .Request)?)
+        }
+        if !tx.is_empty() { magnet_send(fd, mut poll, tx, magnet_deadline(w, budget.until))? }
+        let deadline = magnet_deadline(w, std.num.min(budget.until, std.sys.Clock.now() + MAGNET_IO))
+        let incoming = magnet_next(fd, mut poll, mut rx, mut budget, mut w, .Info, deadline)?
+        let .Some(packet) = move incoming else { continue }
+        let piece = packet.piece
+        match move packet.message {
+            .Unknown | .Request => continue
+            .Reject => fail magnet_error("peer rejected metadata request")
+            .Data(block) => {
+                if !magnet_accept(mut w, piece) { fail magnet_error("unsolicited metadata block") }
+                if assembly.put(piece, block)? {
+                    let source = assembly.finish()?
+                    let _ = magnet_remaining(budget.until)?
+                    return move source
+                }
+            }
+        }
+    }
+}
+
+// This scope owns the first socket and poller. Even a single-connection
+// peer must observe our close before it accepts the hybrid's v2 handshake.
+priv fn magnet_initial(move link: torrent.Magnet, address: std.sys.SocketAddr, mut budget: MagnetBudget)
+    -> torrent.MagnetPayload needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { std.sys.IoError, torrent.Error } {
+    let swarm = link.info_hash
+    let w = MagnetWindow { v2: link.uses_v2_key() }
+    let (fd, poll) = magnet_open(address, swarm, true, budget.until)?
+    defer std.sys.Net.close_quiet(move fd)
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    let result = fetch_info(fd, mut poll, mut budget, mut w, move link)?
+    match move result {
+        .Ready { source } => .Ready { source: move source }
+        .Layers { key, layers } => {
+            if key != swarm && layers.next().is_some() {
+                return .Layers { key, layers: move layers }
+            }
+            w.v2 = true
+            let source = fetch_layers(fd, mut poll, mut budget, mut w, move layers)?
+            .Ready { source: move source }
+        }
+    }
+}
+
+/// One numeric endpoint, one overall deadline and one traffic budget. A BTIH
+/// alone may authenticate hybrid metadata. In that case the same endpoint
+/// must supply its hashes in the v2 swarm. Tracker hints never grant access.
+pub fn fetch_magnet(move link: torrent.Magnet, address: std.sys.SocketAddr) -> Vec<u8>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { std.sys.IoError, torrent.Error } {
+    if !allowed_peer(address) { fail std.sys.io(.Denied, "loopback magnet peer required") }
+    let budget = MagnetBudget { until: std.sys.Clock.now() + MAGNET_TOTAL, bytes: 2 * torrent.META_LIMIT }
+    let result = magnet_initial(move link, address, mut budget)?
+    match move result {
+        .Ready { source } => move source
+        .Layers { key, layers } => {
+            let _ = magnet_remaining(budget.until)?
+            let (fd, poll) = magnet_open(address, key, false, budget.until)?
+            defer std.sys.Net.close_quiet(move fd)
+            defer { let _ = try std.sys.Poll.close(mut poll) }
+            let w = MagnetWindow { v2: true, extensions: false }
+            fetch_layers(fd, mut poll, mut budget, mut w, move layers)?
+        }
+    }
+}

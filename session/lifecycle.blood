@@ -1,0 +1,105 @@
+namespace session
+
+/// Stop all outstanding work before invalidating verified data. A resumed
+/// transfer starts in Checking; no bit can be advertised during that pass.
+pub fn Engine.suspend(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Poll } {
+    if index >= e.jobs.len() { return }
+    work_cancel(mut e.work, index)
+    drop_job_peers(mut e, index)
+    forget(mut e.pool, e.jobs[index].generation)
+    e.jobs[index].meta.release_hashes()
+    e.jobs[index].state = .Paused
+    e.jobs[index].checking = .None
+    let stage = std.mem.replace(mut e.jobs[index].stage, .None)
+    if move stage is .Some(check) {
+        e.jobs[index].initialization = check.into_inner().suspend()
+    }
+    e.jobs[index].authorized = false
+    e.jobs[index].rates.up_rate = 0
+    e.jobs[index].rates.down_rate = 0
+    e.jobs[index].rates.last_up = e.jobs[index].rates.uploaded
+    e.jobs[index].rates.last_down = e.jobs[index].rates.downloaded
+    e.jobs[index].next_dial = 0
+    e.jobs[index].next_announce = 0
+    e.jobs[index].retry_seconds = 1
+}
+
+pub fn Engine.recheck(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Poll } {
+    if index >= e.jobs.len() { return }
+    e.suspend(index)
+    e.jobs[index].failure = ""
+    e.jobs[index].bitfield.clear()
+    e.jobs[index].reserved.clear()
+    e.jobs[index].next_piece = 0
+    e.jobs[index].rejected = 0
+    e.jobs[index].verified_bytes = 0
+    e.jobs[index].verified_pieces = 0
+    e.jobs[index].state = .Checking
+    work_schedule(mut e.work, index)
+}
+
+pub fn Engine.remove(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Poll } {
+    if index >= e.jobs.len() { return }
+    e.suspend(index)
+    tally(mut e.removed, e.jobs[index])
+    e.metadata_bytes -= e.jobs[index].cost
+    let _ = e.by_id.remove(std.enc.hex_str(e.jobs[index].meta.info_hash))
+    if e.jobs[index].meta.format == .Hybrid {
+        let _ = e.by_id.remove(std.enc.hex_str(e.jobs[index].meta.v2_key()))
+    }
+    let _ = e.jobs.swap_remove(index) catch { std.NotFound {} => return }
+    if index < e.jobs.len() {
+        index_job(mut e.by_id, e.jobs[index].meta, index)
+        work_relocate(mut e.work, e.jobs.len(), index)
+    }
+    // swap_remove moved the old final job into this slot. A peer registered
+    // before the move must keep its original transfer and buffer owner.
+    for i in 0..e.peers.len() {
+        if e.peers[i].job == .Some(e.jobs.len()) { e.peers[i].job = .Some(index) }
+    }
+}
+
+pub fn Job.check_next(mut job: Job) needs { std.os.Libc, std.sys.Fs, storage.PublishPosix } {
+    job.step_verify() catch {
+        std.sys.IoError { kind, .. } => {
+            let reason = if job.recovering { "Cannot recover publication. Check the stage and destination: ${kind.message()}" }
+                else { "Cannot verify local data: ${kind.message()}" }
+            stop_error(mut job, reason)
+        }
+    }
+}
+
+pub fn Job.publish_and_seed(mut job: Job) needs { std.os.Libc, std.sys.Fs, storage.PublishPosix } {
+    job.publish() catch {
+        std.sys.IoError { kind, .. } => {
+            stop_error(mut job, "Cannot publish verified files: ${kind.message()}")
+            return
+        }
+    }
+    if job.state != .Complete { return }
+    job.mode = .Seed
+    job.state = .Seeding
+}
+
+// A control plane can share the poller without exposing peer descriptors or
+// occupying a thread. Control tokens live in a disjoint namespace.
+priv const CONTROL: u64 = 1 << 63
+
+pub fn Engine.watch(mut e: Engine, fd: std.os.Fd, key: u64)
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    if key >= CONTROL { fail std.sys.io(.Invalid, "control token") }
+    std.sys.Poll.register_fd(mut e.poll, fd.borrow(), std.sys.Token { raw: CONTROL | key }, interests(false))?
+}
+
+pub fn Engine.writable(mut e: Engine, fd: std.os.Fd, key: u64)
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    if key >= CONTROL { fail std.sys.io(.Invalid, "control token") }
+    std.sys.Poll.modify_fd(mut e.poll, fd.borrow(), std.sys.Token { raw: CONTROL | key }, std.sys.Interest.of(.Writable))?
+}
+
+pub fn Engine.unwatch(mut e: Engine, fd: std.os.Fd) needs { std.sys.Poll } {
+    if (try std.sys.Poll.deregister_fd(mut e.poll, fd.borrow())).is_err() { e.dropped += 1 }
+}
+pub fn Engine.refresh_peers(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Poll } {
+    finish_peers(mut e, .Some(index), e.event_time)
+}

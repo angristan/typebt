@@ -1,0 +1,96 @@
+namespace control
+
+priv const MAX_REPLY: u64 = 32 * 1024 * 1024
+
+pub struct Response {
+    pub status: u64
+    pub body: std.bytes.Bytes
+}
+
+priv fn invalid() -> std.sys.IoError { std.sys.io(.Invalid, "invalid daemon reply") }
+
+priv fn wait(mut poll: std.sys.Poller, deadline: u64)
+    needs { std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail std.sys.io(.TimedOut, "daemon request") }
+        if std.sys.Poll.wait(mut poll, mut events, .Some(deadline - now))? != 0 { return }
+    }
+}
+
+priv fn parse_response(move rx: std.bytes.Bytes) -> Response fails { std.sys.IoError } {
+    let end = std.bytes.find(rx, 0, rx.len(), "\r\n\r\n")
+    if end == rx.len() || end > 16384 { fail invalid() }
+    let head = rx.to_str_range(0, end) catch { _ => fail invalid() }
+    let lines = head.split("\r\n")
+    if lines.len() < 2 { fail invalid() }
+    let start = lines[0].split(" ")
+    if start.len() < 3 || start[0] != "HTTP/1.1" { fail invalid() }
+    let status = std.num.parse_u64(start[1]) catch { _ => fail invalid() }
+    let length: Option<u64> = .None
+    for i in 1..lines.len() {
+        let text = std.text.ascii_lower_str(lines[i])
+        if text.starts_with("transfer-encoding:") { fail invalid() }
+        if text.starts_with("content-length:") {
+            if length.is_some() { fail invalid() }
+            length = .Some(std.num.parse_u64(text[15..].trim()) catch { _ => fail invalid() })
+        }
+    }
+    rx.consume(end + 4)
+    if length != .Some(rx.len()) || rx.len() > MAX_REPLY { fail invalid() }
+    Response { status, body: move rx }
+}
+
+@derive(Copy, Eq)
+pub enum Operation { View, Read, Write }
+
+/// One local request with a fixed deadline. Mutations are never retried.
+pub fn request(state: str, op: Operation, path: str, body: str) -> Response
+    needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    if !path.starts_with("/") || path.contains("\r") || path.contains("\n") {
+        fail std.sys.io(.Invalid, "control path")
+    }
+    let fd = std.os.unix_connect_nonblocking(std.path.join(state, "control.sock")) catch {
+        std.os.Errno { code } => fail std.sys.io(.Other { code }, "daemon control socket")
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let peer = std.os.unix_peer(fd) catch { _ => fail std.sys.io(.Denied, "cannot verify daemon account") }
+    if std.os.current_euid() != .Some(peer.uid()) { fail std.sys.io(.Denied, "daemon account") }
+    let key = read_token(std.path.join(state, if op == .View { "viewer-token" } else { "token" }))?
+    let tx = std.bytes.Bytes.new()
+    let method = if op == .Write { "POST" } else { "GET" }
+    tx.push_str("$method $path HTTP/1.1\r\nHost: typebt\r\nAuthorization: Bearer ")
+    tx.push_str(key)
+    tx.push_str("\r\nConnection: close\r\n")
+    if !body.is_empty() { tx.push_str("Content-Type: application/json\r\n") }
+    tx.push_str("Content-Length: ${body.len()}\r\n\r\n")
+    tx.push_str(body)
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    let token = std.sys.Token { raw: 1 }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), token, std.sys.Interest.of(.Writable))?
+    let sent: u64 = 0
+    while sent < tx.len() {
+        wait(mut poll, deadline)?
+        let n = std.sys.Net.send_from(fd, tx, sent) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue
+            e => fail e
+        }
+        if n == 0 { fail std.sys.io(.BrokenPipe, "daemon request") }
+        sent += n
+    }
+    std.sys.Poll.modify_fd(mut poll, fd.borrow(), token, std.sys.Interest.of(.Readable))?
+    let rx = std.bytes.Bytes.new()
+    loop {
+        wait(mut poll, deadline)?
+        let n = std.sys.Net.recv_upto(fd, mut rx, 65536) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue
+            e => fail e
+        }
+        if n == 0 { break }
+        if rx.len() > MAX_REPLY + 16388 { fail invalid() }
+    }
+    parse_response(move rx)?
+}

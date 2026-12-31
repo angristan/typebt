@@ -1,0 +1,135 @@
+const views = {
+  all:['All transfers','all'], get:['Downloading','down'], seed:['Seeding','up'],
+  check:['Verifying','verify'], queued:['Queued','disc'], stop:['Paused','pause'],
+  complete:['Complete','check'], issue:['Error','alert']
+};
+const states = new Map(Object.entries({
+  downloading:'get', seeding:'seed', checking:'check', paused:'stop',
+  queued:'queued', complete:'complete', error:'issue'
+}));
+const tabs = ['Activity','Peers','Trackers','Files'];
+const columns = [['title','Name'],['size','Size'],['progress','Progress'],['state','Status'],['peers','Peers'],['down','Down'],['up','Up'],['ratio','Ratio']];
+const narrow = matchMedia('(max-width: 760px)');
+const drawer = matchMedia('(max-width: 1050px)');
+const tallTablet = matchMedia('(min-width: 761px) and (max-width: 1050px) and (min-height: 980px)');
+const dark = matchMedia('(prefers-color-scheme: dark)');
+let data=[], filter='all', selected=null, view=0, sortKey='', dir=1;
+let expanded=!narrow.matches, manualTheme=false, shown=[];
+let observed=null, sequence=null, online=false, pending=false;
+const esc = value => String(value).replace(/[&<>"']/g,c=>({
+  '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
+})[c]);
+const state=t=>states.get(t.state);
+const statusInfo=t=>views[state(t)];
+const running=t=>['seed','get'].includes(state(t));
+const selectedItem=()=>shown.find(t=>t.id===selected);
+const sum=(list,fn)=>list.reduce((s,x)=>s+fn(x),0);
+const onFilter=(t,f)=>f==='all'||state(t)===f;
+const byName=new Intl.Collator('en',{numeric:true});
+const count=v=>v.toLocaleString('en-US');
+const progress=t=>t.size?`${Math.floor(t.verified_bytes*1000/t.size)/10}%`:'—';
+const ratio=t=>t.downloaded?t.ratio.toFixed(2):'—';
+function bytes(v){
+  const units=['B','KiB','MiB','GiB','TiB','PiB','EiB'];
+  let i=0;
+  while(v>=1024 && i<units.length-1){v/=1024;i++}
+  return `${v.toFixed(!i||v>=100?0:1)} ${units[i]}`;
+}
+const rate=v=>bytes(v)+'/s';
+function visible(){
+  const q=$('#q').value.trim().toLocaleLowerCase();
+  const result=data.filter(t=>onFilter(t,filter) && (!q||t.title.toLocaleLowerCase().includes(q)));
+  if(!sortKey)return result;
+  const get=t=>sortKey==='state'?statusInfo(t)[0]:t[sortKey];
+  return result.sort((a,b)=>{
+    const x=get(a),y=get(b);
+    if(x===null||y===null)return Number(x===null)-Number(y===null);
+    return dir*(typeof x==='number'?x-y:byName.compare(x,y));
+  });
+}
+function integers(obj,keys){
+  return keys.every(k=>Number.isSafeInteger(obj[k]) && obj[k]>=0);
+}
+function validFiles(files){
+  return Array.isArray(files)&&files.every(f=>typeof f.path==='string'&&typeof f.padding==='boolean'&&integers(f,['offset','length']));
+}
+function transfer(t){
+  if(!/^[a-f0-9]+$/i.test(t.id)||typeof t.id!=='string'||!states.has(t.state)||
+    !['name','reason','tracker_status'].every(k=>typeof t[k]==='string')||
+    typeof t.private_torrent!=='boolean'||
+    !integers(t,['size','verified_bytes','verified_pieces','pieces','uploaded','downloaded',
+      'up_rate','down_rate','peers','interested','pending','read_bytes','cache_hits',
+      'cache_misses','listen_port','tracker_count','file_count','piece_length','requests','canceled',
+      'seed_read_bytes','hash_failures','tracker_success','tracker_failure','connecting','unchoked','outstanding'])||
+    t.verified_bytes>t.size||t.verified_pieces>t.pieces||
+    !t.peer_list.every(p=>typeof p.address==='string'&&['inbound','outbound'].includes(p.direction)&&
+      (p.transport===undefined||['tcp','utp'].includes(p.transport))&&
+      (p.protocol===undefined||['v1','v2'].includes(p.protocol))&&
+      ['utp_rtt_us','utp_window','retransmissions'].every(k=>p[k]===undefined||integers(p,[k]))&&
+      typeof p.interested==='boolean'&&typeof p.unchoked==='boolean'&&integers(p,['pending','up_rate','down_rate','uploaded','downloaded']))||
+    !validFiles(t.files)||t.files.length!==(t.files_deferred===true?0:Math.min(t.file_count,128)))
+    throw Error('Invalid transfer');
+  return {...t,title:t.name,up:t.up_rate,down:t.down_rate,paused:t.state==='paused',
+    kind:t.file_count>1?'folder':/\.iso$/i.test(t.name)?'disc':'file',
+    progress:t.size?100*(t.verified_bytes/t.size):0,
+    ratio:t.downloaded?t.uploaded/t.downloaded:null};
+}
+
+// Keep only chart fields. Each time bin takes its newest actual observation.
+// Missing seconds never contribute to totals, scales or readouts.
+const traces=new Map();
+let readOnly=null;
+function accept(snapshot){
+  if(typeof snapshot.read_only!=='boolean')throw Error('Missing access mode');
+  if(!integers(snapshot,['sequence','observed_ms'])||snapshot.observed_ms>8640000000000000)
+    throw Error('Invalid timestamp');
+  const next=snapshot.transfers.map(transfer);
+  const ids=new Set(next.map(t=>t.id));
+  if(ids.size!==next.length)throw Error('Duplicate hash');
+  if(snapshot.sequence<sequence||snapshot.observed_ms<observed)traces.clear();
+  readOnly=snapshot.read_only;
+  sequence=snapshot.sequence;
+  observed=snapshot.observed_ms;
+  data=next;
+  for(const id of traces.keys())if(id&&!ids.has(id))traces.delete(id);
+  function record(id,point){
+    const series=traces.get(id)??[];
+    while(series.length && observed-series[0].at>=60000)series.shift();
+    if(series.at(-1)?.at===observed)series.pop();
+    series.push({at:observed,...point});
+    traces.set(id,series);
+  }
+  for(const t of data)record(t.id,{peers:t.peers,want:t.interested,down:t.down,up:t.up});
+  record(null,{up:sum(data,t=>t.up),down:sum(data,t=>t.down)});
+}
+function samples(id){
+  const slots=Array(60).fill(null);
+  for(const p of traces.get(id)??[]){
+    const age=Math.round((observed-p.at)/1000);
+    if(age<60)slots[59-age]=p;
+  }
+  return slots;
+}
+function explain(t){
+  const files=title=>[title,'Review files',3];
+  const peers=title=>[title,'Inspect peers',1];
+  switch(t.state){
+    case 'error':return files('Transfer error');
+    case 'paused':return files('Transfer paused');
+    case 'checking':return files('Verifying files');
+    case 'queued':return files('Transfer queued');
+    case 'complete':return files('Transfer complete');
+  }
+  if(!t.peers){
+    if(t.connecting)return peers('Connecting');
+    return [t.private_torrent?'Private tracker discovery':'Peer discovery','Inspect trackers',2];
+  }
+  if(t.state==='downloading'){
+    if(t.down)return peers('Receiving data');
+    return peers(t.outstanding?'Awaiting data':'Waiting to download');
+  }
+  if(t.up)return peers('Uploading');
+  if(t.pending)return peers('Upload queue');
+  if(!t.interested)return peers('No interested peers');
+  return peers(t.unchoked?'Waiting for requests':'Upload slots');
+}

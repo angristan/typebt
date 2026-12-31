@@ -1,0 +1,179 @@
+namespace session
+
+priv const POOL_LIMIT: u64 = 128 * 1024 * 1024
+// Accommodate 128 MiB of ordinary 16 KiB pieces. Bound the number of records
+// separately for torrents with unusually small pieces.
+priv const SLOT_LIMIT: u64 = 8192
+priv const READ_BUDGET: u64 = 4 * 1024 * 1024
+priv const READ_BATCH: u64 = 64
+priv const DIRECT_READ: u64 = 1024 * 1024
+priv const FILL_LIMIT: u64 = 4
+
+priv struct Fill {
+    id: str
+    key: u64
+    size: u64
+    cursor: storage.PieceRead
+}
+
+priv struct Pool {
+    pages: std.OrderedMap<u64, std.bytes.Bytes> = std.OrderedMap.new<u64, std.bytes.Bytes>()
+    bytes: u64 = 0
+    reserved: u64 = 0
+    slots: u64 = 0
+    repick: bool = false
+    reading: u64 = 0
+    reads: Vec<Fill> = []
+    writes: Vec<Commit> = []
+    next_read: u64 = 0
+    next_write: u64 = 0
+    loaded: u64 = 0
+    operations: u64 = 0
+}
+
+// Keys are local generation numbers, never hashes supplied by a peer. Both
+// components fit in 32 bits; the metadata size limit bounds the piece index.
+priv fn cache_key(j: Job, index: u64) -> u64 { (j.generation << 32) | index }
+
+priv fn evict(mut pool: Pool, key: u64) {
+    let removed = pool.pages.remove(key)
+    match move removed {
+        .Some(page) => pool.bytes -= page.len()
+        .None => {}
+    }
+}
+
+priv fn forget(mut pool: Pool, generation: u64) {
+    for k in pool.pages.keys() {
+        if k >> 32 == generation { evict(mut pool, k) }
+    }
+    let pos = pool.reads.len()
+    while pos > 0 {
+        pos -= 1
+        if pool.reads[pos].key >> 32 == generation {
+            let item = pool.reads.swap_remove(pos) catch { std.NotFound {} => continue }
+            pool.reading -= item.size
+        }
+    }
+    pos = pool.writes.len()
+    while pos > 0 {
+        pos -= 1
+        if pool.writes[pos].key >> 32 == generation {
+            let item = pool.writes.swap_remove(pos) catch { std.NotFound {} => continue }
+            release_download(mut pool, item.size)
+        }
+    }
+}
+
+priv fn room(mut pool: Pool, size: u64) {
+    while pool.bytes + pool.reserved + pool.reading + size > POOL_LIMIT || pool.pages.len() >= SLOT_LIMIT {
+        let oldest = pool.pages.key_at(0) catch { std.NotFound {} => return }
+        evict(mut pool, oldest)
+    }
+}
+
+priv fn credit_read(mut j: Job, bytes: u64) {
+    j.read_bytes += bytes
+    j.seed_read_bytes += bytes
+}
+
+priv fn fill_step(mut item: Fill, mut job: Job) -> bool
+    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    require_hash(mut job, item.key & 0xffffffff)?
+    let before = item.cursor.bytes_read()
+    let done = item.cursor.step(job.meta, job.root)?
+    credit_read(mut job, item.cursor.bytes_read() - before)
+    done
+}
+
+priv fn advance_read(mut e: Engine) needs { std.os.Libc, std.sys.Fs } {
+    if e.pool.reads.is_empty() { return }
+    let pos = e.pool.next_read % e.pool.reads.len()
+    e.pool.next_read = pos + 1
+    let item = e.pool.reads.swap_remove(pos) catch { std.NotFound {} => return }
+    e.pool.reading -= item.size
+    let .Some(index) = e.find(item.id) else { return }
+    if e.jobs[index].generation != item.key >> 32 || e.jobs[index].state != .Seeding { return }
+    // A canceled request or a closed socket must not pin a partial buffer.
+    let wanted = for peer in e.peers {
+        if peer.job != .Some(index) { continue }
+        if proof_wants(peer.data, item.key & 0xffffffff) { break true }
+        if peer.data.blocks.front() is .Some(block) &&
+            block.index.to_u64() == (item.key & 0xffffffff) { break true }
+    } else { false }
+    if !wanted { return }
+    let done = fill_step(mut item, mut e.jobs[index]) catch {
+        std.sys.IoError { .. } => {
+            stop_error(mut e.jobs[index], "Storage check failed for piece ${item.key & 0xffffffff}")
+            return
+        }
+    }
+    if !done {
+        e.pool.reading += item.size
+        e.pool.reads.push(move item)
+        // Preserve the order of the other outstanding reads.
+        e.pool.reads.swap(pos, e.pool.reads.len() - 1)
+        return
+    }
+    let bytes = item.cursor.into_bytes() catch {
+        std.sys.IoError { .. } => {
+            stop_error(mut e.jobs[index], "Incomplete cache read")
+            return
+        }
+    }
+    room(mut e.pool, item.size)
+    e.pool.pages.insert(item.key, move bytes)
+    e.pool.bytes += item.size
+}
+
+/// Keep the one-span fast path. All other reads are shared across peers
+/// and advanced in bounded batches even if no socket is ready for writing.
+priv fn load(mut pool: Pool, mut j: Job, index: u64, mut waiting: Option<u64>) -> Option<u64>
+    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let key = cache_key(j, index)
+    let cached = pool.pages.remove(key)
+    match move cached {
+        .Some(bytes) => {
+            pool.pages.insert(key, move bytes)
+            if waiting != .Some(key) { j.cache_hits += 1 }
+            waiting = .None
+            return .Some(key)
+        }
+        .None => {}
+    }
+    for item in pool.reads {
+        if item.key == key { return .None }
+    }
+    let size = j.meta.piece_size(index)
+    if size == 0 || size > torrent.PIECE_LIMIT { fail std.sys.io(.Invalid, "piece outside cache range") }
+    if pool.loaded >= READ_BUDGET || pool.operations >= READ_BATCH || size + pool.reading > POOL_LIMIT - DOWNLOAD_LIMIT {
+        return .None
+    }
+    let .Some(span) = j.meta.span(index * j.meta.piece_length, size) else {
+        fail std.sys.io(.Invalid, "piece range")
+    }
+    let simple = size <= DIRECT_READ && span.length == size
+    if !simple && pool.reads.len() >= FILL_LIMIT { return .None }
+    room(mut pool, size)
+    pool.operations += 1
+    j.cache_misses += 1
+    if !simple {
+        pool.reading += size
+        pool.reads.push(Fill {
+            id: j.id.clone(), key, size, cursor: storage.PieceRead.start(j.meta, index)
+        })
+        waiting = .Some(key)
+        return .None
+    }
+    pool.loaded += size
+    let bytes = std.bytes.Bytes.with_capacity(size)
+    let dir = storage.open_root(j.root)?
+    defer dir.close_quiet()
+    require_hash(mut j, index)?
+    storage.load_piece(j.meta, dir, index, mut bytes)?
+    credit_read(mut j, size)
+    pool.pages.insert(key, move bytes)
+    pool.bytes += size
+    waiting = .None
+    .Some(key)
+}

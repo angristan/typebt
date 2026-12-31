@@ -1,0 +1,26 @@
+namespace session
+
+test "loopback policy refuses wildcards, nonlocal peers, names and zero target ports" {
+    assert endpoint("127.0.0.1:0", true)? == std.sys.SocketAddr.localhost(0)
+    assert endpoint("[::1]:18620", false)? == std.sys.SocketAddr.localhost_v6(18620)
+    let invalid: Vec<str> = ["0.0.0.0:1", "[::]:1", "localhost:1", "127.0.0.1:0", "192.0.2.1:9000", "127.0.0.1:65536"]
+    for s in invalid { assert (try endpoint(s, false)).is_err() }
+}
+
+test "complete bitfields advertise only existing pieces" {
+    assert std.bytes.eq(full_bitmap(0), "")
+    assert std.bytes.eq(full_bitmap(1), [128])
+    assert std.bytes.eq(full_bitmap(4), [240])
+    assert std.bytes.eq(full_bitmap(8), [255])
+    assert std.bytes.eq(full_bitmap(9), [255, 128])
+}
+
+test "per-peer throughput uses elapsed monotonic time and returns to idle" {
+    let rates = Rates { sampled: 0, uploaded: 3000, downloaded: 1500 }
+    sample(mut rates, SECOND / 2)
+    assert rates.up_rate == 0
+    sample(mut rates, SECOND + SECOND / 2)
+    assert rates.up_rate == 2000 && rates.down_rate == 1000
+    sample(mut rates, 3 * SECOND)
+    assert rates.up_rate == 0 && rates.down_rate == 0
+}

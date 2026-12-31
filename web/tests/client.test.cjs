@@ -1,0 +1,310 @@
+// From the repository root, after node web/build.cjs:
+// PLAYWRIGHT_PATH=/path/to/playwright-core node --test web/tests/client.test.cjs
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { chromium } = require(process.env.PLAYWRIGHT_PATH || 'playwright');
+const html = fs.readFileSync('build/index.html','utf8');
+const origin = 'http://127.0.0.1:8000';
+const token = 'ab'.repeat(32);
+const viewer='ca'.repeat(32);
+const hostile = '"><img id=x src=x onerror=alert(1)> & "';
+function fixture(i){
+  const state=['seeding','downloading','paused','checking','queued','error','complete'][i%7];
+  const active=['seeding','downloading'].includes(state);
+  return {
+    id:(i+1).toString(16).padStart(40,'0'),name:`Lab ${i} · disk image.iso`,
+    file_count:1,piece_length:1048576,requests:0,canceled:0,seed_read_bytes:0,hash_failures:0,
+    tracker_success:0,tracker_failure:0,connecting:0,unchoked:0,outstanding:0,
+    size:104857600,verified_bytes:state==='seeding'||state==='complete'?104857600:52428800,
+    verified_pieces:state==='seeding'||state==='complete'?100:50,pieces:100,
+    uploaded:123456,downloaded:100000,up_rate:active?12345:0,down_rate:state==='downloading'?1200000:0,
+    state,reason:state==='error'?'Metadata unavailable':'',private_torrent:true,
+    peers:active?1:0,interested:active?1:0,pending:0,read_bytes:90000,cache_hits:1,cache_misses:2,
+    listen_port:6881,tracker_count:0,tracker_status:'Disabled',
+    peer_list:active?[{address:'127.0.0.1:6882',direction:'inbound',interested:true,unchoked:true,pending:0,
+      up_rate:12345,down_rate:0,uploaded:123456,downloaded:100000}]:[],
+    files:[{path:'disk.iso',length:104857600,offset:0,padding:false}]
+  };
+}
+test('TypeBT local lab',async t=>{
+  const browser=await chromium.launch();
+  t.after(()=>browser.close());
+  async function example(name,run,{width=1280,height=800,auth=true,n=12}={}){
+    await t.test(name,async t=>{
+      const page=await browser.newPage({viewport:{width,height},offline:true,colorScheme:'light'});
+      t.after(()=>page.close());
+      page.setDefaultTimeout(4500);
+      const issues=[];
+      page.on('pageerror',e=>issues.push(e.message));
+      page.on('console',e=>{if(e.text().includes(token)||e.text().includes('Content Security Policy'))issues.push('credential or CSP issue')});
+      const api={items:Array.from({length:n},(_,i)=>fixture(i)),writes:[],seq:0,time:Date.now(),step:1000};
+      await page.route('**/*',async route=>{
+        const req=route.request(),url=new URL(req.url());
+        if(url.origin!==origin||url.search||req.url().includes(token)||req.postData()?.includes(token)){
+          issues.push('unexpected destination or exposed token');return route.abort();
+        }
+        if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:html});
+        const readOnly=req.headers().authorization===`Bearer ${viewer}`;
+        if(readOnly&&req.method()==='POST')issues.push('viewer attempted write');
+        if(readOnly?api.revoke:req.headers().authorization!==`Bearer ${token}`){
+          if(!api.reject)issues.push('missing bearer token');
+          return route.fulfill({status:401,json:{ok:false,error:'Denied'}});
+        }
+        if(req.method()==='GET'&&url.pathname==='/v1/snapshot'){
+          if(api.offline)return route.abort();
+          api.time+=api.step;
+          return route.fulfill({json:{read_only:readOnly,sequence:++api.seq,observed_ms:api.time,transfers:api.items}});
+        }
+        if(req.method()!=='POST'){issues.push('unexpected request');return route.abort()}
+        api.writes.push([url.pathname,req.postDataJSON()]);
+        if(api.error)return route.fulfill({status:400,json:{ok:false,error:api.error}});
+        if(url.pathname.endsWith('/pause'))api.items[0].state='paused';
+        if(url.pathname.endsWith('/resume'))api.items[0].state='seeding';
+        if(url.pathname.endsWith('/remove'))api.items.shift();
+        return route.fulfill({json:{ok:true,error:''}});
+      });
+      await page.goto(origin+(auth?'#token='+token:''));
+      assert.equal(page.url(),origin+'/');
+      if(auth)await page.waitForSelector('#add:enabled');
+      assert.deepEqual(issues,[]);
+      await run(page,s=>page.locator(s),api);
+      assert.deepEqual(issues,[]);
+      assert.equal(await page.evaluate(()=>document.documentElement.outerHTML.includes(sessionStorage.getItem('typebt.token')||'unused-token')),false);
+    });
+  }
+  await example('manual authorization, rejection, empty session, add, disconnect',async(p,$,api)=>{
+    assert.equal(api.seq,0);
+    api.reject=true;
+    await $('#auth input').fill('d'.repeat(64));
+    await $('#auth button.primary').click();
+    await $('#auth [role=alert]').waitFor();
+    await $('#auth input').fill(token);
+    await $('#auth button.primary').click();
+    await p.getByText('No transfers yet').waitFor();
+    await $('#add').click();
+    const body={metadata:'/tmp/test.torrent',root:'/tmp/data',connect:'127.0.0.1:42',mode:'download',announce:false};
+    assert.equal(await $('[name=announce]').isChecked(),false);
+    for(const field of ['metadata','root','connect'])await $(`[name=${field}]`).fill(body[field]);
+    await $('select').selectOption(body.mode);
+    await $('[name=connect]').fill('127.0.0.1:65536');
+    await $('#import .primary').click();
+    assert.equal(api.writes.length,0);
+    await $('[name=connect]').fill(body.connect);
+    await $('#import .primary').click();
+    await $('#notice').waitFor();
+    assert.deepEqual(api.writes,[['/v1/transfers',body]]);
+    await p.reload();
+    await $('#add:enabled').waitFor();
+    await $('#session').click();
+    await $('#forget').click();
+    assert.equal(await p.evaluate(()=>sessionStorage.length),0);
+    assert.ok(await $('#add').isDisabled());
+  },{auth:false,n:0});
+  await example('observations, gaps, controls, escaped daemon data and stale recovery',async(p,$,api)=>{
+    const t=api.items[0];
+    api.step=4000;
+    t.name=t.reason=t.tracker_status=t.files[0].path=t.peer_list[0].address=hostile;
+    t.up_rate=512;
+    await p.getByText(hostile,{exact:true}).first().waitFor();
+    assert.equal(await $('#x').count(),0);
+    assert.equal(await $('.track.up rect').count(),2);
+    assert.equal(await $('#age').textContent(),'2/60 s');
+    await $('#scrub').press('ArrowLeft');
+    assert.equal(await $('[data-read=up]').innerText(),'—');
+    await $('#scrub').fill('55');
+    assert.equal(await $('[data-read=up]').innerText(),'12.1 KiB/s');
+    await $('#scrub').press('End');
+    assert.equal(await $('[data-read=up]').innerText(),'512 B/s');
+    for(const i of [1,2,3]){
+      await $(`#tab${i}`).click();
+      assert.ok((await $('#panel').innerText()).includes(hostile));
+      assert.equal(await $('#x').count(),0);
+    }
+    api.offline=true;
+    await $('#connection').waitFor();
+    assert.ok(await $('#act').isDisabled());
+    api.offline=false;
+    await $('#connection').waitFor({state:'hidden'});
+    assert.equal(await $('#tab3').getAttribute('aria-selected'),'true');
+  });
+  await example('writes target the selected hash; error and confirmation paths',async(p,$,api)=>{
+    const id=api.items[0].id;
+    const prefix=`/v1/transfers/${id}/`;
+    await $('#act').click();
+    await p.getByRole('button',{name:'Resume',exact:true}).waitFor();
+    await $('#act').click();
+    await p.getByRole('button',{name:'Pause',exact:true}).waitFor();
+    await $('#more').click();
+    await p.evaluate(()=>Object.defineProperty(navigator,'clipboard',{value:{writeText:s=>window.copied=s}}));
+    await $('#copy').click();
+    assert.equal(await p.evaluate(()=>window.copied),id);
+    api.error=hostile+token;
+    await $('#recheck').click();
+    await $('#dialog [role=alert]').waitFor();
+    assert.equal(await $('#dialog [role=alert]').innerText(),hostile+'[redacted]');
+    assert.equal(await $('#x').count(),0);
+    api.error=null;
+    await $('#recheck:enabled').click();
+    await $('#more').click();
+    await $('#remove:enabled').click();
+    await p.getByText('Cancel').click();
+    assert.equal(api.writes.length,4);
+    await $('#more').click();
+    await $('#remove').click();
+    await $('#confirm').click();
+    await $('#inspector').waitFor({state:'hidden'});
+    assert.deepEqual(api.writes.map(([path])=>path),['pause','resume','recheck','recheck','remove'].map(a=>prefix+a));
+  });
+  await example('virtual list, sorting, keyboard, themes and mobile navigation',async(p,$,api)=>{
+    assert.ok(await $('#rows tr').count()<50);
+    await $('[data-sort=title]').click();
+    await $('#rows button').first().press('End');
+    assert.equal(await $('#name').textContent(),api.items.at(-1).name);
+    await p.keyboard.press('ArrowUp');
+    assert.equal(await $('#name').textContent(),api.items.at(-2).name);
+    await p.keyboard.press('/');
+    await $('#q').fill('Lab 10 ·');
+    assert.equal(await $('#matches').textContent(),'1');
+    await $('#q').press('Escape');
+    await $('#theme').click();
+    assert.equal(await $('html').getAttribute('data-theme'),'dark');
+    await p.setViewportSize({width:320,height:640});
+    await $('.record').first().press('ArrowDown');
+    await p.keyboard.press('Enter');
+    await $('#tab0').press('End');
+    assert.equal(await $('#tab3').getAttribute('aria-selected'),'true');
+    await $('#back').click();
+    await $('#menu').click();
+    await $('[data-filter=stop]').click();
+    assert.match(await $('.record').first().innerText(),/Paused/);
+    assert.equal(await p.evaluate(()=>document.body.scrollWidth),320);
+  },{n:1000});
+  await example('mobile details, no demand, scoped pause and drawer storage totals',async(p,$,api)=>{
+    api.items[0].interested=0;
+    api.items[0].peer_list[0].interested=false;
+    api.items[0].up_rate=0;
+    await $('#menu').click();
+    await $('#storage').click();
+    assert.match(await $('#dialog').innerText(),/Cache misses/);
+    await p.keyboard.press('Escape');
+    await $('[data-filter=seed]').click();
+    await $('.record').first().click();
+    await p.getByText('No interested peers').waitFor();
+    await $('[data-jump="1"]').click();
+    assert.match(await $('.peer-list').innerText(),/Not interested/);
+    await $('#act').click();
+    await p.getByText('No matching transfers').waitFor();
+    await $('#clear').click();
+    await $('.record').first().click();
+    await $('#more').click();
+    assert.equal(await $('#dialog').evaluate(el=>el.scrollWidth-el.clientWidth),0);
+    await p.keyboard.press('Escape');
+    await $('#back').click();
+    await $('#add').click();
+    assert.equal(await $('#dialog').evaluate(el=>el.scrollWidth-el.clientWidth),0);
+  },{width:320,height:640,n:2});
+  await example('IPv6 peer, tracker opt-in and viewer credential changes',async(p,$,api)=>{
+    await $('#add').click();
+    await $('[name=metadata]').fill('/tmp/source.torrent');
+    await $('[name=root]').fill('/tmp/root');
+    await $('[name=connect]').fill('[::1]:65001');
+    await $('[name=announce]').check();
+    await $('#import .primary').click();
+    await $('#notice').waitFor();
+    assert.equal(api.writes[0][1].announce,true);
+    assert.equal(api.writes[0][1].connect,'[::1]:65001');
+    await $('#session').click();
+    await $('#auth input').fill(viewer);
+    await $('#auth .primary').click();
+    await $('#viewer').waitFor();
+    assert.ok(await $('#add').isDisabled());
+    await $('#more').click();
+    assert.ok(await $('#remove').isDisabled());
+    await p.keyboard.press('Escape');
+    await p.evaluate(()=>document.querySelector('#act').onclick());
+    assert.equal(api.writes.length,1);
+    api.reject=true;
+    api.revoke=true;
+    await $('#auth [role=alert]').waitFor();
+    assert.equal(await p.evaluate(()=>sessionStorage.length),0);
+    assert.equal(await $('#rows [data-row]').count(),0);
+    await $('#auth input').fill(token);
+    await $('#auth .primary').click();
+    await $('#add:enabled').waitFor();
+    assert.ok(await $('#viewer').isHidden());
+  });
+  await example('download waiting for an unchoke is independent of upload interest',async(p,$,api)=>{
+    Object.assign(api.items[1],{down_rate:0,up_rate:0,interested:0,reason:'Waiting for a peer with a missing piece to unchoke us.'});
+    await $('#rows button').nth(1).click();
+    await p.getByText('Waiting to download',{exact:true}).waitFor();
+    assert.equal(await $('.finding p').innerText(),api.items[1].reason);
+    assert.equal(await $('.finding p').count(),1);
+  });
+  await example('a late viewer rejection cannot clear the new operator session',async(p,$,api)=>{
+    // Delay the old response even if the request has been canceled. The session
+    // guard must also work when a transport has already received the response.
+    await p.evaluate(()=>{
+      const send=window.fetch;
+      window.fetch=async(...args)=>{
+        const response=await send(...args);
+        if(response.status===401){
+          await new Promise(resolve=>{window.releaseRejectedRead=resolve});
+        }
+        return response;
+      };
+    });
+    await $('#session').click();
+    await $('#auth input').fill(viewer);
+    await $('#auth .primary').click();
+    await $('#viewer').waitFor();
+    api.reject=api.revoke=true;
+    await p.waitForFunction(()=>!!window.releaseRejectedRead);
+    await $('#viewer button').click();
+    await $('#auth input').fill(token);
+    await $('#auth .primary').click();
+    await $('#add:enabled').waitFor();
+    await p.evaluate(()=>window.releaseRejectedRead());
+    await p.waitForResponse(r=>r.url().endsWith('/v1/snapshot')&&r.status()===200);
+    assert.ok(await $('#viewer').isHidden());
+    assert.ok(await $('#add').isEnabled());
+    assert.ok(await $('#dialog').isHidden());
+  });
+  await example('peer transports, observations and missing samples across widths',async(p,$,api)=>{
+    const row=api.items[0],older=row.peer_list[0];
+    const utp={...older,transport:'utp',protocol:'v2',utp_rtt_us:18700,utp_window:24576,
+      retransmissions:1,address:'[::1]:49101',pending:3,up_rate:7654321};
+    const tcp={...older,transport:'tcp',protocol:'v1',direction:'outbound',
+      address:'127.0.0.1:49102',retransmissions:0,utp_rtt_us:0};
+    row.peer_list=[utp,tcp,older];
+    row.peers=row.interested=row.unchoked=3;
+    row.pending=3;
+    await $('#tab1').click();
+    await $('.subtable').getByText('18.7 ms RTT · 1 retry').waitFor();
+    assert.match(await $('.subtable tbody tr').first().innerText(),/µTP · v2/);
+    assert.equal(await $('.subtable [title="Congestion window: 24.0 KiB"]').count(),1);
+    assert.match(await $('.subtable tbody tr').nth(1).innerText(),/TCP · v1/);
+    assert.doesNotMatch(await $('.subtable tbody tr').nth(1).innerText(),/RTT|retr/);
+    assert.doesNotMatch(await $('.subtable tbody tr').last().innerText(),/TCP|µTP|RTT|retry/);
+    for(const [width,height] of [[1280,800],[761,740],[320,640]]){
+      await p.setViewportSize({width,height});
+      if(width===320){
+        await $('#theme').evaluate(b=>b.click());
+        await $('#inspector').waitFor({state:'hidden'});
+        await $('.record').first().click();
+        await $('#tab1').click();
+        await $('.peer-list').getByText(/18.7 ms RTT/).waitFor();
+        assert.match(await $('.peer-list').innerText(),/Congestion window: 24.0 KiB/);
+      }
+      assert.ok(await $('#panel').evaluate(el=>el.scrollWidth<=el.clientWidth));
+      if(process.env.REVIEW)await $('#inspector').screenshot({path:`build/web-review/peers-${width}.png`});
+    }
+  });
+  if(process.env.REVIEW)await example('render review',async(p,$,api)=>{
+    for(const [width,height] of [[1280,800],[320,640]]){
+      await p.setViewportSize({width,height});
+      if(width===320){await $('#theme').evaluate(b=>b.click());await $('.record').first().click()}
+      await p.screenshot({path:`build/web-review/${width}.png`});
+    }
+  });
+});

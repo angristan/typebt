@@ -149,6 +149,7 @@ class Versions(Scenario):
             (self.root / "demo").write_bytes(payload)
             report = self.cli("verify", self.meta, self.root, "--json", status=1)
             self.assertEqual(json.loads(report.stdout)["failed"], 1)
+            self.assertEqual(self.cli("seed", self.meta, self.root, status=1).stdout, b"")
 
     def test_v2_small_and_empty_files(self):
         from v2_vectors import fixture

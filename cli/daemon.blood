@@ -1,0 +1,102 @@
+namespace typebt
+
+priv struct Command {
+    state: str = ""
+    path: str
+    post: bool = false
+    json: bool = false
+    viewer: bool = false
+    body: str = ""
+}
+
+priv fn command(args: [str]) -> Command needs { std.sys.Fs } fails { Usage, std.sys.IoError } {
+    let cmd = Command { path: "/v1/snapshot" }
+    let i: u64 = 1
+    let add = args[0] == "add"
+    let opts = control.Import { metadata: "", root: "", mode: "seed" }
+    if add {
+        if args.len() < 3 { fail Usage {} }
+        opts.metadata = std.sys.Fs.resolve(args[1])?
+        opts.root = std.sys.Fs.resolve(args[2])?
+        i = 3
+        cmd.path = "/v1/transfers"
+        cmd.post = true
+    } else if control.action(args[0]) {
+        if args.len() < 2 || !control.transfer_id(args[1]) { fail Usage {} }
+        cmd.path = "/v1/transfers/${args[1]}/${args[0]}"
+        cmd.post = true
+        i = 2
+    } else if args[0] == "metrics" {
+        cmd.path = "/metrics"
+    } else if args[0] != "status" { fail Usage {} }
+    while i < args.len() {
+        match args[i] {
+            "--json" if args[0] != "metrics" => cmd.json = true
+            "--viewer" if !cmd.post => cmd.viewer = true
+            "--state" if i + 1 < args.len() && cmd.state.is_empty() => {
+                i += 1
+                cmd.state = args[i].clone()
+            }
+            "--download" if add => opts.mode = "download"
+            "--announce" if add => opts.announce = true
+            "--connect" if add && i + 1 < args.len() && opts.connect.is_empty() => {
+                i += 1
+                opts.connect = args[i].clone()
+            }
+            _ => fail Usage {}
+        }
+        i += 1
+    }
+    if cmd.state.is_empty() { fail Usage {} }
+    if add { cmd.body = std.json.encode(opts) }
+    cmd
+}
+
+priv fn status(body: [u8]) needs { std.sys.Stdio } fails { std.json.Bad, std.sys.IoError } {
+    let root = std.json.Cursor.new(body)
+    let observed = root.field("observed_ms")?.as_u64()?
+    let transfers = root.field("transfers")?
+    std.sys.Stdio.write_out("Observed $observed ms since epoch\n")?
+    let count: u64 = 0
+    while transfers.next_elem()? is .Some(row) {
+        let id = row.field("id")?.as_str()?
+        let name = row.field("name")?.as_str()?
+        let state = row.field("state")?.as_str()?
+        let verified = row.field("verified_bytes")?.as_u64()?
+        let size = row.field("size")?.as_u64()?
+        let peers = row.field("peers")?.as_u64()?
+        let up = row.field("up_rate")?.as_u64()?
+        let down = row.field("down_rate")?.as_u64()?
+        let reason = row.field("reason")?.as_str()?
+        std.sys.Stdio.write_out("$id  $state  ${std.json.encode(name)}\n  $verified/$size bytes · $peers peers · ↓ $down B/s · ↑ $up B/s\n  $reason\n")?
+        count += 1
+    }
+    if count == 0 { std.sys.Stdio.write_out("No transfers.\n")? }
+}
+
+priv fn remote(args: [str]) -> u8
+    needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+    fails { Usage, std.sys.IoError } {
+    let cmd = command(args)?
+    let op = if cmd.post { control.Operation.Write } else if cmd.viewer { control.Operation.View } else { control.Operation.Read }
+    let response = control.request(cmd.state, op, cmd.path, cmd.body)?
+    if response.status != 200 {
+        let error = std.json.Cursor.new(response.body).field("error") catch {
+            _ => fail std.sys.io(.Invalid, "daemon reply ${response.status}")
+        }
+        std.sys.Stdio.eprintln("typebt: ${std.json.encode(error.as_str() ?? "control error")}")
+        return 1
+    }
+    if cmd.json || args[0] == "metrics" {
+        std.sys.Stdio.write_out(response.body)?
+        if cmd.json { std.sys.Stdio.write_out("\n")? }
+    } else if cmd.post {
+        std.sys.Stdio.write_out("Accepted.\n")?
+    } else {
+        status(response.body) catch {
+            std.json.Bad { .. } => fail std.sys.io(.Invalid, "daemon snapshot")
+            err => fail err
+        }
+    }
+    0
+}

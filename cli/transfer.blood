@@ -1,0 +1,102 @@
+namespace typebt
+
+priv struct Options {
+    listen_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(0)
+    announce: bool = false
+    protocol: session.PeerProtocol = .Tcp
+    target: Option<std.sys.SocketAddr> = .None
+}
+
+priv fn net_options(args: [str]) -> Options fails { Usage, std.sys.IoError } {
+    let opts = Options {}
+    let i: u64 = 3
+    while i < args.len() {
+        match args[i] {
+            "--announce" => opts.announce = true
+            "--utp" => opts.protocol = .Utp
+            "--listen" if i + 1 < args.len() => {
+                i += 1
+                opts.listen_addr = session.endpoint(args[i], true)?
+            }
+            "--connect" if i + 1 < args.len() && opts.target.is_none() => {
+                i += 1
+                opts.target = .Some(session.endpoint(args[i], false)?)
+            }
+            _ => fail Usage {}
+        }
+        i += 1
+    }
+    if opts.protocol == .Utp && opts.target is .Some(target) && target.family() != opts.listen_addr.family() {
+        fail std.sys.io(.Invalid, "µTP listener and peer must use the same address family")
+    }
+    opts
+}
+
+priv fn transfer(args: [str]) -> u8
+    needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Signals, storage.PublishPosix }
+    fails { Usage, std.sys.IoError, torrent.Error } {
+    if args.len() < 3 { fail Usage {} }
+    let opts = net_options(args)?
+    let meta = load(args[1])?
+    if meta.private_torrent && !opts.announce { fail std.sys.io(.Denied, "private torrent requires tracker discovery") }
+    if opts.announce && meta.tracker_count() == 0 { fail std.sys.io(.Invalid, "no trackers listed") }
+    let mode = if args[0] == "download" { session.Mode.Download } else { session.Mode.Seed }
+    let job = session.Job.new(move meta, args[2], mode, opts.target)?
+    job.source(args[1])
+    job.tracking = opts.announce
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer {
+        signals.close() catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("typebt: signal cleanup failed") }
+    }
+    while job.state == .Checking {
+        if std.sys.Signals.try_recv(signals)?.is_some() { return 130 }
+        job.step_verify()?
+    }
+    if job.state == .Error { fail std.sys.io(.Invalid, job.failure) }
+    if job.ready_to_publish() {
+        while job.ready_to_publish() {
+            if std.sys.Signals.try_recv(signals)?.is_some() { return 130 }
+            job.publish()?
+        }
+        std.sys.Stdio.write_out("downloaded 0 bytes; verified ${job.verified_bytes} bytes\n")?
+        return 0
+    }
+    let engine = session.Engine.listen(opts.listen_addr, opts.protocol)?
+    defer {
+        engine.close() catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("typebt: poll cleanup failed") }
+    }
+    engine.add(move job)?
+    std.sys.Stdio.write_out("listening ${engine.bind.text()}\n")?
+    let status: u8 = 0
+    while std.sys.Signals.try_recv(signals)?.is_none() {
+        if engine.jobs[0].ready_to_publish() {
+            engine.jobs[0].publish()?
+            if engine.jobs[0].state != .Complete {
+                // Publication may span thousands of files. Service pending
+                // announces while the verification pass is still running.
+                engine.tick(0)?
+                continue
+            }
+            if opts.protocol == .Utp { engine.refresh_peers(0) }
+            if opts.announce {
+                engine.completed(0)
+                engine.wait_completion()?
+            }
+            break
+        }
+        engine.tick(100_000_000)?
+        if engine.jobs[0].state == .Error {
+            std.sys.Stdio.eprintln("typebt: ${engine.jobs[0].failure}")
+            status = 1
+            break
+        }
+    }
+    if opts.announce || opts.protocol == .Utp { engine.drain(2_000_000_000)? }
+    if mode == .Download {
+        std.sys.Stdio.write_out("downloaded ${engine.jobs[0].rates.downloaded} bytes; verified ${engine.jobs[0].verified_bytes} bytes\n")?
+        if status == 0 && engine.jobs[0].state != .Complete { return 130 }
+    } else {
+        std.sys.Stdio.write_out("uploaded ${engine.jobs[0].rates.uploaded} bytes\n")?
+    }
+    status
+}

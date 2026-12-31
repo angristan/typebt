@@ -1,0 +1,57 @@
+namespace typebtd
+
+priv const FILE_PREVIEW: u64 = 128
+
+priv fn files(mut out: std.bytes.Bytes, meta: torrent.Meta, offset: u64) {
+    out.push_str("\"file_count\":${meta.files.len()},\"files\":[")
+    let end = std.num.min(offset + FILE_PREVIEW, meta.files.len())
+    for i in offset..end {
+        if i != offset { out.push_byte(',') }
+        out.push_str(std.json.encode(meta.files[i]))
+    }
+    out.push_byte(']')
+}
+
+priv fn row(mut out: std.bytes.Bytes, j: session.Job, a: session.Activity, port: u16, preview: bool) {
+    out.push_str("{\"id\":\"${j.id}\",\"name\":")
+    std.json.push_str(mut out, j.meta.name)
+    out.push_str(",\"format\":\"${j.meta.format.label()}\"")
+    if j.meta.format != .V1 { out.push_str(",\"info_hash_v2\":\"${std.enc.hex_str(j.meta.layout_hash)}\"") }
+    out.push_str(",\"state\":\"${j.state.label()}\",\"reason\":")
+    std.json.push_str(mut out, j.reason(a))
+    out.push_str(",\"size\":${j.meta.total},\"verified_bytes\":${j.verified_bytes},\"verified_pieces\":${j.verified_pieces}")
+    out.push_str(",\"pieces\":${j.meta.piece_count()},\"piece_length\":${j.meta.piece_length},\"listen_port\":$port")
+    out.push_str(",\"up_rate\":${j.rates.up_rate},\"down_rate\":${j.rates.down_rate}")
+    out.push_str(",\"uploaded\":${j.rates.uploaded},\"downloaded\":${j.rates.downloaded}")
+    out.push_str(",\"peers\":${a.peers.len()},\"interested\":${a.interested},\"unchoked\":${a.unchoked}")
+    out.push_str(",\"pending\":${a.pending},\"outstanding\":${a.outstanding},\"connecting\":${a.connecting}")
+    out.push_str(",\"read_bytes\":${j.read_bytes},\"seed_read_bytes\":${j.seed_read_bytes}")
+    out.push_str(",\"cache_hits\":${j.cache_hits},\"cache_misses\":${j.cache_misses}")
+    out.push_str(",\"requests\":${j.requests},\"canceled\":${j.canceled},\"hash_failures\":${j.hash_failures}")
+    out.push_str(",\"private_torrent\":${j.meta.private_torrent},\"tracker_count\":${j.meta.tracker_count()}")
+    out.push_str(",\"tracker_success\":${j.tracker_success},\"tracker_failure\":${j.tracker_failure},\"tracker_status\":")
+    std.json.push_str(mut out, j.tracker_status)
+    out.push_str(",\"peer_list\":")
+    out.push_str(std.json.encode(a.peers))
+    out.push_byte(',')
+    // Keep file lists out of the one-second observation stream for larger
+    // sessions. All files remain available from the paged detail endpoint.
+    if preview && j.meta.files.len() <= 8 {
+        files(mut out, j.meta, 0)
+    } else {
+        out.push_str("\"file_count\":${j.meta.files.len()},\"files\":[],\"files_deferred\":true")
+    }
+    out.push_byte('}')
+}
+
+priv fn snapshot(e: session.Engine, access: Access, sequence: u64, observed_ms: u64) -> Reply {
+    let body = std.bytes.Bytes.with_capacity(128 + 768 * e.jobs.len())
+    body.push_str("{\"sequence\":$sequence,\"observed_ms\":$observed_ms,\"read_only\":${access == .Viewer},\"transfers\":[")
+    for i in 0..e.jobs.len() {
+        if i != 0 { body.push_byte(',') }
+        row(mut body, e.jobs[i], e.activity(i), e.bind.port(), e.jobs.len() <= 64)
+        if body.len() >= RESPONSE_LIMIT { return problem(503, "Snapshot size limit exceeded.") }
+    }
+    body.push_str("]}")
+    Reply { body: move body }
+}

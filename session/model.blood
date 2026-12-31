@@ -1,0 +1,177 @@
+namespace session
+
+priv const SECOND: u64 = 1_000_000_000
+priv const PEER_LIMIT: u64 = 64
+priv const JOB_LIMIT: u64 = 10_000
+priv const METADATA_LIMIT: u64 = 256 * 1024 * 1024
+
+@derive(Copy, Eq)
+pub enum Mode { Seed, Download }
+
+@derive(Copy, Eq)
+pub enum State { Checking, Paused, Seeding, Downloading, Error, Complete }
+
+pub fn State.label(s: State) -> str {
+    match s {
+        .Checking => "checking"
+        .Paused => "paused"
+        .Seeding => "seeding"
+        .Downloading => "downloading"
+        .Error => "error"
+        .Complete => "complete"
+    }
+}
+
+@derive(Copy)
+pub struct Rates {
+    pub uploaded: u64 = 0
+    pub downloaded: u64 = 0
+    pub up_rate: u64 = 0
+    pub down_rate: u64 = 0
+    priv last_up: u64 = 0
+    priv last_down: u64 = 0
+    priv sampled: u64
+}
+
+priv fn sample(mut rates: Rates, now: u64) {
+    let elapsed = now - rates.sampled
+    if elapsed < SECOND { return }
+    let ms = elapsed / 1_000_000
+    rates.up_rate = (rates.uploaded - rates.last_up) * 1000 / ms
+    rates.down_rate = (rates.downloaded - rates.last_down) * 1000 / ms
+    rates.last_up = rates.uploaded
+    rates.last_down = rates.downloaded
+    rates.sampled = now
+}
+
+pub struct Job {
+    priv generation: u64 = 0
+    priv cost: u64
+    pub id: str
+    pub meta: torrent.Meta
+    pub root: str
+    pub state: State
+    pub mode: Mode
+    pub failure: str = ""
+    pub verified_bytes: u64 = 0
+    pub verified_pieces: u64 = 0
+    pub rates: Rates
+    pub seed_read_bytes: u64 = 0
+    pub read_bytes: u64 = 0
+    priv metadata_read_bytes: u64 = 0
+    priv metadata_path: str = ""
+    priv rejected: u64 = 0
+    pub hash_failures: u64 = 0
+    priv reserved: Vec<u8> = []
+    priv next_piece: u64 = 0
+    priv pick_epoch: u64 = 1
+    pub cache_hits: u64 = 0
+    pub cache_misses: u64 = 0
+    pub canceled: u64 = 0
+    pub requests: u64 = 0
+    pub tracker_status: str = "Discovery off"
+    pub tracker_success: u64 = 0
+    pub tracker_failure: u64 = 0
+    pub target: Option<std.sys.SocketAddr> = .None
+    priv stage: Option<Box<storage.DownloadCheck>> = .None
+    priv initialization: Option<storage.Initialization> = .None
+    pub recovering: bool = false
+    priv checking: Option<Box<storage.Check>> = .None
+    priv peer_id: [u8; 20]
+    priv bitfield: Vec<u8> = []
+    pub tracking: bool = false
+    priv next_announce: u64 = 0
+    priv tracker_attempts: u64 = 0
+    priv last_tracker: Option<u64> = .None
+    priv completion_pending: bool = false
+    pub authorized: bool = false
+    priv tracker_index: u64 = 0
+    priv next_dial: u64 = 0
+    priv retry_seconds: u64 = 1
+}
+
+priv fn random_id() -> [u8; 20] needs { std.sys.Random } fails { std.sys.IoError } {
+    let bytes = std.sys.Random.bytes(12) catch { _ => fail std.sys.io(.Invalid, "peer ID randomness") }
+    let id: [u8; 20] = [0; 20]
+    let prefix = b"-TB0100-"
+    for i in 0..8 { id[i] = prefix[i] }
+    for i in 0..12 { id[8 + i] = bytes[i] }
+    id
+}
+
+priv fn full_bitmap(count: u64) -> Vec<u8> {
+    let bits: Vec<u8> = Vec.filled((count + 7) / 8, 255)
+    if count % 8 != 0 { bits[count / 8] = (256 - (1 << (8 - count % 8))).to_u8() }
+    bits
+}
+
+pub fn Job.new(move meta: torrent.Meta, root: str, mode: Mode, target: Option<std.sys.SocketAddr>) -> Job
+    needs { std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    if target is .Some(addr) {
+        if !allowed_peer(addr) { fail std.sys.io(.Denied, "peer outside loopback") }
+        if meta.private_torrent { fail std.sys.io(.Denied, "private torrent requires tracker discovery") }
+    }
+    let cost = meta.resident_cost()
+    let id = meta.id()
+    let peer_id = random_id()?
+    Job {
+        cost, id: move id, meta: move meta, root: root.clone(), mode, target, peer_id,
+        rates: Rates { sampled: std.sys.Clock.now() }, state: .Checking
+    }
+}
+
+pub fn Job.active(j: Job) -> bool {
+    (j.state == .Seeding || j.state == .Downloading) && (!j.meta.private_torrent || j.authorized)
+}
+
+priv fn stop_error(mut j: Job, reason: str) {
+    j.meta.release_hashes()
+    j.failure = reason.clone()
+    j.state = .Error
+    j.checking = .None
+    j.stage = .None
+}
+
+pub fn Job.step_verify(mut j: Job) needs { std.sys.Fs, std.os.Libc, storage.PublishPosix } fails { std.sys.IoError } {
+    if j.state != .Checking { return }
+    if j.mode == .Download {
+        let _ = stage_step(mut j, .Resume)?
+        return
+    }
+    let dir = storage.open_root(j.root)?
+    defer dir.close_quiet()
+    let saved = std.mem.replace(mut j.checking, .None)
+    let check = match move saved {
+        .Some(previous) => previous.into_inner()
+        .None => storage.Check.begin(j.meta)
+    }
+    let start = check.report.bytes_read
+    require_hash(mut j, check.report.verified)?
+    let complete = check.advance(j.meta, dir)?
+    j.read_bytes += check.report.bytes_read - start
+    j.verified_bytes = check.report.verified_bytes
+    j.verified_pieces = check.report.verified + check.report.reused
+    if check.report.first_failed is .Some(piece) {
+        stop_error(mut j, "Piece $piece failed verification")
+        return
+    }
+    if !complete {
+        j.checking = .Some(Box.new(move check))
+        return
+    }
+    j.meta.release_hashes()
+    j.bitfield = full_bitmap(j.meta.piece_count())
+    j.state = .Seeding
+}
+
+pub fn local(addr: std.sys.SocketAddr) -> bool {
+    addr == std.sys.SocketAddr.localhost(addr.port()) || addr == std.sys.SocketAddr.localhost_v6(addr.port())
+}
+
+pub fn allowed_peer(addr: std.sys.SocketAddr) -> bool { addr.port() != 0 && local(addr) }
+
+pub fn endpoint(value: str, listen: bool) -> std.sys.SocketAddr fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.parse(value) catch { _ => fail std.sys.io(.Invalid, "numeric IP:port required") }
+    if !local(addr) || (!listen && addr.port() == 0) { fail std.sys.io(.Denied, "loopback address required") }
+    addr
+}

@@ -1,0 +1,209 @@
+namespace session
+
+@derive(std.Json)
+pub struct PeerInfo {
+    pub address: str
+    pub direction: str
+    pub transport: str
+    pub protocol: str
+    pub retransmissions: u64
+    pub utp_rtt_us: u64
+    pub utp_window: u64
+    pub interested: bool
+    pub unchoked: bool
+    pub pending: u64
+    pub up_rate: u64
+    pub down_rate: u64
+    pub uploaded: u64
+    pub downloaded: u64
+}
+
+pub struct Activity {
+    pub peers: Vec<PeerInfo> = []
+    pub interested: u64 = 0
+    pub pending: u64 = 0
+    pub outstanding: u64 = 0
+    pub connecting: u64 = 0
+    pub unchoked: u64 = 0
+}
+
+pub fn Engine.activity(e: Engine, index: u64) -> Activity {
+    let a = Activity {}
+    for p in e.peers {
+        if p.job != .Some(index) || p.phase == .Closing { continue }
+        if p.phase != .Ready {
+            a.connecting += 1
+            continue
+        }
+        let c = p.data
+        if c.interested { a.interested += 1 }
+        if c.unchoked && c.interested { a.unchoked += 1 }
+        let pending = c.blocks.len() + if c.payload_end > c.sent { 1 } else { 0 }
+        a.pending += pending
+        a.outstanding += c.fetch.pending.len()
+        let transport = "tcp"
+        let retries: u64 = 0
+        let rtt: u64 = 0
+        let cwnd: u64 = 0
+        if p.stream is .Utp { connection } {
+            transport = "utp"
+            retries = connection.view().retransmissions()
+            rtt = connection.view().rtt_us()
+            cwnd = connection.view().congestion_window()
+        }
+        a.peers.push(PeerInfo {
+            transport: move transport, retransmissions: retries, utp_rtt_us: rtt, utp_window: cwnd,
+            protocol: if c.v2 { "v2" } else { "v1" },
+            address: p.addr.text(), direction: if p.direction == .Inbound { "inbound" } else { "outbound" },
+            interested: c.interested, unchoked: c.unchoked, pending,
+            up_rate: c.rates.up_rate, down_rate: c.rates.down_rate,
+            uploaded: c.rates.uploaded, downloaded: c.rates.downloaded
+        })
+    }
+    a
+}
+
+pub fn Job.reason(j: Job, a: Activity) -> str {
+    match j.state {
+        .Paused => return "Paused by the operator."
+        .Checking => return "Checking local data before sharing any pieces."
+        .Error => return j.failure.clone()
+        .Complete => return "All pieces verified and published."
+        .Downloading | .Seeding => {}
+    }
+    if !j.active() { return "Waiting for the private tracker before connecting." }
+    if a.peers.is_empty() {
+        if a.connecting > 0 { return "Waiting for a peer handshake." }
+        if j.tracker_failure > 0 && !j.authorized { return "Tracker unavailable. Peer demand is unknown." }
+        if j.target.is_some() { return "Waiting for the configured peer to connect." }
+        return "No connected peers. Demand is unknown."
+    }
+    if j.state == .Downloading {
+        if j.rates.down_rate > 0 { return "Receiving blocks and verifying each finished piece." }
+        if a.outstanding > 0 { return "Waiting for ${a.outstanding} requested blocks." }
+        return "Waiting for a peer with a missing piece to unchoke us."
+    }
+    if j.rates.up_rate > 0 { return "Sending verified pieces." }
+    if a.pending > 0 { return "${a.pending} upload requests are pending." }
+    if a.interested == 0 { return "No connected peer currently wants pieces." }
+    if a.unchoked == 0 { return "Interested peers are waiting for an upload slot." }
+    "Peers have upload slots but no requests are pending."
+}
+
+// Gauges are derived from live state. Counters survive removal until shutdown.
+priv struct Totals {
+    uploaded: u64 = 0
+    downloaded: u64 = 0
+    read: u64 = 0
+    metadata_read: u64 = 0
+    seed_read: u64 = 0
+    hits: u64 = 0
+    misses: u64 = 0
+    requests: u64 = 0
+    canceled: u64 = 0
+    hashes_failed: u64 = 0
+    announces: u64 = 0
+    tracker_errors: u64 = 0
+}
+
+priv fn tally(mut t: Totals, j: Job) {
+    t.uploaded += j.rates.uploaded
+    t.downloaded += j.rates.downloaded
+    t.read += j.read_bytes
+    t.metadata_read += j.metadata_read_bytes
+    t.seed_read += j.seed_read_bytes
+    t.hits += j.cache_hits
+    t.misses += j.cache_misses
+    t.requests += j.requests
+    t.canceled += j.canceled
+    t.hashes_failed += j.hash_failures
+    t.announces += j.tracker_success
+    t.tracker_errors += j.tracker_failure
+}
+
+priv fn metric(mut out: std.bytes.Bytes, name: str, kind: str, help: str, value: u64) {
+    out.push_str("# HELP typebt_$name $help\n# TYPE typebt_$name $kind\ntypebt_$name $value\n")
+}
+
+pub fn Engine.metrics(e: Engine) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let totals = e.removed.clone()
+    let checking: u64 = 0
+    let seeding: u64 = 0
+    let downloading: u64 = 0
+    let paused: u64 = 0
+    let errors: u64 = 0
+    let complete: u64 = 0
+    for j in e.jobs {
+        tally(mut totals, j)
+        match j.state {
+            .Checking => checking += 1
+            .Seeding => seeding += 1
+            .Downloading => downloading += 1
+            .Paused => paused += 1
+            .Error => errors += 1
+            .Complete => complete += 1
+        }
+    }
+    let incoming: u64 = 0
+    let outgoing: u64 = 0
+    let interested: u64 = 0
+    let pending: u64 = 0
+    let outstanding: u64 = 0
+    let utp: u64 = 0
+    let closing: u64 = 0
+    let retries = e.datagrams.retries
+    let buffered: u64 = 0
+    for p in e.peers {
+        if p.stream is .Utp { connection } {
+            if p.phase == .Closing { closing += 1 }
+            retries += connection.view().retransmissions()
+            buffered += connection.view().buffered()
+        }
+        if p.phase != .Ready { continue }
+        if p.direction == .Inbound { incoming += 1 } else { outgoing += 1 }
+        if p.stream is .Utp { .. } { utp += 1 }
+        if p.data.interested { interested += 1 }
+        pending += p.data.blocks.len()
+        if p.data.payload_end > p.data.sent { pending += 1 }
+        outstanding += p.data.fetch.pending.len()
+    }
+    out.push_str("# HELP typebt_transfers Current transfers by state.\n# TYPE typebt_transfers gauge\n")
+    out.push_str("typebt_transfers{state=\"checking\"} $checking\ntypebt_transfers{state=\"seeding\"} $seeding\n")
+    out.push_str("typebt_transfers{state=\"downloading\"} $downloading\ntypebt_transfers{state=\"paused\"} $paused\n")
+    out.push_str("typebt_transfers{state=\"error\"} $errors\ntypebt_transfers{state=\"complete\"} $complete\n")
+    out.push_str("# HELP typebt_peers Handshaken peers by connection initiator.\n# TYPE typebt_peers gauge\n")
+    out.push_str("typebt_peers{direction=\"inbound\"} $incoming\ntypebt_peers{direction=\"outbound\"} $outgoing\n")
+    metric(mut out, "utp_closing", "gauge", "µTP streams awaiting terminal acknowledgements.", closing)
+    metric(mut out, "utp_peers", "gauge", "Handshaken peers using µTP.", utp)
+    metric(mut out, "utp_buffered_bytes", "gauge", "Bytes queued or retained for µTP retransmission.", buffered)
+    metric(mut out, "utp_received_total", "counter", "Datagrams received on the µTP peer socket.", e.datagrams.received)
+    metric(mut out, "utp_sent_total", "counter", "Datagrams sent on the µTP peer socket.", e.datagrams.sent)
+    metric(mut out, "utp_ignored_total", "counter", "Ignored or unrouteable datagrams and socket receive errors.", e.datagrams.ignored)
+    metric(mut out, "utp_retransmissions_total", "counter", "Datagrams reissued by the µTP transport.", retries)
+    metric(mut out, "utp_timeouts_total", "counter", "µTP transport timeouts.", e.datagrams.timed_out)
+    metric(mut out, "interested_peers", "gauge", "Peers interested in our pieces.", interested)
+    metric(mut out, "upload_pending", "gauge", "Unfinished upload requests.", pending)
+    metric(mut out, "download_pending", "gauge", "Outstanding block requests.", outstanding)
+    metric(mut out, "download_slots", "gauge", "Pieces being assembled or committed, including detached writes.", e.pool.slots)
+    metric(mut out, "download_reserved_bytes", "gauge", "Payload memory reserved for downloads through storage commit.", e.pool.reserved)
+    metric(mut out, "pool_bytes", "gauge", "Payload bytes in cached and assembling pieces.", e.pool.bytes + e.pool.reserved + e.pool.reading)
+    metric(mut out, "storage_reads_pending", "gauge", "Partial piece reads waiting for a storage turn.", e.pool.reads.len())
+    metric(mut out, "storage_writes_pending", "gauge", "Received pieces waiting for verification or storage.", e.pool.writes.len())
+    metric(mut out, "pool_limit_bytes", "gauge", "Maximum bytes in the shared piece pool.", POOL_LIMIT)
+    metric(mut out, "uploaded_bytes_total", "counter", "Peer payload bytes accepted by the local transport.", totals.uploaded)
+    metric(mut out, "downloaded_bytes_total", "counter", "Requested payload bytes received before hashing.", totals.downloaded)
+    metric(mut out, "read_bytes_total", "counter", "Logical bytes checked or loaded including padding.", totals.read)
+    metric(mut out, "seed_read_bytes_total", "counter", "Logical bytes loaded on upload cache misses including padding.", totals.seed_read)
+    metric(mut out, "cache_hits_total", "counter", "Blocks served from resident pieces.", totals.hits)
+    metric(mut out, "cache_misses_total", "counter", "Upload requests requiring a piece load.", totals.misses)
+    metric(mut out, "requests_total", "counter", "Accepted upload requests.", totals.requests)
+    metric(mut out, "cancellations_total", "counter", "Queued requests canceled by peers.", totals.canceled)
+    metric(mut out, "corrupt_pieces_total", "counter", "Received pieces rejected by verification.", totals.hashes_failed)
+    metric(mut out, "metadata_read_bytes_total", "counter", "Metainfo bytes read for authenticated hash pages and metadata exchange.", totals.metadata_read)
+    metric(mut out, "metadata_budget_used_bytes", "gauge", "Estimated retained metadata charged to the session.", e.metadata_bytes)
+    metric(mut out, "tracker_timeouts_total", "counter", "Tracker exchanges exceeding their deadline.", e.tracker_timeouts)
+    metric(mut out, "tracker_success_total", "counter", "Successful tracker exchanges.", totals.announces)
+    metric(mut out, "tracker_failures_total", "counter", "Failed or blocked tracker exchanges.", totals.tracker_errors)
+    out
+}

@@ -1,0 +1,200 @@
+namespace session
+
+priv const TRACKER_TIMEOUT: u64 = 2 * SECOND
+priv const HTTP_LIMIT: u64 = 256 * 1024
+priv const HEAD_LIMIT: u64 = 16 * 1024
+
+@derive(Copy, Eq)
+priv enum Transport { Http, Udp }
+
+priv struct Tracker {
+    protocol: Transport
+    address: std.sys.SocketAddr
+    path: str
+}
+
+priv fn tracker_error() -> std.sys.IoError { std.sys.io(.Invalid, "tracker response") }
+
+// No resolver, implicit proxy, redirect or alternate representation of a
+// numeric address. Even a hostile announce-list cannot escape loopback.
+priv fn parse_tracker(url: str) -> Tracker fails { std.sys.IoError } {
+    let protocol = if url.starts_with("http://") { Transport.Http }
+        else if url.starts_with("udp://") { Transport.Udp }
+        else { fail std.sys.io(.Denied, "tracker scheme") }
+    let from = if protocol == .Http { 7 } else { 6 }
+    let slash = url.find_from("/", from) ?? url.len()
+    let authority = url[from..slash].clone()
+    let address = endpoint(authority, false)?
+    if authority != address.text() { fail std.sys.io(.Invalid, "noncanonical tracker address") }
+    let path = if slash == url.len() { "/" } else { url[slash..].clone() }
+    if protocol == .Udp && path != "/" && path != "/announce" {
+        fail std.sys.io(.Denied, "UDP tracker path extensions unsupported")
+    }
+    Tracker { protocol, address, path: move path }
+}
+
+priv fn http_length(head: str) -> Option<u64> fails { std.sys.IoError, torrent.TrackerRefusal } {
+    let lines = head.split("\r\n")
+    if !lines.is_empty() && (lines[0].starts_with("HTTP/1.1 ") || lines[0].starts_with("HTTP/1.0 ")) {
+        let status = lines[0][9..]
+        if status.starts_with("401 ") || status.starts_with("403 ") || status == "401" || status == "403" {
+            fail torrent.TrackerRefusal {}
+        }
+    }
+    if lines.is_empty() || !(lines[0].starts_with("HTTP/1.1 200 ") || lines[0].starts_with("HTTP/1.0 200 ")) {
+        fail tracker_error()
+    }
+    let length: Option<u64> = .None
+    for i in 1..lines.len() {
+        let line = std.text.ascii_lower_str(lines[i])
+        if line.starts_with("transfer-encoding:") || line.starts_with("content-encoding:") { fail tracker_error() }
+        if line.starts_with("content-length:") {
+            if length.is_some() { fail tracker_error() }
+            let size = std.num.parse_u64(line[15..].trim()) catch { _ => fail tracker_error() }
+            if size > HTTP_LIMIT { fail tracker_error() }
+            length = .Some(size)
+        }
+    }
+    length
+}
+
+@derive(Copy, Eq)
+priv enum PhaseTracker { Connecting, Sending, Receiving, UdpConnect, UdpAnnounce }
+
+priv linear struct Exchange {
+    fd: std.os.Fd
+    token: u64
+    generation: u64
+    slot: u64
+    phase: PhaseTracker
+    address: std.sys.SocketAddr
+    announce: torrent.Announce
+    deadline: u64
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    start: u64 = 0
+    size: Option<u64> = .None
+    refused: bool = false
+    transaction: u32 = 0
+    next_transaction: u32 = 0
+    key: u32 = 0
+}
+
+priv fn open_exchange(t: Tracker, move announce: torrent.Announce, generation: u64, slot: u64, token: u64, now: u64)
+    -> Exchange needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError } {
+    let deadline = now + TRACKER_TIMEOUT
+    let address = t.address
+    if t.protocol == .Http {
+        let path = torrent.announce_path(t.path, announce) catch { _ => fail tracker_error() }
+        let tx = std.bytes.Bytes.new()
+        tx.push_str("GET $path HTTP/1.0\r\nHost: ${address.text()}\r\nUser-Agent: TypeBT/0.1\r\nConnection: close\r\n\r\n")
+        let start = std.sys.Net.connect_start(address)?
+        let (fd, phase) = match move start {
+            .Connected { fd } => (move fd, PhaseTracker.Sending)
+            .InProgress { fd } => (move fd, PhaseTracker.Connecting)
+        }
+        return Exchange {
+            fd: move fd, phase, generation, slot, token, deadline, address, announce: move announce, tx: move tx
+        }
+    }
+    let random = std.sys.Random.bytes(12) catch { _ => fail std.sys.io(.Invalid, "tracker randomness") }
+    let transaction = std.bytes.load_u32_be(random, 0)
+    let fd = std.sys.Net.socket(address.family(), .Datagram)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.bind(fd, address.with_port(0))?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let first = torrent.udp_connect(transaction)
+    if std.sys.Net.send_to(fd, address, first)? != first.len() { fail tracker_error() }
+    Exchange {
+        fd: move fd, phase: .UdpConnect, generation, slot, token, deadline, address, announce: move announce,
+        transaction, next_transaction: std.bytes.load_u32_be(random, 4), key: std.bytes.load_u32_be(random, 8)
+    }
+}
+
+priv fn close_exchange(move x: Exchange) needs { std.sys.Net } {
+    let Exchange { fd, .. } = move x
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn receive_http(mut x: Exchange) -> Option<torrent.TrackerReply> needs { std.sys.Net } fails { std.sys.IoError, torrent.TrackerRefusal } {
+    let previous = x.rx.len()
+    let n = std.sys.Net.recv_upto(x.fd, mut x.rx, 16384) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return .None
+        err => fail err
+    }
+    if x.start == 0 {
+        let from = if previous >= 3 { previous - 3 } else { 0 }
+        let sep = std.bytes.find(x.rx, from, x.rx.len(), "\r\n\r\n")
+        if sep == x.rx.len() {
+            if n == 0 || sep > HEAD_LIMIT + 3 { fail tracker_error() }
+            return .None
+        }
+        if sep > HEAD_LIMIT { fail tracker_error() }
+        let head = x.rx.to_str_range(0, sep) catch { _ => fail tracker_error() }
+        x.size = http_length(head)?
+        x.start = sep + 4
+    }
+    let length = x.rx.len() - x.start
+    if length > HTTP_LIMIT { fail tracker_error() }
+    if x.size is .Some(expected) {
+        if length > expected || (n == 0 && length != expected) { fail tracker_error() }
+        if length < expected { return .None }
+    } else if n != 0 { return .None }
+    let reply = torrent.tracker_reply(x.rx.view_range(x.start, x.rx.len())) catch {
+        torrent.Error { .. } => fail tracker_error()
+        _ => ?
+    }
+    .Some(move reply)
+}
+
+priv fn receive_udp(mut x: Exchange) -> Option<torrent.TrackerReply> needs { std.sys.Net } fails { std.sys.IoError, torrent.TrackerRefusal } {
+    x.rx.clear()
+    let packet = std.sys.Net.recv_from(x.fd, mut x.rx, 65535) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return .None
+        err => fail err
+    }
+    if packet.addr != x.address || packet.len < 8 || std.bytes.load_u32_be(x.rx, 4) != x.transaction {
+        return .None
+    }
+    if x.phase == .UdpConnect {
+        let connection = torrent.udp_connect_reply(x.rx, x.transaction) catch {
+            torrent.Error { .. } => fail tracker_error()
+            _ => ?
+        }
+        x.transaction = x.next_transaction
+        let request = torrent.udp_announce(connection, x.transaction, x.key, x.announce) catch { _ => fail tracker_error() }
+        if std.sys.Net.send_to(x.fd, x.address, request)? != request.len() { fail tracker_error() }
+        x.phase = .UdpAnnounce
+        return .None
+    }
+    let reply = torrent.udp_announce_reply(x.rx, x.transaction, x.address.family()) catch {
+        torrent.Error { .. } => fail tracker_error()
+        _ => ?
+    }
+    .Some(move reply)
+}
+
+priv fn advance_exchange(mut x: Exchange, mut poll: std.sys.Poller, event: std.sys.PollEvent)
+    -> Option<torrent.TrackerReply> needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, torrent.TrackerRefusal } {
+    if event.error || (event.hangup && !event.readable) { fail tracker_error() }
+    if x.phase == .Connecting {
+        std.sys.Net.connect_finish(x.fd)?
+        x.phase = .Sending
+    }
+    if x.phase == .Sending {
+        let n = std.sys.Net.send_from(x.fd, x.tx, x.sent) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return .None
+            err => fail err
+        }
+        if n == 0 { fail tracker_error() }
+        x.sent += n
+        if x.sent == x.tx.len() {
+            x.phase = .Receiving
+            std.sys.Poll.modify_fd(mut poll, x.fd.borrow(), std.sys.Token { raw: x.token }, interests(false))?
+        }
+        return .None
+    }
+    if x.phase == .Receiving { return receive_http(mut x)? }
+    receive_udp(mut x)?
+}

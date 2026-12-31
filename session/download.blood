@@ -1,0 +1,176 @@
+namespace session
+
+priv const DOWNLOAD_LIMIT: u64 = 64 * 1024 * 1024
+priv const PIPELINE: u64 = 16
+priv const REQUEST_FRAME: u64 = 17
+
+// A peer owns at most one unfinished piece. In-flight blocks may arrive in
+// any order; each must match a still-outstanding (piece, offset, length).
+priv struct Fetch {
+    choked: bool = true
+    writing: bool = false
+    available: Vec<u8> = []
+    allowed: Vec<u32> = []
+    suggested: Vec<u32> = []
+    search: Search = Search {}
+    index: Option<u64> = .None
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    pending: wire.Queue = wire.Queue.new()
+    retry: wire.Queue = wire.Queue.new()
+    retry_at: u64 = 0
+    retired: wire.Queue = wire.Queue.new()
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    requested: u64 = 0
+    received: u64 = 0
+    progress: u64 = 0
+}
+
+priv fn bit(bits: [u8], index: u64) -> bool {
+    index / 8 < bits.len() && (bits[index / 8] & (128 >> (index % 8)).to_u8()) != 0
+}
+
+priv fn set_bit(mut bits: Vec<u8>, index: u64, value: bool) {
+    let mask = (128 >> (index % 8)).to_u8()
+    if value { bits[index / 8] = bits[index / 8] | mask }
+    else { bits[index / 8] = bits[index / 8] & (255 ^ mask) }
+}
+
+priv fn stage_step(mut job: Job, mode: storage.DownloadMode) -> bool
+    needs { std.os.Libc, std.sys.Fs, storage.PublishPosix } fails { std.sys.IoError } {
+    let saved = std.mem.replace(mut job.stage, .None)
+    let check = match move saved {
+        .Some(previous) => previous.into_inner()
+        .None => {
+            let init = std.mem.replace(mut job.initialization, .None)
+            match move init {
+                .Some(saved) => saved.resume(job.meta)?
+                .None if job.recovering && mode == .Resume => storage.DownloadCheck.recover(job.meta, job.root)?
+                .None => storage.DownloadCheck.start(job.meta, job.root, mode)?
+            }
+        }
+    }
+    let before = check.report().bytes_read
+    let done = check.step(job.meta, job.root)?
+    let report = check.report()
+    job.read_bytes += report.bytes_read - before
+    if mode == .Resume {
+        job.verified_pieces = report.verified
+        job.verified_bytes = report.verified_bytes
+        if done {
+            if job.recovering && report.failed != 0 { fail std.sys.io(.Invalid, "incomplete publication") }
+            job.bitfield = check.bitmap()?
+            job.reserved = Vec.filled(job.bitfield.len(), 0)
+            job.state = .Downloading
+        }
+    }
+    if !done { job.stage = .Some(Box.new(move check)) }
+    done
+}
+
+pub fn Job.ready_to_publish(job: Job) -> bool {
+    job.state == .Downloading && job.verified_pieces == job.meta.piece_count()
+}
+
+pub fn Job.publish(mut job: Job)
+    needs { std.os.Libc, std.sys.Fs, storage.PublishPosix } fails { std.sys.IoError } {
+    if !job.ready_to_publish() { fail std.sys.io(.Invalid, "incomplete download") }
+    if stage_step(mut job, .Publish)? { job.state = .Complete }
+}
+
+// A choke retires outstanding requests. Finish a partially transmitted frame
+// so the byte stream stays valid, but never start an unsent old request.
+priv fn choke(mut f: Fetch) {
+    f.choked = true
+    f.retry = wire.Queue.new()
+    let partial = f.sent % REQUEST_FRAME
+    let end = if partial == 0 { f.sent } else { f.sent + REQUEST_FRAME - partial }
+    f.tx.truncate(end)
+    if f.sent == end {
+        f.tx.clear()
+        f.sent = 0
+    }
+    while f.pending.len() != 0 {
+        let .Some(block) = f.pending.pop() else { break }
+        if f.retired.contains(block) { continue }
+        if !f.retired.push(block) {
+            let _ = f.retired.pop()
+            let _ = f.retired.push(block)
+        }
+    }
+}
+
+/// BEP 52 rejects one block, not the entire piece. Keep the other received
+/// blocks and retry only that range after a short cooldown. The ordinary
+/// progress deadline still releases the piece if the peer never delivers.
+priv fn rejected_block(mut f: Fetch, block: wire.Block, now: u64) fails { std.sys.IoError } {
+    if f.retired.cancel(block) { return }
+    if unsent(f, block) || !f.pending.cancel(block) || !f.retry.push(block) { fail protocol_error() }
+    f.retry_at = now + SECOND / 4
+}
+
+priv fn flush_requests(mut link: PeerStream, mut f: Fetch) -> u64
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    if f.tx.is_empty() { return 0 }
+    let n = stream_write(mut link, f.tx, f.sent)?
+    f.sent += n
+    if f.sent == f.tx.len() {
+        f.tx.clear()
+        f.sent = 0
+    }
+    n
+}
+
+priv fn release_fetch(mut fetch: Fetch, mut job: Job, mut pool: Pool) {
+    if fetch.index is .Some(i) {
+        set_bit(mut job.reserved, i, false)
+        job.pick_epoch += 1
+        release_download(mut pool, job.meta.piece_size(i))
+        fetch.index = .None
+        fetch.bytes = std.bytes.Bytes.new()
+        fetch.pending = wire.Queue.new()
+        fetch.retry = wire.Queue.new()
+        fetch.requested = 0
+        fetch.received = 0
+    }
+}
+
+priv fn request_more(mut c: ChannelState, job: Job, now: u64) {
+    if c.fetch.writing || !c.fetch.tx.is_empty() || job.state != .Downloading || c.tx.len() > READ_QUANTUM { return }
+    let .Some(index) = c.fetch.index else { return }
+    if !permitted(c.fetch, index) { return }
+    let total = if c.v2 { job.meta.payload_size(index) } else { c.fetch.bytes.len() }
+    if !c.fetch.retry.is_empty() {
+        if now < c.fetch.retry_at { return }
+        while c.fetch.pending.len() < PIPELINE {
+            let .Some(block) = c.fetch.retry.pop() else { break }
+            let _ = c.fetch.pending.push(block)
+            c.fetch.tx.push_bytes(wire.encode(.Request(block)))
+        }
+    }
+    while c.fetch.pending.len() < PIPELINE && c.fetch.requested < total {
+        let length = std.num.min(wire.MAX_BLOCK.to_u64(), total - c.fetch.requested)
+        let block = wire.Block { index: index.to_u32(), begin: c.fetch.requested.to_u32(), length: length.to_u32() }
+        if !c.fetch.pending.push(block) { return }
+        c.fetch.tx.push_bytes(wire.encode(.Request(block)))
+        c.fetch.requested += length
+    }
+}
+
+priv fn receive_piece(mut c: ChannelState, mut job: Job, mut pool: Pool, block: wire.Block,
+    payload: [u8], now: u64) fails { std.sys.IoError } {
+    let index = block.index.to_u64()
+    if job.state != .Downloading || c.fetch.index != .Some(index) || unsent(c.fetch, block) ||
+        !c.fetch.pending.cancel(block) {
+        if c.fetch.retired.cancel(block) { return }
+        fail protocol_error()
+    }
+    c.fetch.bytes.copy_from_slice(block.begin.to_u64(), payload, 0, payload.len())
+    c.fetch.received += payload.len()
+    c.fetch.progress = now
+    c.rates.downloaded += payload.len()
+    job.rates.downloaded += payload.len()
+    let required = if c.v2 { job.meta.payload_size(index) } else { c.fetch.bytes.len() }
+    if c.fetch.received != required { return }
+    queue_write(mut c, job, mut pool, index)?
+}

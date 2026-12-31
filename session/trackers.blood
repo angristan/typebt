@@ -1,0 +1,277 @@
+namespace session
+
+priv fn counters(j: Job, port: u16, event: torrent.Event) -> torrent.Announce {
+    torrent.Announce {
+        info_hash: j.meta.info_hash, peer_id: j.peer_id, port, event,
+        uploaded: j.rates.uploaded, downloaded: j.rates.downloaded,
+        left: j.meta.total - j.verified_bytes
+    }
+}
+
+priv fn tracker_at(m: torrent.Meta, index: u64) -> Tracker fails { std.sys.IoError } {
+    let n = index
+    for tier in m.tiers {
+        if n < tier.len() { return parse_tracker(tier[n])? }
+        n -= tier.len()
+    }
+    fail std.sys.io(.Invalid, "no tracker")
+}
+
+priv fn drop_job_peers(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Poll } {
+    let i = e.peers.len()
+    while i > 0 {
+        i -= 1
+        if e.peers[i].job == .Some(index) { disconnect(mut e, i) }
+    }
+}
+
+// Each tracker socket participates in the same poll loop as peers and local
+// controls. A deadline expiring costs a single event, never a blocking wait.
+priv const TRACKER_BASE: u64 = 1 << 62
+priv const TRACKER_LIMIT: u64 = 16
+
+priv fn launch(mut e: Engine, index: u64, slot: u64, event: torrent.Event, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+    let tracker = tracker_at(e.jobs[index].meta, slot)?
+    let request = counters(e.jobs[index], e.bind.port(), event)
+    let token = TRACKER_BASE | e.next_token
+    e.next_token += 1
+    let x = open_exchange(tracker, move request, e.jobs[index].generation, slot, token, now)?
+    errdefer close_exchange(move x)
+    let interest = if tracker.protocol == .Http { std.sys.Interest.of(.Writable) } else { interests(false) }
+    std.sys.Poll.register_fd(mut e.poll, x.fd.borrow(), std.sys.Token { raw: token }, interest)?
+    e.exchanges.push_linear(move x)
+    if event != .Stopped {
+        e.jobs[index].next_announce = std.u64.MAX
+        e.jobs[index].tracker_status = "Announcing"
+    }
+}
+
+priv fn tracker_failed(mut e: Engine, i: u64, slot: u64, event: torrent.Event, now: u64, refused: bool)
+    needs { std.sys.Net, std.sys.Poll } {
+    e.jobs[i].tracker_failure += 1
+    if event == .Stopped {
+        e.next_tracker = 0
+        return
+    }
+    if event == .Started || refused { e.jobs[i].completion_pending = false }
+    if refused {
+        // A timeout can be transient. An explicit denial invalidates any
+        // earlier authorization, including with a single configured tracker.
+        e.jobs[i].authorized = false
+        e.jobs[i].last_tracker = .None
+        if e.jobs[i].meta.private_torrent { drop_job_peers(mut e, i) }
+    }
+    let count = e.jobs[i].meta.tracker_count()
+    if (event == .Completed && !refused) || count == 0 {
+        e.jobs[i].tracker_status = "Tracker did not confirm the event"
+        e.jobs[i].next_announce = now + 60 * SECOND
+        return
+    }
+    e.jobs[i].tracker_index = (slot + 1) % count
+    e.jobs[i].tracker_attempts += 1
+    if !refused && e.jobs[i].meta.private_torrent && count > 1 {
+        drop_job_peers(mut e, i)
+        e.jobs[i].authorized = false
+    }
+    if e.jobs[i].tracker_attempts >= count {
+        e.jobs[i].tracker_attempts = 0
+        e.jobs[i].next_announce = now + 60 * SECOND
+        e.jobs[i].tracker_status = if refused { "Tracker rejected the announce; retry in 60 seconds" }
+            else { "Tracker unavailable or blocked; retry in 60 seconds" }
+    } else {
+        e.jobs[i].next_announce = now
+        e.next_tracker = 0
+        e.jobs[i].tracker_status = "Trying the next tracker"
+    }
+}
+
+priv fn tracker_result(mut e: Engine, pos: u64, move result: Option<torrent.TrackerReply>, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let x = e.exchanges.swap_remove(pos) catch { std.NotFound {} => return }
+    e.unwatch(x.fd)
+    defer close_exchange(move x)
+    for i in 0..e.jobs.len() {
+        if e.jobs[i].generation != x.generation { continue }
+        let event = x.announce.event
+        let .Some(reply) = move result else {
+            tracker_failed(mut e, i, x.slot, event, now, x.refused)
+            return
+        }
+        e.jobs[i].tracker_success += 1
+        if event == .Stopped {
+            e.next_tracker = 0
+            return
+        }
+        e.jobs[i].last_tracker = .Some(x.slot)
+        e.jobs[i].tracker_index = x.slot
+        e.jobs[i].tracker_attempts = 0
+        e.jobs[i].tracker_status = "Announced · ${reply.peers.len()} peers returned"
+        e.jobs[i].authorized = true
+        e.jobs[i].next_announce = now + std.num.clamp(reply.interval, 15, 86400) * SECOND
+        if e.jobs[i].completion_pending {
+            e.jobs[i].next_announce = 0
+            e.next_tracker = 0
+        }
+        if !e.shutting_down && event != .Completed && e.jobs[i].active() {
+            for addr in reply.peers {
+                if !allowed_peer(addr) || addr == e.bind { continue }
+                if (try dial(mut e, i, addr, now)).is_err() { e.dropped += 1 }
+            }
+        }
+        return
+    }
+    if result.is_some() { e.removed.announces += 1 } else { e.removed.tracker_errors += 1 }
+}
+
+priv fn dispatch_tracker(mut e: Engine, event: std.sys.PollEvent, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    for i in 0..e.exchanges.len() {
+        if e.exchanges[i].token != event.token.raw { continue }
+        let reply = advance_exchange(mut e.exchanges[i], mut e.poll, event) catch {
+            torrent.TrackerRefusal {} => {
+                e.exchanges[i].refused = true
+                tracker_result(mut e, i, .None, now)
+                return
+            }
+            std.sys.IoError { .. } => {
+                tracker_result(mut e, i, .None, now)
+                return
+            }
+        }
+        if reply.is_some() { tracker_result(mut e, i, move reply, now) }
+        return
+    }
+}
+
+priv fn cancel_tracker(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Poll } {
+    let i = e.exchanges.len()
+    while i > 0 {
+        i -= 1
+        if e.exchanges[i].generation == e.jobs[index].generation && e.exchanges[i].announce.event != .Stopped {
+            let x = e.exchanges.swap_remove(i) catch { std.NotFound {} => continue }
+            e.unwatch(x.fd)
+            close_exchange(move x)
+        }
+    }
+}
+
+pub fn Engine.stop_tracking(mut e: Engine, i: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if i >= e.jobs.len() || !e.jobs[i].tracking { return }
+    cancel_tracker(mut e, i)
+    e.jobs[i].authorized = false
+    e.jobs[i].completion_pending = false
+    e.jobs[i].next_announce = 0
+    e.jobs[i].tracker_attempts = 0
+    e.jobs[i].tracker_status = "Discovery stopped"
+    let .Some(slot) = e.jobs[i].last_tracker else { return }
+    e.jobs[i].last_tracker = .None
+    if e.exchanges.len() >= TRACKER_LIMIT || (try launch(mut e, i, slot, .Stopped, std.sys.Clock.now())).is_err() {
+        e.jobs[i].tracker_failure += 1
+        e.jobs[i].tracker_status = "Stop announce failed"
+    }
+}
+
+pub fn Engine.completed(mut e: Engine, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    if i >= e.jobs.len() || !e.jobs[i].tracking { return }
+    // A configured peer can finish before the first tracker answers. Keep
+    // this event until that exchange is resolved. A recovered full stage
+    // which never announced as incomplete has no completion to send.
+    if e.jobs[i].last_tracker.is_none() {
+        for x in e.exchanges {
+            if x.generation == e.jobs[i].generation && x.announce.event == .Started && x.announce.left != 0 {
+                e.jobs[i].completion_pending = true
+                return
+            }
+        }
+        return
+    }
+    cancel_tracker(mut e, i)
+    e.jobs[i].completion_pending = true
+    e.jobs[i].next_announce = 0
+    e.next_tracker = 0
+}
+
+pub fn Engine.wake_trackers(mut e: Engine) { e.next_tracker = 0 }
+
+priv fn schedule_trackers(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let end = e.exchanges.len()
+    while end > 0 {
+        end -= 1
+        if e.exchanges[end].deadline <= now {
+            e.tracker_timeouts += 1
+            tracker_result(mut e, end, .None, now)
+        }
+    }
+    if now < e.next_tracker || e.shutting_down || e.exchanges.len() >= TRACKER_LIMIT { return }
+    e.next_tracker = now + SECOND
+    let budget: u64 = 8
+    for _ in 0..e.jobs.len() {
+        let i = e.tracker_cursor % e.jobs.len()
+        e.tracker_cursor = i + 1
+        if !e.jobs[i].tracking || e.jobs[i].next_announce > now { continue }
+        let completed = e.jobs[i].completion_pending && e.jobs[i].last_tracker.is_some()
+        if !completed && (!(e.jobs[i].state == .Downloading || e.jobs[i].state == .Seeding) ||
+            e.jobs[i].ready_to_publish()) { continue }
+        // A quick pause/resume must not let a late stop erase the new start.
+        let stopping = for x in e.exchanges {
+            if x.generation == e.jobs[i].generation && x.announce.event == .Stopped { break true }
+        } else { false }
+        if stopping { continue }
+        let slot = if completed { e.jobs[i].last_tracker ?? e.jobs[i].tracker_index } else { e.jobs[i].tracker_index }
+        let event = if completed { torrent.Event.Completed }
+            else if e.jobs[i].authorized && e.jobs[i].last_tracker == .Some(slot) { torrent.Event.Regular }
+            else { torrent.Event.Started }
+        if completed { e.jobs[i].completion_pending = false }
+        if (try launch(mut e, i, slot, event, now)).is_err() { tracker_failed(mut e, i, slot, event, now, false) }
+        budget -= 1
+        if budget == 0 || e.exchanges.len() == TRACKER_LIMIT {
+            e.next_tracker = 0
+            return
+        }
+    }
+}
+
+/// Limit shutdown work across the whole session, including unresponsive
+/// trackers. Do not start new peer connections or accept new work while draining.
+pub fn Engine.drain(mut e: Engine, timeout_ns: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs }
+    fails { std.sys.IoError } {
+    e.shutting_down = true
+    std.sys.Poll.deregister_fd(mut e.poll, e.listener.borrow())?
+    let pos = e.exchanges.len()
+    while pos > 0 {
+        pos -= 1
+        if e.exchanges[pos].announce.event == .Stopped { continue }
+        let x = e.exchanges.swap_remove(pos) catch { std.NotFound {} => continue }
+        e.unwatch(x.fd)
+        close_exchange(move x)
+    }
+    let started = std.sys.Clock.now()
+    let deadline = started + timeout_ns
+    finish_peers(mut e, .None, started)
+    let index: u64 = 0
+    while index < e.jobs.len() || !e.exchanges.is_empty() || !e.peers.is_empty() {
+        let now = std.sys.Clock.now()
+        if now >= deadline { return }
+        while index < e.jobs.len() && e.exchanges.len() < TRACKER_LIMIT {
+            e.stop_tracking(index)
+            index += 1
+        }
+        if !e.exchanges.is_empty() || !e.peers.is_empty() { e.tick(std.num.min(100_000_000, deadline - now))? }
+    }
+}
+
+pub fn Engine.wait_completion(mut e: Engine)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs }
+    fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + TRACKER_TIMEOUT
+    while std.sys.Clock.now() < deadline {
+        let pending = for j in e.jobs {
+            if j.completion_pending { break true }
+        } else { false }
+        if e.exchanges.is_empty() && !pending { return }
+        e.tick(50_000_000)?
+    }
+}

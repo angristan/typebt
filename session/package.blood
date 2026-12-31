@@ -1,0 +1,9 @@
+Package {
+    name: "session"
+    caps: [.Fs, .Clock, .Net, .Random, .Scheduler]
+    deps: [
+        Dep { name: "storage", source: .Path { path: "../storage" }, caps: [.Fs], allow_ffi: true }
+        Dep { name: "torrent", source: .Path { path: "../torrent" }, caps: [] }
+        Dep { name: "wire", source: .Path { path: "../torrent/wire" }, caps: [] }
+    ]
+}

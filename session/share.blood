@@ -1,0 +1,123 @@
+namespace session
+
+priv struct Extensions {
+    enabled: bool = false
+    remote: torrent.ExtensionHandshake = torrent.ExtensionHandshake {}
+    unsent: PendingExtension = .None
+    queue: Vec<u64> = []
+    sent: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum PendingExtension { None, Metadata }
+
+// Variable extension IDs apply to the next frame that has not started
+// transmission. These frames always start at tx[0]; a later control frame
+// can follow them by the time the peer disables or renumbers a method.
+priv fn start_extension(mut c: ChannelState, kind: PendingExtension, payload: [u8]) fails { std.sys.IoError } {
+    if !c.tx.is_empty() || c.sent != 0 { fail protocol_error() }
+    c.ext.unsent = kind
+    extension_frame(mut c.tx, payload)
+}
+
+priv fn apply_extension(mut c: ChannelState, delta: torrent.ExtensionHandshake) fails { std.sys.IoError } {
+    c.ext.remote.apply(delta) catch { _ => fail protocol_error() }
+    if c.ext.remote.ut_metadata == .Some(0) { c.ext.queue.clear() }
+    let id = match c.ext.unsent {
+        .None => return
+        .Metadata => c.ext.remote.ut_metadata ?? 0
+    }
+    if id == 0 {
+        c.tx.consume(4 + std.bytes.load_u32_be(c.tx, 0).to_u64())
+        c.ext.unsent = .None
+    } else {
+        let marker = c.tx.slice_mut(5, 6)
+        marker[0] = id
+    }
+}
+
+priv fn extension_progress(mut e: Extensions, count: u64) {
+    if count > 0 { e.unsent = .None }
+}
+
+priv fn can_share(j: Job) -> bool {
+    j.state == .Seeding && !j.metadata_path.is_empty() && j.meta.metadata_block(0).is_some()
+}
+
+priv fn peer_hello(j: Job, key: [u8; 20]) -> std.bytes.Bytes {
+    let tx = wire.handshake(key, j.peer_id)
+    let flags = tx.slice_mut(27, 28)
+    flags[0] = wire.FAST_BIT
+    if j.meta.format == .Hybrid && key == j.meta.info_hash {
+        flags[0] = flags[0] | 16
+    }
+    if can_share(j) {
+        let extensions = tx.slice_mut(25, 26)
+        extensions[0] = 16
+    }
+    tx
+}
+
+priv fn negotiate(mut c: ChannelState, j: Job, reserved: u8) fails { std.sys.IoError } {
+    if (reserved & 16) == 0 || !can_share(j) { return }
+    let local = torrent.ExtensionHandshake {
+        ut_metadata: .Some(MAGNET_ID), metadata_size: .Some(j.meta.info_end - j.meta.info_start),
+        reqq: .Some(32)
+    }
+    let payload = torrent.extension_handshake(local) catch { _ => fail protocol_error() }
+    extension_frame(mut c.tx, payload)
+    c.ext.enabled = true
+}
+
+// BEP 10 updates are deltas. A disabled method drops unsent requests, and
+// a changed mapping applies to future replies, including those in the queue.
+priv fn on_extension(mut c: ChannelState, j: Job, body: [u8]) -> bool fails { std.sys.IoError } {
+    if !c.ext.enabled { return true }
+    if body.is_empty() { fail protocol_error() }
+    if body[0] == 0 {
+        let hello = torrent.parse_extension_handshake(body) catch { _ => fail protocol_error() }
+        apply_extension(mut c, hello)?
+        return true
+    }
+    if body[0] != MAGNET_ID { return true }
+    if (c.ext.remote.ut_metadata ?? 0) == 0 || !can_share(j) { return true }
+    let size = j.meta.info_end - j.meta.info_start
+    let packet = torrent.parse_metadata_payload(body, MAGNET_ID, size) catch { _ => fail protocol_error() }
+    if packet.message is .Unknown { return true }
+    if !(packet.message is .Request) { fail protocol_error() }
+    if c.ext.queue.len() >= 8 { return false }
+    c.ext.queue.push(packet.piece)
+    true
+}
+
+priv fn read_metadata_block(mut j: Job, piece: u64) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(block) = j.meta.metadata_block(piece) else { fail protocol_error() }
+    let fd = std.sys.Fs.open(j.metadata_path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.kind != .File || st.len < j.meta.info_end || st.len > torrent.META_LIMIT { fail protocol_error() }
+    let bytes = std.sys.Fs.read_exact_at(fd, block.offset, block.length)?
+    j.metadata_read_bytes += bytes.len()
+    if !std.bytes.eq(std.crypto.sha256(bytes), block.digest) { fail protocol_error() }
+    bytes
+}
+
+/// One metadata reply per service pass. No metainfo buffer is retained
+/// after transmission. A changed or unavailable source produces a reject.
+priv fn share_block(mut c: ChannelState, mut j: Job)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if c.ext.queue.is_empty() || !can_share(j) { return }
+    let piece = c.ext.queue.remove(0) catch { std.NotFound {} => fail protocol_error() }
+    let size = j.meta.info_end - j.meta.info_start
+    let limit = 16 + 2 * ((size - 1) / torrent.METADATA_BLOCK + 1)
+    let message = if c.ext.sent >= limit || j.meta.metadata_block(piece).is_none() { torrent.MetadataMessage.Reject } else {
+        c.ext.sent += 1
+        match move (try read_metadata_block(mut j, piece)) {
+            .Ok(bytes) => torrent.MetadataMessage.Data(move bytes)
+            .Err(_) => torrent.MetadataMessage.Reject
+        }
+    }
+    let payload = torrent.metadata_payload(c.ext.remote.ut_metadata ?? 0, size, piece, message) catch { _ => fail protocol_error() }
+    start_extension(mut c, .Metadata, payload)?
+}

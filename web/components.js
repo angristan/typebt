@@ -1,0 +1,281 @@
+function setTheme(isDark){
+  document.documentElement.dataset.theme=isDark?'dark':'light';
+  $('#theme').innerHTML=icon(isDark?'sun':'moon');
+  const label=isDark?'Switch to light mode':'Switch to dark mode';
+  $('#theme').setAttribute('aria-label',label);
+  $('#theme').title=label;
+}
+function renderFilters(){
+  const item=(id,title,symbol)=>{
+    const total=observed===null?'—':count(data.filter(t=>onFilter(t,id)).length);
+    return `<button data-filter="${id}"${filter===id?' aria-current="true"':''}>${icon(symbol,17)}<span>${title}</span><span class="count">${total}</span></button>`;
+  };
+  update($('#filters'),Object.entries(views).map(([k,[label,glyph]])=>item(k,k==='issue'?'Needs attention':label,glyph)).join(''));
+}
+// Patch matching nodes in place so polls don't interrupt keyboard, pointer,
+// text selection, native scroll positions or a scrub in progress.
+function update(element,html){
+  const next=element.cloneNode(false);
+  next.innerHTML=html;
+  function patch(parent,source){
+    for(let i=0;i<source.childNodes.length;i++){
+      const child=parent.childNodes[i],fresh=source.childNodes[i];
+      if(!child){parent.append(fresh.cloneNode(true));continue}
+      if(child.isEqualNode(fresh))continue;
+      if(child.nodeName!==fresh.nodeName){child.replaceWith(fresh.cloneNode(true));continue}
+      if(child.nodeType===Node.TEXT_NODE){child.data=fresh.data;continue}
+      for(const attr of child.getAttributeNames())if(!fresh.hasAttribute(attr))child.removeAttribute(attr);
+      for(const attr of fresh.attributes)
+        if(child.getAttribute(attr.name)!==attr.value)child.setAttribute(attr.name,attr.value);
+      patch(child,fresh);
+    }
+    while(parent.childNodes.length>source.childNodes.length)parent.lastChild.remove();
+  }
+  patch(element,next);
+}
+function renderRates(){
+  const points=samples(null);
+  const peak=Math.max(1,...points.flatMap(p=>p?[p.up,p.down]:[]))*1.12;
+  const shape=(key,sign)=>{
+    let path='',line='';
+    points.forEach((point,i)=>{
+      if(!point)return;
+      const x=3*i,y=(32+sign*point[key]/peak*30).toFixed(2);
+      line+=`${points[i-1]?'L':'M'}${x} ${y}h1`;
+      path+=`M${x} 32V${y}h3V32Z`;
+    });
+    return `<g class="${key}"><path d="${path}" fill="currentColor" fill-opacity=".09"/><path d="${line}" fill="none" stroke="currentColor" stroke-width="1.5" vector-effect="non-scaling-stroke"/></g>`;
+  };
+  const total=(key,label)=>`<div class="rate-line"><span class="${key}">${icon(key,15)}</span>${label}<b>${observed===null?'—':rate(points.at(-1)[key])}</b></div>`;
+  update($('#rates'),`<div class="rate-key">All transfers<span title="Seconds observed in the last minute">${points.filter(Boolean).length}/60 s</span></div>
+    <svg class="overview" width="100%" height="64" viewBox="0 0 180 64" preserveAspectRatio="none" role="img" aria-label="Session rates over 60 seconds. Upload above, download below. Shared peak scale."><path d="M0 32H180" stroke="currentColor" opacity=".25"/>${shape('up',-1)}${shape('down',1)}</svg>
+    ${total('up','Up')}${total('down','Down')}
+    <button id="storage" ${observed===null?'disabled':''} aria-label="Storage activity for all transfers" aria-haspopup="dialog">Storage activity ${icon('chevron',14)}</button>`);
+  $('#storage').onclick=storageSummary;
+}
+const statusCell=t=>`<span class="status ${state(t)}">${icon(statusInfo(t)[1],15)}${statusInfo(t)[0]}</span>`;
+const entryIcon=t=>icon(t.kind||'disc',16);
+function meter(t) {
+  return `<span class="meter ${state(t)}" aria-hidden="true"><i style="width:${t.progress}%"></i></span>`;
+}
+function speed(t,key){
+  const v=t[key];
+  return `<span class="${v?key:'inactive'}">${v?rate(v):running(t)?'0 B/s':'—'}</span>`;
+}
+function renderHeaders(){
+  update($('#cols'),columns.map(([key,label])=>`<th scope="col" class="c-${key}"${key===sortKey?` aria-sort="${dir===1?'ascending':'descending'}"`:''}><button data-sort="${key}" aria-label="Sort by ${label}">${label}${key===sortKey?icon(dir===1?'up':'down',12):['up','down','title'].includes(key)?icon('sort',14):''}</button></th>`).join(''));
+}
+const port=$('#scroller');
+const rowHeight=()=>narrow.matches?74:42;
+const rowTarget=(id=selected)=>$(narrow.matches?`#records [data-row="${id}"]`:`#rows [data-row="${id}"] button`);
+let firstRendered=0,endRendered=0;
+let renderedNarrow=narrow.matches;
+let topRecord=null;
+function rememberPosition(){
+  if(!port.clientHeight || renderedNarrow!==narrow.matches)return;
+  const at=port.scrollTop/rowHeight();
+  topRecord={id:shown[Math.floor(at)]?.id,fraction:at%1};
+}
+function restorePosition(record){
+  if(!record || !port.clientHeight)return;
+  const index=shown.findIndex(t=>t.id===record.id);
+  if(index<0)return;
+  port.scrollTop=Math.round((index+record.fraction)*rowHeight());
+  renderWindow();
+}
+
+// Render only the current range and a small buffer. A selected transfer stays
+// in the inspector while the operator scrolls through a different part of the list.
+function renderWindow(force=false,reveal=false){
+  const small=narrow.matches;
+  if(!force && small!==renderedNarrow)return;
+  renderedNarrow=small;
+  rememberPosition();
+  const height=rowHeight();
+  const windowSize=Math.ceil(port.clientHeight/height)+1;
+  const index=reveal?shown.findIndex(t=>t.id===selected):-1;
+  const first=reveal?Math.max(0,index-Math.floor(windowSize/2)):Math.max(0,Math.floor(port.scrollTop/height));
+  if(!force && (!port.clientHeight || (
+    (firstRendered===0 || first>=firstRendered+3) &&
+    (endRendered===shown.length || first+windowSize<=endRendered-3)
+  )))return;
+  const start=Math.min(Math.max(0,shown.length-windowSize-12),Math.max(0,first-10));
+  const end=Math.min(shown.length,start+windowSize+20);
+  firstRendered=start;endRendered=end;
+  const items=shown.slice(start,end);
+  const old=port.querySelector('[data-row]:focus-within')?.dataset.row;
+  const current=items.some(t=>t.id===selected)?selected:shown[Math.min(first,shown.length-1)]?.id;
+  const before=height*start,after=height*(shown.length-end);
+  if(small){
+    const records=$('#records');
+    records.style.paddingBlock=`${before}px ${after}px`;
+    update(records,items.map((t,i)=>`<div role="listitem" aria-posinset="${start+i+1}" aria-setsize="${shown.length}">
+      <button class="record" tabindex="${current===t.id?0:-1}" data-row="${t.id}" aria-controls="inspector">
+      <strong>${esc(t.title)}</strong><span>${state(t)==='get'?`<span class="status get">${icon('down',15)}<span class="sr">Downloading </span>${rate(t.down)}</span>`:statusCell(t)}<span>${progress(t)}</span><span class="rec-rate">${mobileRate(t)}</span></span>${icon('chevron',16)}
+      </button></div>`).join(''));
+  }else{
+    const pressed=t=>t.id===selected&&expanded;
+    const space=px=>px?`<tr class="spacer" aria-hidden="true"><td style="height:${px}px"></td></tr>`:'';
+    $('.transfers').setAttribute('aria-rowcount',shown.length+1);
+    update($('#rows'),space(before)+items.map((t,i)=>`<tr data-row="${t.id}" aria-rowindex="${start+i+2}" class="${pressed(t)?'selected':''}">
+      <td class="c-title"><button title="${esc(t.title)}" aria-pressed="${pressed(t)}" aria-controls="inspector" tabindex="${current===t.id?0:-1}">${entryIcon(t)}<span>${esc(t.title)}</span></button></td>
+      <td class="c-size" title="${count(t.size)} bytes">${bytes(t.size)}</td><td class="c-progress"><div>${meter(t)}<span>${progress(t)}</span></div></td>
+      <td class="c-state">${statusCell(t)}</td><td class="c-peers">${t.peers}</td>
+      <td class="c-down">${speed(t,'down')}</td><td class="c-up">${speed(t,'up')}</td><td class="c-ratio" title="Uploaded / downloaded: ${ratio(t)}">${ratio(t)}</td>
+    </tr>`).join('')+space(after));
+  }
+  if(reveal){
+    port.scrollTop=first*height;
+    rememberPosition();
+  }
+  if(old) (rowTarget(old)||rowTarget(current))?.focus({preventScroll:true});
+}
+function renderLibrary(reveal=false){
+  const key=document.activeElement.dataset?.sort;
+  shown=visible();
+  if(!selectedItem())selected=shown[0]?.id??null;
+  const title=filter==='all'?'Transfers':filter==='issue'?'Needs attention':views[filter]?.[0]??filter;
+  $('#scope').textContent=title;
+  $('#scope').title=title;
+  const matches=observed===null?'':count(shown.length);
+  if($('#matches').textContent!==matches)$('#matches').textContent=matches;
+  $('#q').placeholder=filter==='all'?'Search transfers':`Search ${title.toLowerCase()}`;
+  $('#q').setAttribute('aria-label',`Search ${title.toLowerCase()} by name`);
+  renderHeaders();
+  if(key) $(`[data-sort="${key}"]`).focus({preventScroll:true});
+  $('#empty').hidden=!!shown.length;
+  const empty=!data.length;
+  $('#empty strong').textContent=empty?(observed===null?'Local session':'No transfers yet'):'No matching transfers';
+  $('#clear').hidden=empty;
+  $('#empty-copy').textContent=empty?(observed===null?'Connect to the local daemon to see transfers.':readOnly?'An operator can add a torrent from the local daemon.':'Add a torrent using paths on the local daemon.'):$('#q').value.trim()?'Try another name or clear the search and filters.':'There are no transfers in this view.';
+  document.body.classList.toggle('empty',!shown.length);
+  renderWindow(true,reveal);
+}
+port.addEventListener('scroll',()=>renderWindow(),{passive:true});
+new ResizeObserver(()=>renderWindow()).observe(port);
+function mobileRate(t){
+  const active=running(t)||t.up>0;
+  return `<span class="${active&&t.up?'up':'inactive'}">${icon('up',14)}<span class="sr">Upload </span>${active?rate(t.up||0):'—'}</span>`;
+}
+function reasonBody(t){
+  const [title,action,target]=explain(t);
+  return `<div class="finding"><h3>${title}</h3>
+    <p>${esc(t.reason)||`${count(t.verified_pieces)} of ${count(t.pieces)} pieces verified.`}</p>
+    <button class="link with-icon" data-jump="${target}">${action}${icon('right',15)}</button></div>`;
+}
+function filesBody(t){
+  const offset=filePage?.offset??0;
+  const files=filePage?filePage.files:t.files;
+  const size=128;
+  const end=Math.min(offset+size,t.file_count);
+  const step=(title,index,disabled=false)=>`<button class="control" data-offset="${index}" ${disabled||!online?'disabled':''}>${title}</button>`;
+  return `<div class="files">
+    <div class="piece-meta"><b>${count(t.verified_pieces)} of ${count(t.pieces)} pieces verified</b>
+      <span>${bytes(t.verified_bytes)} of ${bytes(t.size)} · ${progress(t)}</span></div>
+    ${meter(t)}
+    ${t.file_count>size?`<div class="file-nav"><span role="status">Files ${count(offset+1)}–${count(end)} of ${count(t.file_count)}</span>
+      ${step('Previous',Math.max(0,offset-size),!offset)}
+      ${step('Next',end,end>=t.file_count)}</div>`:''}
+    ${filePage?.error?`<p role="alert">${esc(filePage.error)} ${step('Retry',offset)}</p>`:
+      !files?'<p role="status">Loading files…</p>':
+      !files.length&&t.file_count?'<p>Reconnect to load files.</p>':
+      !files.length?'<p>No files reported.</p>':
+      `<ul class="file-rows">${files.map(f=>`<li><span><bdi>${esc(f.path)}</bdi>
+        <small>${f.padding?'Padding · ':''}Offset ${count(f.offset)} B</small></span>
+        <span title="${f.length} bytes">${bytes(f.length)}</span></li>`).join('')}</ul>`}
+  </div>`;
+}
+function peerTransport(p){
+  const name={tcp:'TCP',utp:'µTP'}[p.transport];
+  const version=p.protocol;
+  if(!name)return version||'—';
+  return version?`${name} · ${version}`:name;
+}
+function peerTiming(p){
+  if(p.transport!=='utp')return '';
+  const parts=[];
+  if(p.utp_rtt_us)parts.push(`${p.utp_rtt_us<1000?p.utp_rtt_us+' µs':(p.utp_rtt_us/1000).toFixed(1)+' ms'} RTT`);
+  if(p.retransmissions!=null)parts.push(`${count(p.retransmissions)} ${p.retransmissions===1?'retry':'retries'}`);
+  return parts.join(' · ');
+}
+function peersBody(t){
+  const peers=t.peer_list;
+  if(!peers.length)return `<div class="blank"><h3>${t.peers?'No peer details':'No connected peers'}</h3><p>${esc(t.reason)}</p></div>`;
+  const headers=['Peer','Transport','Interested','Slot','Pending','Download','Upload'];
+  const windowText=p=>p.transport==='utp'&&p.utp_window?`Congestion window: ${bytes(p.utp_window)}`:'';
+  return `<table class="subtable"><caption class="sr">Connected peers</caption><thead><tr>${headers.map(h=>`<th scope="col">${h}</th>`).join('')}</tr></thead><tbody>${peers.map(p=>`<tr>
+    <td><bdi>${esc(p.address)}</bdi><small>${p.direction}</small></td>
+    <td title="${windowText(p)}">${peerTransport(p)}<small>${peerTiming(p)}</small></td>
+    <td>${p.interested?'Yes':'No'}</td><td>${p.unchoked?'Open':'Closed'}</td><td>${count(p.pending)}</td>
+    <td>${rate(p.down_rate)}<small>${bytes(p.downloaded)} total</small></td>
+    <td>${rate(p.up_rate)}<small>${bytes(p.uploaded)} total</small></td></tr>`).join('')}</tbody></table>
+    <div class="peer-list">${peers.map(p=>`<div>
+      <bdi>${esc(p.address)}</bdi> · ${p.direction}<br>${peerTransport(p)}${peerTiming(p)?` · ${peerTiming(p)}`:''}
+      ${windowText(p)?`<br>${windowText(p)}`:''}
+      <br>${p.interested?'Interested':'Not interested'} · Slot ${p.unchoked?'open':'closed'} · ${count(p.pending)} pending
+      <br>↓ ${rate(p.down_rate)} · ${bytes(p.downloaded)} downloaded
+      <br>↑ ${rate(p.up_rate)} · ${bytes(p.uploaded)} uploaded</div>`).join('')}</div>`;
+}
+function trackersBody(t){
+  return `<div class="tracker"><div><h3>Tracker status</h3><p>${esc(t.tracker_status)||'No status reported.'}</p></div>
+    <dl><dt>Trackers</dt><dd>${t.tracker_count}</dd><dt>Private torrent</dt><dd>${t.private_torrent?'Yes':'No'}</dd>
+    <dt>Successes / failures</dt><dd>${count(t.tracker_success)} / ${count(t.tracker_failure)}</dd><dt>Listen port</dt><dd>${t.listen_port||'—'}</dd><dt>Connected peers</dt><dd>${t.peers}</dd></dl></div>`;
+}
+function activityChart(t){
+  const points=samples(t.id);
+  const coverage=points.filter(Boolean).length;
+  const tracks=[
+    ['peers','Connected',v=>v],['want','Interested',v=>v],
+    ['down','Download',rate],['up','Upload',rate]
+  ];
+  const row=([key,label,fmt])=>{
+    const values=points.map(p=>p?.[key]);
+    const peak=Math.max(...points.map(p=>p?.[key==='want'?'peers':key]??0));
+    const bars=values.map((v,i)=>{
+      if(v===undefined)return '';
+      const h=peak?Math.max(v?2:1,Math.round(v/peak*25)):1;
+      const gap=key==='peers'||key==='want'||narrow.matches?0:1.6;
+      return `<rect class="${v?'':'zero'}" x="${i*10+gap/2}" y="${26-h}" width="${10-gap}" height="${h}"/>`;
+    }).join('');
+    return `<span class="track-key" title="Scale: 0 to ${fmt(peak)}">${label}</span>
+      <svg class="track ${key}" viewBox="0 0 600 26" preserveAspectRatio="none" shape-rendering="crispEdges" aria-hidden="true">${bars}</svg>
+      <output aria-live="off" data-read="${key}">${fmt(points.at(-1)[key])}</output>`;
+  };
+  return `<div class="trace">
+    <div class="trace-head"><b>Peer activity</b><span>↑ Peak ${rate(Math.max(...points.map(p=>p?.up??0)))}<span class="sep"> · </span><span id="age" title="Seconds observed in the last minute">${coverage}/60 s</span></span></div>
+    <div class="lanes">
+      ${tracks.map(row).join('')}
+      <div class="cursor-area">
+        <div class="cursor"></div>
+        <input type="range" min="0" max="59" value="59" aria-label="Inspect a second of transfer activity" aria-valuetext="Latest observation" id="scrub">
+      </div>
+      <div class="axis"><span>−60s</span><span>−45s</span><span>−30s</span><span>−15s</span><span>${online?'Now':'Last'}</span></div>
+    </div>
+  </div>`;
+}
+function bindHistory(t){
+  const range=$('#scrub');
+  if(!range)return;
+  const points=samples(t.id);
+  function seek(i){
+    const p=points[i];
+    range.value=i;
+    const age=i===59?'Latest observation':`${59-i} s ago`;
+    $('#age').textContent=!p?'No data':i===59?`${points.filter(Boolean).length}/60 s`:age;
+    $('.cursor').style.left=((i+.5)/60*100)+'%';
+    for(const output of $$('[data-read]')){
+      const key=output.dataset.read;
+      output.textContent=!p?'—':['up','down'].includes(key)?rate(p[key]):p[key];
+    }
+    range.setAttribute('aria-valuetext',!p?`${age}, no observation`:`${age}, ${p.peers} connected, ${p.want} interested, ${rate(p.down)} download, ${rate(p.up)} upload`);
+  }
+  const pointer=e=>{
+    const r=range.getBoundingClientRect();
+    seek(Math.max(0,Math.min(59,Math.floor((e.clientX-r.left)*60/r.width))));
+  };
+  range.oninput=()=>seek(+range.value);
+  range.onpointermove=e=>{if(e.pointerType==='mouse' && !e.buttons)pointer(e)};
+  range.onpointerleave=()=>{if(document.activeElement!==range)seek(59)};
+  range.onblur=()=>seek(59);
+  seek(+range.value);
+}

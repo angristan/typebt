@@ -1,0 +1,74 @@
+namespace session
+
+// Once the full response has arrived, the engine owns the write. A TCP
+// close must not discard a valid final piece. Keep the reservation until
+// the commit finishes, or until a pause/removal cancels the entire job.
+priv struct Commit {
+    id: str
+    key: u64
+    size: u64
+    token: u64
+    cursor: storage.PieceWrite
+}
+
+priv fn queue_write(mut c: ChannelState, j: Job, mut pool: Pool, index: u64) fails { std.sys.IoError } {
+    let size = c.fetch.bytes.len()
+    let bytes = std.mem.replace(mut c.fetch.bytes, std.bytes.Bytes.new())
+    let .Some(cursor) = storage.PieceWrite.begin(j.meta, index, move bytes) else {
+        fail protocol_error()
+    }
+    pool.writes.push(Commit {
+        id: j.id.clone(), key: cache_key(j, index), size, token: c.token, cursor: move cursor
+    })
+    c.fetch.index = .None
+    c.fetch.writing = true
+    c.fetch.requested = 0
+    c.fetch.received = 0
+}
+
+priv fn advance_write(mut e: Engine)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if e.pool.writes.is_empty() { return }
+    let pos = e.pool.next_write % e.pool.writes.len()
+    e.pool.next_write = pos + 1
+    let item = e.pool.writes.swap_remove(pos) catch { std.NotFound {} => return }
+    let size = item.size
+    let pending = false
+    defer { if !pending { release_download(mut e.pool, size) } }
+    let .Some(job) = e.find(item.id) else { return }
+    if e.jobs[job].generation != item.key >> 32 || e.jobs[job].state != .Downloading { return }
+    let index = item.key & 0xffffffff
+    let step = item.cursor.advance(e.jobs[job].meta, e.jobs[job].root) catch {
+        std.sys.IoError { kind, .. } => {
+            stop_error(mut e.jobs[job], "Cannot store piece $index: ${kind.message()}")
+            return
+        }
+    }
+    if step == .Pending {
+        pending = true
+        e.pool.writes.push(move item)
+        e.pool.writes.swap(pos, e.pool.writes.len() - 1)
+        return
+    }
+    set_bit(mut e.jobs[job].reserved, index, false)
+    if step == .Committed {
+        set_bit(mut e.jobs[job].bitfield, index, true)
+        e.jobs[job].verified_pieces += 1
+        e.jobs[job].verified_bytes += item.size
+        if e.jobs[job].ready_to_publish() { work_schedule(mut e.work, job) }
+    } else {
+        e.jobs[job].pick_epoch += 1
+        e.jobs[job].hash_failures += 1
+        e.jobs[job].rejected += 1
+        if e.jobs[job].rejected >= 3 { stop_error(mut e.jobs[job], "Three downloaded pieces failed verification") }
+    }
+    for i in 0..e.peers.len() {
+        if e.peers[i].token != item.token { continue }
+        if step == .Rejected {
+            disconnect(mut e, i)
+            return
+        }
+        e.peers[i].data.fetch.writing = false
+        return
+    }
+}

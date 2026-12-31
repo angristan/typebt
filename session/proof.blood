@@ -1,0 +1,41 @@
+namespace session
+
+priv const PROOF_LIMIT: u64 = 4
+
+priv fn proof_request(mut c: ChannelState, j: Job, body: [u8]) -> bool fails { std.sys.IoError } {
+    if !c.v2 { return true }
+    if c.proofs.len() >= PROOF_LIMIT { return false }
+    let plan = j.meta.hash_request(body) catch { _ => fail protocol_error() }
+    c.proofs.push(move plan)
+    true
+}
+
+priv fn proof_wants(c: ChannelState, index: u64) -> bool {
+    if c.proofs.is_empty() { return false }
+    let .Some(span) = c.proofs[0].next() else { return false }
+    span.piece == index
+}
+
+/// Serve at most one leaf span per peer turn. The same verified, bounded
+/// cache supplies proof and payload, including on an otherwise choked peer.
+priv fn serve_proof(mut c: ChannelState, mut job: Job, mut pool: Pool)
+    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    if c.proofs.is_empty() { return }
+    if job.state == .Seeding && c.proofs[0].next() is .Some(span) {
+        let next = load(mut pool, mut job, span.piece, mut c.proof_waiting) catch {
+            err => {
+                stop_error(mut job, "Storage check failed for piece ${span.piece}")
+                fail err
+            }
+        }
+        let .Some(key) = next else { return }
+        let .Some(bytes) = pool.pages.get_view(key) else { fail protocol_error() }
+        if span.begin + span.length > bytes.len() { fail protocol_error() }
+        c.proofs[0].put(bytes.view_range(span.begin, span.begin + span.length))
+        if c.proofs[0].next().is_some() { return }
+    }
+    let plan = c.proofs.remove(0) catch { std.NotFound {} => fail protocol_error() }
+    let response = plan.finish()
+    c.tx.push_u32_be(response.len().to_u32())
+    c.tx.push_bytes(response)
+}

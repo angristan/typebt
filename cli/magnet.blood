@@ -1,0 +1,18 @@
+namespace typebt
+
+priv fn magnet(args: [str]) -> u8
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Usage, std.sys.IoError, torrent.Error } {
+    if args.len() != 4 || args[2] != "--connect" { fail Usage {} }
+    let address = session.endpoint(args[3], false)?
+    let link = if args[1] == "-" {
+        let bytes = std.sys.Stdio.read_all_bytes(32770)?
+        let text = bytes.to_str() catch { _ => fail std.sys.io(.Invalid, "magnet URI encoding") }
+        torrent.parse_magnet(text.trim())?
+    } else {
+        torrent.parse_magnet(args[1])?
+    }
+    let source = session.fetch_magnet(move link, address)?
+    std.sys.Stdio.write_out(source)?
+    0
+}

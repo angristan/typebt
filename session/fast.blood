@@ -1,0 +1,132 @@
+namespace session
+
+// Announce availability before any peer messages, including requests for
+// metadata. A staged v2 file can't serve a leaf proof until publication.
+priv fn advertise(mut c: ChannelState, j: Job, addr: std.sys.SocketAddr,
+    key: [u8; 20], remote: u8) {
+    c.fast = wire.fast_enabled(wire.FAST_BIT, remote)
+    let seed = j.state == .Seeding
+    if c.fast && seed {
+        c.tx.push_bytes(wire.encode_fast(.HaveAll))
+    } else if c.fast && (c.v2 || j.verified_pieces == 0) {
+        c.tx.push_bytes(wire.encode_fast(.HaveNone))
+    } else if c.v2 && !seed {
+        c.tx.push_bytes(wire.bitfield(Vec.filled<u8>(j.bitfield.len(), 0)))
+    } else {
+        c.tx.push_bytes(wire.bitfield(j.bitfield))
+    }
+    if c.fast && seed && addr is .V4 { ip, .. } {
+        c.grants = wire.allowed_fast(ip.octets(), key, j.meta.piece_count(), 10)
+        for index in c.grants {
+            c.tx.push_bytes(wire.encode_fast(.Allowed { index }))
+        }
+    }
+}
+
+priv fn remember_hint(mut hints: Vec<u32>, index: u32) -> bool {
+    if hints.len() >= wire.FAST_SET_LIMIT || hints.contains(index) { return false }
+    hints.push(index)
+    true
+}
+
+priv fn accepts_reject(c: ChannelState) -> bool { c.fast || c.v2 }
+
+// BEP 52 adopts the reject opcode even without BEP 6. The other four
+// messages require bilateral Fast negotiation on every swarm.
+priv fn handle_fast(mut c: ChannelState, mut j: Job, mut pool: Pool,
+    body: [u8], now: u64) fails { std.sys.IoError } {
+    let count = j.meta.piece_count()
+    let enabled = c.fast || (c.v2 && body[0] == 16)
+    let msg = wire.decode_fast(body, count, enabled) catch { _ => fail protocol_error() }
+    let .Some(message) = msg else { fail protocol_error() }
+    match message {
+        .HaveAll | .HaveNone => {
+            if c.seen_message { fail protocol_error() }
+            if j.state == .Downloading && message == .HaveAll {
+                c.fetch.available = full_bitmap(count)
+                c.fetch.search = Search {}
+                pool.repick = true
+            }
+        }
+        .Allowed { index } => {
+            if j.state == .Downloading && remember_hint(mut c.fetch.allowed, index) {
+                pool.repick = true
+            }
+        }
+        .Suggest { index } => {
+            if j.state == .Downloading && remember_hint(mut c.fetch.suggested, index) {
+                pool.repick = true
+            }
+        }
+        .Reject { block } => {
+            rejected_block(mut c.fetch, block, now)?
+            // Respect a peer that retracts a grant under load. Outstanding
+            // replies are still owed; don't keep asking while choked.
+            if c.fetch.choked {
+                c.fetch.allowed.retain { i => i != block.index }
+                explicit_choke(mut c.fetch)?
+            }
+        }
+    }
+}
+
+// BEP 6 and BEP 52 keep outstanding requests live through a choke. Defer
+// frames that have not started, finish a partial frame and wait for an
+// explicit piece or reject for each one already on the stream.
+priv fn explicit_choke(mut f: Fetch) fails { std.sys.IoError } {
+    f.choked = true
+    if f.index is .Some(i) && f.allowed.contains(i.to_u32()) { return }
+    let end = (f.sent + REQUEST_FRAME - 1) / REQUEST_FRAME * REQUEST_FRAME
+    let pos = end
+    while pos < f.tx.len() {
+        let block = queued_block(f, pos)
+        if !f.pending.cancel(block) || !f.retry.push(block) { fail protocol_error() }
+        pos += REQUEST_FRAME
+    }
+    f.tx.truncate(end)
+    if f.sent == end {
+        f.tx.clear()
+        f.sent = 0
+    }
+}
+
+priv fn queued_block(f: Fetch, pos: u64) -> wire.Block {
+    wire.Block {
+        index: std.bytes.load_u32_be(f.tx, pos + 5),
+        begin: std.bytes.load_u32_be(f.tx, pos + 9),
+        length: std.bytes.load_u32_be(f.tx, pos + 13)
+    }
+}
+
+// The pending set also reserves slots for requests queued to the local
+// transport. A peer can only answer a request we have actually sent.
+priv fn unsent(f: Fetch, block: wire.Block) -> bool {
+    let pos = f.sent - f.sent % REQUEST_FRAME
+    while pos < f.tx.len() {
+        if queued_block(f, pos) == block { return true }
+        pos += REQUEST_FRAME
+    }
+    false
+}
+
+priv fn permitted(f: Fetch, index: u64) -> bool {
+    !f.choked || f.allowed.contains(index.to_u32())
+}
+
+priv fn hinted(f: Fetch, j: Job) -> Option<u64> {
+    for index in f.suggested {
+        let i = index.to_u64()
+        if permitted(f, i) && bit(f.available, i) && !bit(j.bitfield, i) && !bit(j.reserved, i) {
+            return .Some(i)
+        }
+    }
+    if f.choked {
+        for index in f.allowed {
+            let i = index.to_u64()
+            if bit(f.available, i) && !bit(j.bitfield, i) && !bit(j.reserved, i) {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}

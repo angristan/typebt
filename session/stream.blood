@@ -1,0 +1,53 @@
+namespace session
+
+/// One peer owns a TCP descriptor or a µTP stream. The UDP descriptor
+/// stays in the engine, shared by every connection on the advertised port.
+priv enum PeerStream {
+    Tcp { fd: std.os.Fd }
+    Utp { connection: Box<wire.Utp> }
+}
+
+// Borrow the boxed state for one operation without cloning the retransmit
+// queue. Moving an enum into a match requires restoring it on both paths.
+priv fn with_utp<T>(mut link: PeerStream, run: (mut wire.Utp) -> T) -> Option<T> {
+    match move link {
+        .Utp { connection } => {
+            let item = connection.view_of_mut()
+            let result = run(mut item[0])
+            link = .Utp(move connection)
+            .Some(move result)
+        }
+        other => {
+            link = move other
+            .None
+        }
+    }
+}
+
+priv fn stream_write(mut link: PeerStream, buf: std.bytes.Bytes, offset: u64) -> u64
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    if link is .Tcp { fd } {
+        let n = std.sys.Net.send_from(fd, buf, offset) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return 0
+            err => fail err
+        }
+        if n == 0 { fail std.sys.io(.BrokenPipe, "peer") }
+        return n
+    }
+    let bytes = buf.view_range(offset, buf.len())
+    with_utp(mut link) { mut transport => transport.enqueue(bytes) } ?? 0
+}
+
+priv fn stream_pair(mut link: PeerStream, header: [u8], payload: [u8]) -> u64
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    if link is .Tcp { fd } {
+        return std.sys.Net.send_vectored2(fd, header, payload) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0
+            err => fail err
+        }
+    }
+    with_utp(mut link) { mut transport =>
+        let prefix = transport.enqueue(header)
+        if prefix == header.len() { prefix + transport.enqueue(payload) } else { prefix }
+    } ?? 0
+}

@@ -1,0 +1,46 @@
+namespace session
+
+test "magnet negotiation accepts deltas and pins size" {
+    let w = MagnetWindow {}
+    magnet_apply(mut w, torrent.ExtensionHandshake { metadata_size: .Some(17000) })?
+    assert magnet_request(mut w, 10).is_none()
+    magnet_apply(mut w, torrent.ExtensionHandshake { ut_metadata: .Some(255), reqq: .Some(1) })?
+    assert magnet_request(mut w, 10) == .Some(0) && magnet_request(mut w, 10).is_none()
+    assert magnet_accept(mut w, 0)
+    magnet_apply(mut w, torrent.ExtensionHandshake { ut_metadata: .Some(2) })?
+    assert w.remote == 2 && w.limit == 1 && magnet_request(mut w, 10) == .Some(1)
+    assert (try magnet_apply(mut w, torrent.ExtensionHandshake { metadata_size: .Some(17001) })).is_err()
+    assert (try magnet_apply(mut w, torrent.ExtensionHandshake { ut_metadata: .Some(0) })).is_err()
+    assert (try magnet_apply(mut w, torrent.ExtensionHandshake { reqq: .Some(0) })).is_err()
+}
+
+test "magnet requests are bounded and permit out of order completion" {
+    let w = MagnetWindow {}
+    magnet_apply(mut w, torrent.ExtensionHandshake { metadata_size: .Some(81920), ut_metadata: .Some(9), reqq: .Some(500) })?
+    for i in 0..4 { assert magnet_request(mut w, 10) == .Some(i) }
+    assert magnet_request(mut w, 10).is_none() && !magnet_accept(mut w, 4)
+    assert magnet_accept(mut w, 2) && !magnet_accept(mut w, 2)
+    assert magnet_request(mut w, 10) == .Some(4) && !magnet_accept(mut w, 5)
+    assert magnet_accept(mut w, 4) && magnet_accept(mut w, 0) && magnet_accept(mut w, 3) && magnet_accept(mut w, 1)
+    assert w.count == 0 && magnet_request(mut w, 10).is_none()
+}
+
+test "magnet out of order replies preserve the oldest pending deadline" {
+    let w = MagnetWindow { remote: 7, size: 81920 }
+    assert magnet_request(mut w, 10) == .Some(0)
+    assert magnet_request(mut w, 20) == .Some(1)
+    assert magnet_request(mut w, 30) == .Some(2)
+    assert magnet_accept(mut w, 1)
+    assert magnet_deadline(w, 100) == 10
+    assert magnet_accept(mut w, 0)
+    assert magnet_deadline(w, 100) == 30
+    assert magnet_deadline(w, 15) == 15
+}
+
+test "magnet unrelated frame allowance is finite across both phases" {
+    let budget = MagnetBudget { until: 123, bytes: 2 * torrent.META_LIMIT }
+    for _ in 0..8192 { magnet_extra(mut budget)? }
+    assert budget.frames == 0
+    assert (try magnet_extra(mut budget)).is_err()
+    assert budget.until == 123 && budget.bytes == 67108864
+}
