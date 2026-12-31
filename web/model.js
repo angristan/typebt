@@ -58,6 +58,9 @@ function transfer(t){
     !['name','reason','tracker_status'].every(k=>typeof t[k]==='string')||
     typeof t.private_torrent!=='boolean'||(t.pex!==undefined&&typeof t.pex!=='boolean')||
     (t.pex&&(t.private_torrent||!integers(t,['pex_received','pex_sent','pex_dials'])))||
+    (t.dht!==undefined&&typeof t.dht!=='boolean')||
+    (t.dht&&(t.private_torrent||typeof t.dht_status!=='string'||
+      !integers(t,['dht_queries','dht_replies','dht_dials','dht_timeouts'])))||
     (t.web_seed!==undefined&&typeof t.web_seed!=='boolean')||
     (t.web_seed&&(t.private_torrent||typeof t.web_seed_status!=='string'||
       !integers(t,['web_seed_mirrors','web_seed_requests','web_seed_failures','web_seed_bytes'])))||
@@ -67,6 +70,7 @@ function transfer(t){
       'seed_read_bytes','hash_failures','tracker_success','tracker_failure','connecting','unchoked','outstanding'])||
     t.verified_bytes>t.size||t.verified_pieces>t.pieces||
     !t.peer_list.every(p=>typeof p.address==='string'&&['inbound','outbound'].includes(p.direction)&&
+      (p.source===undefined||['direct','tracker','dht','pex','inbound'].includes(p.source))&&
       (p.transport===undefined||['tcp','utp'].includes(p.transport))&&
       (p.protocol===undefined||['v1','v2'].includes(p.protocol))&&
       ['utp_rtt_us','utp_window','retransmissions'].every(k=>p[k]===undefined||integers(p,[k]))&&

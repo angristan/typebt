@@ -112,9 +112,9 @@ priv fn offer_contacts(mut e: Engine, i: u64, job: u64, now: u64) fails { std.sy
     pex_start(mut e.peers[i].data, live, now)?
 }
 
-priv fn pex_candidate(e: Engine, job: u64, addr: std.sys.SocketAddr) -> bool {
+priv fn discovery_candidate(e: Engine, job: u64, addr: std.sys.SocketAddr) -> bool {
     if !allowed_peer(addr) || addr == e.bind || e.jobs[job].target == .Some(addr) { return false }
-    if e.udp.is_some() && e.bind.family() != addr.family() { return false }
+    if e.protocol == .Utp && e.bind.family() != addr.family() { return false }
     for p in e.peers {
         if p.job == .Some(job) && (addr == p.addr || pex_endpoint(p) == .Some(addr)) { return false }
     }
@@ -126,7 +126,7 @@ priv fn pex_candidate(e: Engine, job: u64, addr: std.sys.SocketAddr) -> bool {
 priv fn dial_contacts(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let count = e.peers.len()
     let active: u64 = 0
-    for p in e.peers { if p.via_pex { active += 1 } }
+    for p in e.peers { if p.origin == .Pex { active += 1 } }
     let start = e.pex_cursor
     let budget = PEX_DIALS
     for offset in 0..count {
@@ -138,7 +138,7 @@ priv fn dial_contacts(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll
         let hints = e.peers[i].data.ext.pex.candidates
         if hints.is_empty() { continue }
         let choice = for addr in hints {
-            if pex_candidate(e, job, addr) { break Option.Some(addr) }
+            if discovery_candidate(e, job, addr) { break Option.Some(addr) }
         } else { .None }
         // Only one candidate per source message may trigger a dial.
         // In particular, a list of ports for the same IP buys no more
@@ -149,10 +149,11 @@ priv fn dial_contacts(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll
         e.pex_cursor = i + 1
         e.jobs[job].pex_dials += 1
         budget -= 1
-        if (try dial(mut e, job, addr, now)).is_err() { e.dropped += 1 }
-        if e.peers.len() > before {
-            e.peers[before].via_pex = true
-            active += 1
-        }
+        // BEP 11 does not convey a contact's swarm identity. A hybrid
+        // starts with its v1 key and offers the BEP 52 upgrade, even when
+        // the connection providing this hint has already upgraded.
+        let target = Dial { job, origin: .Pex }
+        if (try dial(mut e, target, addr, now)).is_err() { e.dropped += 1 }
+        if e.peers.len() > before { active += 1 }
     }
 }

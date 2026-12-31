@@ -183,16 +183,19 @@ function about(){
 }
 dialog.addEventListener('close',()=>{if(!dialog.open)dialog.replaceChildren()});
 function add(){
-  showDialog('Add torrent',`<p>Use absolute paths under the daemon’s allowed root.</p>
+  showDialog('Add torrent',`<p>Use absolute paths inside the allowed root.</p>
     <form id="import" autocomplete="off">
       <label>Torrent file<input name="metadata" required spellcheck="false"></label>
       <label>Data root<input name="root" required spellcheck="false"></label>
       <label>Mode<select name="mode"><option value="seed">Seed existing files</option><option value="download">Download to disk</option></select></label>
-      <label>Local peer (optional)<input name="connect" placeholder="127.0.0.1:PORT or [::1]:PORT" spellcheck="false"></label>
+      <div class="endpoints">
+        <label>Local peer (optional)<input name="connect" placeholder="127.0.0.1:PORT" spellcheck="false"></label>
+        <label>DHT node (optional)<input name="dht" placeholder="127.0.0.1:PORT" spellcheck="false"></label>
+      </div>
       <label class="announce"><input name="announce" type="checkbox">Announce to loopback trackers</label>
       <label class="announce"><input name="pex" type="checkbox">Exchange peers with connected clients</label>
       <label class="announce" hidden><input name="web_seed" type="checkbox" disabled>Use HTTP web seeds from this torrent</label>
-      <p class="hint">Private torrent? Enable only tracker announces and leave the peer blank.</p>
+      <p class="hint">Private torrents use trackers only. Leave both addresses blank.</p>
       <p role="alert"></p>
       <div class="modal-end"><button type="button" class="control" data-close>Cancel</button><button class="primary" data-write>Add torrent</button></div>
     </form>`);
@@ -203,17 +206,25 @@ function add(){
     mirror.checked=false;
     mirror.disabled=mirror.parentElement.hidden=mode.value!=='download';
   };
-  metadata.oninput=()=>{mirror.checked=false};
+  metadata.oninput=()=>{
+    for(const key of ['connect','dht'])form.elements[key].value='';
+    for(const key of ['announce','pex','web_seed'])form.elements[key].checked=false;
+    $('#import [role=alert]').textContent='';
+  };
   form.onsubmit=e=>{
     e.preventDefault();
     const body=Object.fromEntries(new FormData(form));
     body.announce=form.elements.announce.checked;
     body.pex=form.elements.pex.checked;
     body.web_seed=!mirror.disabled&&mirror.checked;
-    const port=/^(?:127\.0\.0\.1|\[::1\]):([1-9]\d{0,4})$/.exec(body.connect);
-    if(body.connect&&(!port||Number(port[1])>65535)){
-      $('#import [role=alert]').textContent='Use 127.0.0.1 or [::1] and a port from 1 to 65535.';
-      return;
+    for(const key of ['connect','dht']){
+      const port=/^(?:127\.0\.0\.1|\[::1\]):([1-9]\d{0,4})$/.exec(body[key]);
+      if(body[key]&&(!port||Number(port[1])>65535)){
+        const field=key==='connect'?'Local peer':'DHT node';
+        $('#import [role=alert]').textContent=`${field}: use 127.0.0.1 or [::1] and a port from 1 to 65535.`;
+        form.elements[key].focus();
+        return;
+      }
     }
     mutate('add',null,body);
   };

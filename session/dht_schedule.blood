@@ -1,0 +1,241 @@
+namespace session
+
+priv const DHT_SENDS: u64 = 64
+
+priv struct Discovery {
+    identity: [u8; 20]
+    enabled: std.BitSet = std.BitSet.new()
+    active: Vec<Lookup> = []
+    waiting: Vec<DhtDials> = []
+    cursor: u64 = 0
+    turn: u64 = 0
+    due: u64 = 0
+    window: u64 = 0
+    sends: u64 = 0
+    dials: u64 = 0
+    ignored: u64 = 0
+}
+
+priv fn discovery() -> Discovery needs { std.sys.Random } fails { std.sys.IoError } {
+    let bytes = std.sys.Random.bytes(20) catch { _ => fail std.sys.io(.Invalid, "DHT node identity") }
+    let identity: [u8; 20] = [0; 20]
+    for i in 0..20 { identity[i] = bytes[i] }
+    Discovery { identity }
+}
+
+priv fn dht_enable(mut d: Discovery, index: u64) {
+    let _ = d.enabled.set(index)
+    d.due = 0
+}
+
+priv fn dht_relocate(mut d: Discovery, from: u64, to: u64) {
+    if !d.enabled.clear(from) { return }
+    dht_enable(mut d, to)
+    for i in 0..d.waiting.len() {
+        if d.waiting[i].job == from { d.waiting[i].job = to }
+    }
+    for i in 0..d.active.len() {
+        if d.active[i].job == from { d.active[i].job = to }
+    }
+}
+
+priv fn dht_stop(mut d: Discovery, mut state: DhtState, index: u64) {
+    if state.bootstrap.is_none() { return }
+    let _ = d.enabled.clear(index)
+    d.active.retain { l => l.job != index }
+    d.waiting.retain { list => list.job != index }
+    state.early = false
+    d.due = 0
+    state.phase = .Paused
+    state.due = 0
+    state.backoff = 15
+}
+
+priv fn dht_eligible(j: Job) -> bool {
+    j.active() && !j.meta.private_torrent && j.dht.bootstrap.is_some() && !j.ready_to_publish()
+}
+
+priv fn dht_admit(mut e: Engine, now: u64) {
+    if now < e.discovery.due || e.discovery.active.len() == DHT_LOOKUPS { return }
+    e.discovery.due = now + SECOND
+    let turns = e.discovery.enabled.count_ones()
+    // Never scan the whole 10,000-job library to replenish a lookup slot.
+    for _ in 0..std.num.min(turns, 64) {
+        let next = e.discovery.enabled.next_set(e.discovery.cursor)
+        if next.is_none() { next = e.discovery.enabled.first_set() }
+        let .Some(i) = next else { break }
+        e.discovery.cursor = i + 1
+        if e.jobs[i].state == .Error { let _ = e.discovery.enabled.clear(i); continue }
+        if e.jobs[i].dht.due > now || !dht_eligible(e.jobs[i]) || dht_waiting(e.discovery, i) { continue }
+        let .Some(bootstrap) = e.jobs[i].dht.bootstrap else { continue }
+        e.jobs[i].dht.due = std.u64.MAX
+        e.jobs[i].dht.phase = .Looking
+        e.discovery.active.push(lookup(i, e.jobs[i].generation, e.jobs[i].meta.info_hash, bootstrap, now))
+        if e.discovery.active.len() == DHT_LOOKUPS { return }
+    }
+    if turns > 64 { e.discovery.due = now + SECOND / 20 }
+}
+
+priv fn dht_delay(mut d: DhtState, phase: DhtPhase, now: u64) {
+    d.phase = phase
+    if phase == .Announced {
+        d.due = now + 5 * 60 * SECOND
+        d.backoff = 15
+    } else {
+        d.due = now + d.backoff * SECOND
+        d.backoff = std.num.min(300, d.backoff * 2)
+    }
+    if d.early {
+        d.due = std.num.min(d.due, now + 15 * SECOND)
+        d.early = false
+    }
+}
+
+priv fn dht_socket(mut e: Engine) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if e.udp.is_some() { return true }
+    let fd = open_udp(mut e.poll, e.bind) catch { std.sys.IoError { .. } => return false }
+    let old = std.mem.replace(mut e.udp, .Some(move fd))
+    if move old is .Some(unused) { std.sys.Net.close_quiet(move unused) }
+    true
+}
+
+priv fn dht_close_idle(mut e: Engine) needs { std.sys.Net, std.sys.Poll } {
+    if e.protocol == .Utp || e.udp.is_none() { return }
+    let old = std.mem.replace(mut e.udp, .None)
+    if move old is .Some(fd) {
+        e.unwatch(fd)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn dht_send(fd: std.os.Fd, mut l: Lookup, identity: [u8; 20], bind: std.sys.SocketAddr,
+    now: u64) -> bool needs { std.sys.Net, std.sys.Random } {
+    let tx = std.sys.Random.bytes(12) catch { std.os.Errno { .. } => return false }
+    let next = dht_next(mut l, bind, identity, move tx, now) catch { torrent.Error { .. } => return false }
+    let .Some(bytes) = move next else { return false }
+    let dest = l.probes[l.probes.len() - 1].address
+    if dht_endpoint(dest, bind) && (std.sys.Net.send_to(fd, dest, bytes) ?? 0) == bytes.len() { return true }
+    let _ = l.probes.try_pop()
+    false
+}
+
+priv fn dht_route(mut e: Engine, addr: std.sys.SocketAddr, src: [u8], now: u64) -> bool {
+    if e.shutting_down || !dht_endpoint(addr, e.bind) || src.len() > torrent.DHT_LIMIT { return false }
+    // A single node can serve several torrents. Parse the transaction at
+    // most once, and only after matching an outstanding datagram source.
+    let tx: [u8] = src[0..0]
+    for i in 0..e.discovery.active.len() {
+        let job = e.discovery.active[i].job
+        if e.discovery.active[i].generation != e.jobs[job].generation ||
+            now >= e.discovery.active[i].deadline || !dht_eligible(e.jobs[job]) { continue }
+        for k in 0..e.discovery.active[i].probes.len() {
+            let probe = e.discovery.active[i].probes[k]
+            if probe.address != addr || now >= probe.deadline { continue }
+            if tx.is_empty() {
+                tx = torrent.dht_transaction_id(src) catch { torrent.Error { .. } => return false }
+            }
+            if !std.bytes.eq(tx, probe.transaction) { continue }
+            if !dht_accept(mut e.discovery.active[i], k, src, e.bind, e.discovery.identity) { return false }
+            e.jobs[job].dht.replies += 1
+            return true
+        }
+    }
+    false
+}
+
+priv fn dht_progress(mut e: Engine, pos: u64, now: u64) -> bool
+    needs { std.sys.Net, std.sys.Random } {
+    let job = e.discovery.active[pos].job
+    if e.discovery.active[pos].generation != e.jobs[job].generation { return true }
+    if !dht_eligible(e.jobs[job]) {
+        e.jobs[job].dht.due = 0
+        e.jobs[job].dht.phase = .Waiting
+        return true
+    }
+    let end = e.discovery.active[pos].deadline
+    let before = e.discovery.active[pos].probes.len()
+    e.discovery.active[pos].probes.retain { q => q.deadline > now && end > now }
+    e.jobs[job].dht.timeouts += before - e.discovery.active[pos].probes.len()
+    if now < end {
+        let .Some(fd) = e.udp else {
+            dht_delay(mut e.jobs[job].dht, .Unavailable, now)
+            return true
+        }
+        while e.discovery.sends < DHT_SENDS && dht_can_send(e.discovery.active[pos]) {
+            e.discovery.sends += 1
+            if !dht_send(fd, mut e.discovery.active[pos], e.discovery.identity, e.bind, now) {
+                dht_delay(mut e.jobs[job].dht, .Retry, now)
+                return true
+            }
+            e.jobs[job].dht.queries += 1
+        }
+        if e.discovery.active[pos].announcing { e.jobs[job].dht.phase = .Announcing }
+        dht_queue(mut e.discovery, pos, mut e.jobs[job].dht, now)
+        if !e.discovery.active[pos].probes.is_empty() || dht_can_send(e.discovery.active[pos]) { return false }
+    } else {
+        // An expired search may have collected peers but never reached
+        // announce_peer. Preserve its untried suffix for the next round.
+        dht_queue(mut e.discovery, pos, mut e.jobs[job].dht, now)
+    }
+    let confirmed = e.discovery.active[pos].confirmed
+    let phase = if confirmed { DhtPhase.Announced } else { DhtPhase.Retry }
+    if e.jobs[job].meta.format == .Hybrid {
+        // Keep the two swarms separate: a BEP 5 token is scoped to the
+        // hash that acquired it, and each set of peers expects that hash.
+        if e.discovery.active[pos].primary is .Some(first) {
+            if first != confirmed { phase = .Partial }
+        } else if e.jobs[job].dht.bootstrap is .Some(bootstrap) {
+            let hash = e.jobs[job].meta.v2_key()
+            e.discovery.active[pos] = lookup(job, e.jobs[job].generation, hash, bootstrap, now)
+            e.discovery.active[pos].primary = .Some(confirmed)
+            e.jobs[job].dht.phase = .Looking
+            return false
+        }
+    }
+    dht_delay(mut e.jobs[job].dht, phase, now)
+    true
+}
+
+priv fn dht_wait(d: Discovery, now: u64, maximum: u64) -> u64 {
+    if d.enabled.is_empty() || d.active.len() == DHT_LOOKUPS { return maximum }
+    if d.due <= now { return 0 }
+    std.num.min(maximum, d.due - now)
+}
+
+priv fn service_dht(mut e: Engine, now: u64, maximum: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if e.discovery.enabled.is_empty() {
+        dht_close_idle(mut e)
+        return maximum
+    }
+    dht_admit(mut e, now)
+    if e.discovery.active.is_empty() && e.discovery.waiting.is_empty() { return dht_wait(e.discovery, now, maximum) }
+    if e.discovery.window <= now {
+        e.discovery.window = now + SECOND
+        e.discovery.sends = 0
+        e.discovery.dials = 0
+    }
+    if !e.discovery.active.is_empty() { let _ = dht_socket(mut e) }
+    let count = e.discovery.active.len()
+    let wait = maximum
+    let remove: Vec<u64> = []
+    for offset in 0..count {
+        let pos = (e.discovery.turn + offset) % count
+        if dht_progress(mut e, pos, now) { remove.push(pos); continue }
+        let l = e.discovery.active[pos]
+        wait = std.num.min(wait, l.deadline - now)
+        for probe in l.probes { wait = std.num.min(wait, probe.deadline - now) }
+        if dht_can_send(l) && e.discovery.sends < DHT_SENDS { wait = 0 }
+        else if dht_can_send(l) {
+            wait = std.num.min(wait, e.discovery.window - now)
+        }
+    }
+    if count > 0 { e.discovery.turn = (e.discovery.turn + 1) % count }
+    remove.sort()
+    while remove.try_pop() is .Some(pos) {
+        let _ = e.discovery.active.swap_remove(pos) catch { std.NotFound {} => continue }
+        e.discovery.due = 0
+    }
+    wait = dht_dial(mut e, now, wait)
+    dht_wait(e.discovery, now, wait)
+}

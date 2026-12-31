@@ -116,7 +116,7 @@ priv fn tracker_result(mut e: Engine, pos: u64, move result: Option<torrent.Trac
         if !e.shutting_down && event != .Completed && e.jobs[i].active() {
             for addr in reply.peers {
                 if !allowed_peer(addr) || addr == e.bind { continue }
-                if (try dial(mut e, i, addr, now)).is_err() { e.dropped += 1 }
+                if (try dial(mut e, Dial { job: i, origin: .Tracker }, addr, now)).is_err() { e.dropped += 1 }
             }
         }
         return
@@ -193,7 +193,8 @@ pub fn Engine.completed(mut e: Engine, i: u64) needs { std.sys.Net, std.sys.Poll
     e.next_tracker = 0
 }
 
-pub fn Engine.wake_trackers(mut e: Engine) {
+pub fn Engine.wake_sources(mut e: Engine) {
+    e.discovery.due = 0
     e.next_tracker = 0
     e.web.due = 0
 }

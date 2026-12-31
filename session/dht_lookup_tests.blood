@@ -1,0 +1,202 @@
+namespace session
+
+priv fn example_dht_node(port: u16, distance: u8) -> torrent.DhtNode {
+    let id: [u8; 20] = [0; 20]
+    id[19] = distance
+    torrent.DhtNode { id, address: std.sys.SocketAddr.localhost(port) }
+}
+
+test "DHT shortlist orders by 160-bit XOR distance and bounds duplicate nodes" {
+    let list: Vec<DhtContact> = []
+    let target: [u8; 20] = [0; 20]
+    target[19] = 128
+    for i in 0..32 {
+        let n = example_dht_node((9000 + i).to_u16(), (110 + i).to_u8())
+        shortlist(mut list, DhtContact { node: n }, target, DHT_CLOSEST)
+        assert list.len() <= DHT_CLOSEST
+    }
+    for i in 0..DHT_CLOSEST {
+        assert list[i].node.id[19].to_u64() == 128 + (DHT_CLOSEST - 1 - i)
+    }
+    let old = list[1].node
+    let alias = example_dht_node(old.address.port(), 0)
+    shortlist(mut list, DhtContact { node: alias }, target, DHT_CLOSEST)
+    shortlist(mut list, DhtContact { node: example_dht_node(8010, old.id[19]) }, target, DHT_CLOSEST)
+    assert list.len() == DHT_CLOSEST && list[1].node == old
+    let far = target
+    far[0] = 1
+    assert nearer([0; 20], far, target)
+}
+
+test "DHT bounds referral fanout and reuses only the selected node's opaque token" {
+    let bind = std.sys.SocketAddr.localhost(3030)
+    let seed = example_dht_node(3031, 200)
+    let us: [u8; 20] = [255; 20]
+    let hash: [u8; 20] = [0; 20]
+    let l = lookup(0, 1, hash, seed.address, 15)
+    let assert .Some(first) = dht_next(mut l, bind, us, [1], 16)?
+    let q = torrent.parse_dht_query(first)?
+    assert q.read_only && q.want.ipv4 && !q.want.ipv6
+    assert q.method == .GetPeers { info_hash: hash }
+    let r = torrent.DhtReply { id: seed.id, token: [200] }
+    for i in 1..=24 { r.nodes.push(example_dht_node((5000 + i).to_u16(), i.to_u8())) }
+    r.nodes.push(seed)
+    r.nodes.push(example_dht_node(3030, 0))
+    let response = torrent.dht_reply(q.transaction, q.method, r)?
+    assert std.bytes.eq(torrent.dht_transaction_id(response)?, [1])
+    assert dht_accept(mut l, 0, response, bind, us)
+    assert l.frontier.len() == DHT_SEARCH && l.closest.len() == 1
+    for i in 1..=DHT_FANOUT {
+        let assert .Some(_) = dht_next(mut l, bind, us, [i.to_u8()], 17)?
+        assert l.probes[i - 1].address.port().to_u64() == 5000 + i
+    }
+    assert dht_next(mut l, bind, us, [4], 18)?.is_none()
+    let sent: u64 = 1 + DHT_FANOUT
+    while !l.probes.is_empty() {
+        let node = example_dht_node(l.probes[0].address.port(), (l.probes[0].address.port().to_u64() - 5000).to_u8())
+        let empty = torrent.DhtReply { id: node.id, token: [node.id[19]], has_values: true }
+        let bytes = torrent.dht_reply(l.probes[0].transaction, l.probes[0].method, empty)?
+        assert dht_accept(mut l, 0, bytes, bind, us)
+        if sent < DHT_SEARCH {
+            let assert .Some(_) = dht_next(mut l, bind, us, [sent.to_u8()], 19)?
+            sent += 1
+        }
+    }
+    assert l.visited.len() == DHT_SEARCH && l.closest.len() == DHT_CLOSEST
+    for i in 1..=DHT_CLOSEST {
+        let assert .Some(announce) = dht_next(mut l, bind, us, [i.to_u8()], 20)?
+        let a = torrent.parse_dht_query(announce)?
+        assert a.read_only && std.bytes.eq(a.token, [i.to_u8()])
+        assert a.method == .AnnouncePeer { info_hash: hash, port: bind.port(), implied_port: false }
+        let error = torrent.dht_error(a.transaction, 203)?
+        assert dht_accept(mut l, 0, error, bind, us) && !l.confirmed
+    }
+    assert !dht_can_send(l) && l.probes.is_empty()
+}
+
+test "DHT ignores unsuitable contacts and bounds the distinct peer queue" {
+    let bind = std.sys.SocketAddr.localhost(3030)
+    let seed = example_dht_node(3031, 200)
+    let us: [u8; 20] = [255; 20]
+    let l = lookup(0, 1, [0; 20], seed.address, 15)
+    let assert .Some(_) = dht_next(mut l, bind, us, [1], 16)?
+    let r = torrent.DhtReply { id: seed.id, token: [200] }
+    r.values.push(bind)
+    r.values.push(std.sys.SocketAddr.localhost_v6(8080))
+    r.values.push(std.sys.SocketAddr.parse("192.0.2.1:8080")?)
+    for i in 0..50 {
+        let addr = std.sys.SocketAddr.localhost((8081 + i).to_u16())
+        r.values.push(addr)
+        r.values.push(addr)
+    }
+    dht_referrals(mut l, move r, seed.address, bind, us)
+    assert l.peers.len() == DHT_CONTACTS
+    for i in 0..DHT_CONTACTS {
+        assert l.peers[i] == std.sys.SocketAddr.localhost((8081 + i).to_u16())
+    }
+    assert dht_next(mut l, bind, us, [2], 15 + DHT_LOOKUP_TIMEOUT)?.is_none()
+}
+
+test "DHT exponential retry is capped and a confirmation restores the initial delay" {
+    let state = DhtState {}
+    let delays: Vec<u64> = [15, 30, 60, 120, 240, 300, 300]
+    for wait in delays {
+        dht_delay(mut state, .Retry, 100)
+        assert state.due == 100 + wait * SECOND
+    }
+    dht_delay(mut state, .Announced, 200)
+    assert state.due == 200 + 300 * SECOND
+    dht_delay(mut state, .Unavailable, 300)
+    assert state.due == 300 + 15 * SECOND
+}
+
+test "DHT detaches complete contact lists with independent swarm cursors" {
+    let d = Discovery { identity: [0; 20] }
+    let state = DhtState { skip: [4, 6], due: std.u64.MAX }
+    dht_enable(mut d, 7)
+    d.active.push(lookup(7, 42, [0; 20], std.sys.SocketAddr.localhost(3031), 0))
+    for i in 0..3 { d.active[0].peers.push(std.sys.SocketAddr.localhost((4000 + i).to_u16())) }
+    dht_queue(mut d, 0, mut state, 10)
+    assert d.waiting.is_empty()
+    d.active[0].peers.push(std.sys.SocketAddr.localhost(4003))
+    d.active[0].peers.push(std.sys.SocketAddr.localhost(4004))
+    let copy = d.active[0].peers.clone()
+    d.active[0].announcing = true
+    dht_queue(mut d, 0, mut state, 10)
+    assert d.waiting.len() == 1 && d.waiting[0].cursor.next == 4 && d.waiting[0].peers[4].port() == 4004
+    assert d.active[0].peers.is_empty() && d.waiting[0].generation == 42
+    d.active[0].peers = move copy
+    d.active[0].primary = .Some(true)
+    dht_queue(mut d, 0, mut state, 10)
+    assert d.waiting.len() == 2 && d.waiting[1].cursor.next == 0 && d.waiting[1].swarm == 1
+    dht_relocate(mut d, 7, 1)
+    assert !dht_waiting(d, 7) && dht_waiting(d, 1)
+    state.bootstrap = .Some(std.sys.SocketAddr.localhost(3031))
+    dht_stop(mut d, mut state, 1)
+    assert d.waiting.is_empty() && d.active.is_empty()
+}
+
+test "DHT detaches a partial search at its deadline without spending more dials" {
+    let d = Discovery { identity: [0; 20] }
+    let state = DhtState { due: std.u64.MAX }
+    d.active.push(lookup(0, 1, [0; 20], std.sys.SocketAddr.localhost(3031), 0))
+    for i in 0..5 { d.active[0].peers.push(std.sys.SocketAddr.localhost((4000 + i).to_u16())) }
+    d.active[0].cursor = DialCursor { next: 4, attempts: 4 }
+    dht_queue(mut d, 0, mut state, DHT_LOOKUP_TIMEOUT - 1)
+    assert d.waiting.is_empty()
+    dht_queue(mut d, 0, mut state, DHT_LOOKUP_TIMEOUT)
+    assert d.waiting.len() == 1
+    assert d.waiting[0].cursor.next == 4 && d.waiting[0].cursor.attempts == 4
+    assert d.waiting[0].deadline == DHT_LOOKUP_TIMEOUT
+}
+
+test "DHT resumes a known suffix as soon as referrals reach it, even without an announcement" {
+    let d = Discovery { identity: [0; 20] }
+    let state = DhtState { due: std.u64.MAX, skip: [4, 0] }
+    d.active.push(lookup(0, 1, [0; 20], std.sys.SocketAddr.localhost(3031), 0))
+    let summed = DialCursor {}
+    assert dht_position(summed, 4, 3).next == 0
+    assert dht_position(summed, 4, 4).next == 0
+    summed = dht_position(summed, 4, 5)
+    assert summed.next == 4 && summed.attempts == 0
+    summed.next += 1
+    summed.attempts += 1
+    for i in 0..6 { d.active[0].peers.push(std.sys.SocketAddr.localhost((4000 + i).to_u16())) }
+    d.active[0].cursor = summed
+    dht_queue(mut d, 0, mut state, DHT_LOOKUP_TIMEOUT)
+    assert d.waiting.len() == 1
+    assert d.waiting[0].cursor.next == 5 && d.waiting[0].cursor.attempts == 1
+}
+
+test "DHT bounds blocked contact lists and retries without duplicating lookups" {
+    let d = Discovery { identity: [0; 20] }
+    let state = DhtState { due: std.u64.MAX }
+    d.active.push(lookup(0, 1, [0; 20], std.sys.SocketAddr.localhost(3031), 0))
+    d.active[0].announcing = true
+    for i in 0..=DHT_DIAL_BATCHES {
+        d.active[0].job = i
+        d.active[0].peers.push(std.sys.SocketAddr.localhost(4000))
+        dht_queue(mut d, 0, mut state, 10)
+    }
+    assert d.waiting.len() == DHT_DIAL_BATCHES && state.early && state.due == std.u64.MAX
+    dht_delay(mut state, .Announced, 20)
+    assert state.due == 20 + 15 * SECOND && !state.early
+    dht_delay(mut state, .Announced, 30)
+    assert state.due == 30 + 300 * SECOND
+    dht_retry_contacts(mut state, 40)
+    assert state.due == 40 + 15 * SECOND
+}
+
+test "DHT admission wakes an idle poller without spinning at full capacity" {
+    let d = Discovery { identity: [0; 20] }
+    assert dht_wait(d, 1, SECOND) == SECOND
+    dht_enable(mut d, 2)
+    assert dht_wait(d, 1, SECOND) == 0
+    d.due = 1 + SECOND / 20
+    assert dht_wait(d, 1, SECOND) == SECOND / 20
+    assert dht_wait(d, 1, 200) == 200
+    for i in 0..DHT_LOOKUPS {
+        d.active.push(lookup(i, i + 1, [0; 20], std.sys.SocketAddr.localhost(3031), 0))
+    }
+    assert dht_wait(d, SECOND, SECOND) == SECOND
+}

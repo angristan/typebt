@@ -4,6 +4,7 @@ namespace session
 pub struct PeerInfo {
     pub address: str
     pub direction: str
+    pub source: str
     pub transport: str
     pub protocol: str
     pub retransmissions: u64
@@ -52,6 +53,7 @@ pub fn Engine.activity(e: Engine, index: u64) -> Activity {
             cwnd = connection.view().congestion_window()
         }
         a.peers.push(PeerInfo {
+            source: if p.direction == .Inbound { "inbound" } else { source_label(p.origin) },
             transport: move transport, retransmissions: retries, utp_rtt_us: rtt, utp_window: cwnd,
             protocol: if c.v2 { "v2" } else { "v1" },
             address: p.addr.text(), direction: if p.direction == .Inbound { "inbound" } else { "outbound" },
@@ -83,6 +85,8 @@ pub fn Job.reason(j: Job, a: Activity) -> str {
     if a.peers.is_empty() {
         if a.connecting > 0 { return "Waiting for a peer handshake." }
         if j.tracker_failure > 0 && !j.authorized { return "Tracker unavailable. Peer demand is unknown." }
+        if j.dht.phase == .Looking { return "Looking for peers through the DHT." }
+        if j.dht.phase == .Unavailable { return "Cannot bind the DHT port. Waiting to retry." }
         if j.target.is_some() { return "Waiting for the configured peer to connect." }
         return "No connected peers. Demand is unknown."
     }
@@ -112,6 +116,10 @@ priv struct Totals {
     hashes_failed: u64 = 0
     announces: u64 = 0
     tracker_errors: u64 = 0
+    dht_queries: u64 = 0
+    dht_replies: u64 = 0
+    dht_dials: u64 = 0
+    dht_timeouts: u64 = 0
     web_requests: u64 = 0
     web_failures: u64 = 0
     web_received: u64 = 0
@@ -133,6 +141,10 @@ priv fn tally(mut t: Totals, j: Job) {
     t.hashes_failed += j.hash_failures
     t.announces += j.tracker_success
     t.tracker_errors += j.tracker_failure
+    t.dht_queries += j.dht.queries
+    t.dht_replies += j.dht.replies
+    t.dht_dials += j.dht.dials
+    t.dht_timeouts += j.dht.timeouts
     t.web_requests += j.web.requests
     t.web_failures += j.web.failures
     t.web_received += j.web.received
@@ -226,6 +238,13 @@ pub fn Engine.metrics(e: Engine) -> std.bytes.Bytes {
     metric(mut out, "corrupt_pieces_total", "counter", "Received pieces rejected by verification.", totals.hashes_failed)
     metric(mut out, "metadata_read_bytes_total", "counter", "Metainfo bytes read for authenticated hash pages and metadata exchange.", totals.metadata_read)
     metric(mut out, "metadata_budget_used_bytes", "gauge", "Estimated retained metadata charged to the session.", e.metadata_bytes)
+    metric(mut out, "dht_lookups", "gauge", "Active DHT lookups, including announcements.", e.discovery.active.len())
+    metric(mut out, "dht_dial_batches", "gauge", "DHT contact lists waiting for a peer slot or dial budget.", e.discovery.waiting.len())
+    metric(mut out, "dht_queries_total", "counter", "DHT requests sent, including announcements.", totals.dht_queries)
+    metric(mut out, "dht_replies_total", "counter", "Matched DHT responses, including protocol errors.", totals.dht_replies)
+    metric(mut out, "dht_timeouts_total", "counter", "DHT requests with no matched response before expiry.", totals.dht_timeouts)
+    metric(mut out, "dht_ignored_total", "counter", "Unmatched or invalid datagrams on the discovery listener.", e.discovery.ignored)
+    metric(mut out, "dht_dials_total", "counter", "Connection attempts using DHT contacts.", totals.dht_dials)
     metric(mut out, "web_seed_ranges", "gauge", "Active HTTP web seed batches.", e.ranges.len())
     metric(mut out, "web_seed_requests_total", "counter", "HTTP range attempts including failed connections.", totals.web_requests)
     metric(mut out, "web_seed_failures_total", "counter", "Failed HTTP ranges or corrupt mirror batches.", totals.web_failures)

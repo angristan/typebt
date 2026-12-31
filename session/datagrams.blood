@@ -52,13 +52,13 @@ priv fn random_short() -> u16 needs { std.sys.Random } fails { std.sys.IoError }
 }
 
 priv fn attach_utp(mut e: Engine, move connection: wire.Utp, addr: std.sys.SocketAddr,
-    job: Option<u64>, now: u64) {
+    target: Option<Dial>, now: u64) {
     let token = e.next_token
     e.next_token += 1
-    add_peer(mut e, .Utp(Box.new(move connection)), addr, job, .Handshake, token, now)
+    add_peer(mut e, .Utp(Box.new(move connection)), addr, target, .Handshake, token, now)
 }
 
-priv fn dial_utp(mut e: Engine, index: u64, addr: std.sys.SocketAddr, now: u64)
+priv fn dial_utp(mut e: Engine, target: Dial, addr: std.sys.SocketAddr, now: u64)
     needs { std.sys.Random } fails { std.sys.IoError } {
     if addr.family() != e.bind.family() { fail std.sys.io(.Denied, "µTP listener address family") }
     let start = random_short()?.to_u64()
@@ -69,7 +69,7 @@ priv fn dial_utp(mut e: Engine, index: u64, addr: std.sys.SocketAddr, now: u64)
             if old.addr == addr && old.id == id { break true }
         } else { false }
         if busy { continue }
-        attach_utp(mut e, wire.Utp.connect(id), addr, .Some(index), now)
+        attach_utp(mut e, wire.Utp.connect(id), addr, .Some(target), now)
         return
     }
     fail std.sys.io(.WouldBlock, "µTP connection IDs")
@@ -132,6 +132,11 @@ priv fn receive_datagrams(mut e: Engine, event: std.sys.PollEvent, now: u64)
                 break
             }
         }
+        if !buf.is_empty() && buf.view_of()[0] == 'd' {
+            if !dht_route(mut e, packet.addr, buf, now) { e.discovery.ignored += 1 }
+            continue
+        }
+        if e.protocol != .Utp { e.discovery.ignored += 1; continue }
         e.datagrams.received += 1
         if !route_datagram(mut e, packet.addr, buf, now)? { e.datagrams.ignored += 1 }
     }

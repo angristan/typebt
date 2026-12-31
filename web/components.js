@@ -198,19 +198,24 @@ function peerTiming(p){
   if(p.retransmissions!=null)parts.push(`${count(p.retransmissions)} ${p.retransmissions===1?'retry':'retries'}`);
   return parts.join(' · ');
 }
+function peerRoute(p){
+  if(p.direction==='inbound'||!p.source)return p.direction;
+  const via={direct:'direct',pex:'PEX',dht:'DHT',tracker:'tracker'}[p.source];
+  return via?`${p.direction} · ${via}`:p.direction;
+}
 function peersBody(t){
   const peers=t.peer_list;
   if(!peers.length)return `<div class="blank"><h3>${t.peers?'No peer details':'No connected peers'}</h3><p>${esc(t.reason)}</p></div>`;
   const headers=['Peer','Transport','Interested','Slot','Pending','Download','Upload'];
   const windowText=p=>p.transport==='utp'&&p.utp_window?`Congestion window: ${bytes(p.utp_window)}`:'';
   return `<table class="subtable"><caption class="sr">Connected peers</caption><thead><tr>${headers.map(h=>`<th scope="col">${h}</th>`).join('')}</tr></thead><tbody>${peers.map(p=>`<tr>
-    <td><bdi>${esc(p.address)}</bdi><small>${p.direction}</small></td>
+    <td><bdi>${esc(p.address)}</bdi><small>${peerRoute(p)}</small></td>
     <td title="${windowText(p)}">${peerTransport(p)}<small>${peerTiming(p)}</small></td>
     <td>${p.interested?'Yes':'No'}</td><td>${p.unchoked?'Open':'Closed'}</td><td>${count(p.pending)}</td>
     <td>${rate(p.down_rate)}<small>${bytes(p.downloaded)} total</small></td>
     <td>${rate(p.up_rate)}<small>${bytes(p.uploaded)} total</small></td></tr>`).join('')}</tbody></table>
     <div class="peer-list">${peers.map(p=>`<div>
-      <bdi>${esc(p.address)}</bdi> · ${p.direction}<br>${peerTransport(p)}${peerTiming(p)?` · ${peerTiming(p)}`:''}
+      <bdi>${esc(p.address)}</bdi> · ${peerRoute(p)}<br>${peerTransport(p)}${peerTiming(p)?` · ${peerTiming(p)}`:''}
       ${windowText(p)?`<br>${windowText(p)}`:''}
       <br>${p.interested?'Interested':'Not interested'} · Slot ${p.unchoked?'open':'closed'} · ${count(p.pending)} pending
       <br>↓ ${rate(p.down_rate)} · ${bytes(p.downloaded)} downloaded
@@ -219,16 +224,19 @@ function peersBody(t){
 function sourcesBody(t){
   const pex=t.pex===undefined?'Not reported':t.pex?'On':'Off';
   return `<div class="tracker"><div>
-    <h3>Tracker status</h3><p>${esc(t.tracker_status)||'No status reported.'}</p>
+    <h3>Tracker status</h3><p>${t.tracker_status==='Discovery off'?'Off':esc(t.tracker_status)||'No status reported.'}</p>
     <dl><dt>Trackers</dt><dd>${t.tracker_count}</dd>
     <dt>Successes / failures</dt><dd>${count(t.tracker_success)} / ${count(t.tracker_failure)}</dd>
     <dt>Private torrent</dt><dd>${t.private_torrent?'Yes':'No'}</dd>
     <dt>Listen port</dt><dd>${t.listen_port||'—'}</dd></dl></div>
     <div><h3>Peer exchange · ${pex}</h3>
     ${t.pex?`<p>${count(t.pex_received)} updates received · ${count(t.pex_sent)} sent<br>${count(t.pex_dials)} connection attempts</p>`:''}
-    ${t.web_seed?`<h3>HTTP web seeds</h3><p>${esc(t.web_seed_status)} · ${bytes(t.web_seed_bytes)} received</p>
-      <p>Mirrors: ${count(t.web_seed_mirrors)} · Requests: ${count(t.web_seed_requests)} · Failures: ${count(t.web_seed_failures)}</p>`:''}
-    </div></div>`;
+    ${t.dht?`<h3>DHT</h3><p>${esc(t.dht_status)}</p>
+      <p>Queries: ${count(t.dht_queries)} · Replies: ${count(t.dht_replies)}<br>Timeouts: ${count(t.dht_timeouts)} · Connection attempts: ${count(t.dht_dials)}</p>`:''}
+    </div>
+    ${t.web_seed?`<div><h3>HTTP web seeds</h3><p>${esc(t.web_seed_status)} · ${bytes(t.web_seed_bytes)} received</p>
+      <p>Mirrors: ${count(t.web_seed_mirrors)} · Requests: ${count(t.web_seed_requests)} · Failures: ${count(t.web_seed_failures)}</p></div>`:''}
+    </div>`;
 }
 function activityChart(t){
   const points=samples(t.id);

@@ -16,8 +16,8 @@ priv fn import_transfer(mut lib: Library, mut e: session.Engine, body: [u8]) -> 
     if !source_ok(lib, args.root, meta) { return problem(400, "The data path conflicts with daemon state.") }
     let dir = storage.open_root(args.root) catch { std.sys.IoError { .. } => return problem(400, "The data directory is unavailable.") }
     defer dir.close_quiet()
-    if meta.private_torrent && (!args.announce || addr.is_some() || args.pex || args.web_seed) {
-        return problem(400, "Private transfers require tracker discovery only. Clear the peer and disable peer exchange and web seeds.")
+    if meta.private_torrent && (!args.announce || addr.is_some() || args.pex || args.web_seed || !args.dht.is_empty()) {
+        return problem(400, "Private transfers require tracker discovery only. Clear the peer and DHT node, and disable peer exchange and web seeds.")
     }
     if args.announce && meta.tracker_count() == 0 { return problem(400, "No trackers are listed.") }
     if kind == .Download && (std.sys.Fs.exists(std.path.join(args.root, meta.name)) ?? true) {
@@ -28,6 +28,11 @@ priv fn import_transfer(mut lib: Library, mut e: session.Engine, body: [u8]) -> 
     let job = session.Job.new(move meta, args.root, kind, addr) catch { std.sys.IoError { .. } => return problem(400, "Cannot prepare transfer.") }
     let digest = std.enc.hex_str(std.crypto.sha256(bytes))
     job.saved_copy("${lib.state}/$digest.torrent")
+    if !args.dht.is_empty() {
+        job.use_dht(args.dht, e.bind) catch {
+            std.sys.IoError { .. } => return problem(400, "Use a different numeric loopback DHT node in the listener's address family.")
+        }
+    }
     if args.web_seed {
         job.use_web_seed() catch {
             std.sys.IoError { .. } => return problem(400, "Web seeds require a public download with a usable loopback HTTP URL.")
@@ -40,7 +45,7 @@ priv fn import_transfer(mut lib: Library, mut e: session.Engine, body: [u8]) -> 
     durable("${lib.state}/$digest.torrent", bytes) catch { std.sys.IoError { .. } => return problem(503, "Cannot save metadata.") }
     lib.manifest.transfers.push(Entry {
         id: move id, digest: move digest, root: args.root, mode: args.mode, connect: args.connect,
-        announce: args.announce, pex: args.pex, web_seed: args.web_seed, paused: false, publishing: false
+        announce: args.announce, pex: args.pex, web_seed: args.web_seed, dht: args.dht, paused: false, publishing: false
     })
     save(mut lib) catch {
         std.sys.IoError { .. } => {
@@ -116,7 +121,7 @@ priv fn advance(mut lib: Library, mut e: session.Engine) -> bool
             save(mut lib)?
             e.compact_seed(i)
         }
-        e.wake_trackers()
+        e.wake_sources()
         if e.jobs[i].state != .Error && lib.manifest.transfers[i].paused { e.suspend(i) }
     } else if e.jobs[i].ready_to_publish() {
         if !lib.manifest.transfers[i].publishing {

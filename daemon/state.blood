@@ -13,6 +13,7 @@ priv struct Entry {
     announce: bool
     pex: bool = false
     web_seed: bool = false
+    dht: str = ""
     paused: bool
     publishing: bool
 }
@@ -158,7 +159,7 @@ priv fn restore(mut lib: Library, mut e: session.Engine)
         if std.enc.hex_str(std.crypto.sha256(bytes)) != entry.digest { fail std.sys.io(.Invalid, invalid) }
         let meta = torrent.inspect_with(bytes, torrent.InspectOptions { web_seeds: entry.web_seed }) catch { _ => fail std.sys.io(.Invalid, invalid) }
         if !source_ok(lib, entry.root, meta) || meta.id() != entry.id ||
-            (meta.private_torrent && (!entry.announce || entry.pex || entry.web_seed)) { fail std.sys.io(.Invalid, invalid) }
+            (meta.private_torrent && (!entry.announce || entry.pex || entry.web_seed || !entry.dht.is_empty())) { fail std.sys.io(.Invalid, invalid) }
         let kind = mode(entry.mode)?
         // A crash between exclusive rename and the second manifest commit
         // leaves 'publishing' set. A visible result must pass a full seed check.
@@ -170,6 +171,7 @@ priv fn restore(mut lib: Library, mut e: session.Engine)
         if entry.paused { job.state = .Paused }
         job.tracking = entry.announce
         job.pex = entry.pex
+        if !entry.dht.is_empty() { job.use_dht(entry.dht, e.bind)? }
         if entry.web_seed {
             if entry.mode != "download" || job.meta.web_seeds.is_empty() {
                 fail std.sys.io(.Invalid, invalid)

@@ -40,6 +40,11 @@ priv fn command(args: [str]) -> Command needs { std.sys.Fs } fails { Usage, std.
             "--download" if add => opts.mode = "download"
             "--announce" if add => opts.announce = true
             "--pex" if add => opts.pex = true
+            "--dht" if add && i + 1 < args.len() && opts.dht.is_empty() => {
+                i += 1
+                if args[i].is_empty() { fail Usage {} }
+                opts.dht = args[i].clone()
+            }
             "--web-seed" if add => opts.web_seed = true
             "--connect" if add && i + 1 < args.len() && opts.connect.is_empty() => {
                 i += 1

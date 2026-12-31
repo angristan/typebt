@@ -35,6 +35,11 @@ priv fn row(mut out: std.bytes.Bytes, j: session.Job, a: session.Activity, port:
     if j.pex {
         out.push_str(",\"pex_received\":${j.pex_received},\"pex_sent\":${j.pex_sent},\"pex_dials\":${j.pex_dials}")
     }
+    if j.dht.phase != .Off {
+        out.push_str(",\"dht\":true,\"dht_queries\":${j.dht.queries},\"dht_replies\":${j.dht.replies}")
+        out.push_str(",\"dht_dials\":${j.dht.dials},\"dht_timeouts\":${j.dht.timeouts},\"dht_status\":")
+        std.json.push_str(mut out, j.dht.phase.label())
+    }
     if j.web.phase != .Off {
         out.push_str(",\"web_seed\":true,\"web_seed_mirrors\":${j.web.mirrors}")
         out.push_str(",\"web_seed_requests\":${j.web.requests},\"web_seed_failures\":${j.web.failures}")

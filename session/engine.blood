@@ -8,6 +8,8 @@ pub linear struct Engine {
     priv metadata_bytes: u64 = 0
     priv listener: std.os.Fd
     priv udp: Option<std.os.Fd>
+    priv protocol: PeerProtocol
+    priv discovery: Discovery
     priv datagrams: DatagramState = DatagramState {}
     priv poll: std.sys.Poller
     priv peers: Vec<Peer>
@@ -45,6 +47,7 @@ pub fn Engine.listen(bind: std.sys.SocketAddr, protocol: PeerProtocol) -> Engine
     needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
     if !local(bind) { fail std.sys.io(.Denied, "peer listener requires loopback") }
     let by_id = std.SecureMap.new<str, u64>()?
+    let dht = discovery()?
     let listener = std.sys.Net.listen(bind, std.sys.ListenOptions {})?
     errdefer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true)?
@@ -54,7 +57,7 @@ pub fn Engine.listen(bind: std.sys.SocketAddr, protocol: PeerProtocol) -> Engine
     std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 0 }, interests(false))?
     let udp: Option<std.os.Fd> = if protocol == .Utp { .Some(open_udp(mut poll, bind.with_port(port))?) } else { .None }
     Engine {
-        bind: bind.with_port(port), udp: move udp, jobs: [], by_id: move by_id, listener: move listener, poll: move poll,
+        bind: bind.with_port(port), protocol, discovery: move dht, udp: move udp, jobs: [], by_id: move by_id, listener: move listener, poll: move poll,
         peers: Vec.new_linear<Peer>(), exchanges: Vec.new_linear<Exchange>(), ranges: Vec.new_linear<WebPipe>()
     }
 }
@@ -91,8 +94,11 @@ pub fn Engine.can_add(engine: Engine, j: Job) -> bool {
     if j.web.phase != .Off && (j.mode != .Download || j.meta.private_torrent || j.meta.web_seeds.is_empty()) {
         return false
     }
+    if j.dht.bootstrap is .Some(addr) && (j.meta.private_torrent || !dht_endpoint(addr, engine.bind)) {
+        return false
+    }
     if j.pex && j.meta.private_torrent { return false }
-    if engine.udp.is_some() && j.target is .Some(target) && target.family() != engine.bind.family() { return false }
+    if engine.protocol == .Utp && j.target is .Some(target) && target.family() != engine.bind.family() { return false }
     engine.jobs.len() < JOB_LIMIT && engine.next_generation <= std.u32.MAX.to_u64() &&
         j.cost <= METADATA_LIMIT - engine.metadata_bytes && available_id(engine, j.meta)
 }
@@ -106,30 +112,41 @@ pub fn Engine.add(mut engine: Engine, move job: Job) fails { std.sys.IoError } {
     engine.next_generation += 1
     engine.next_tracker = 0
     if job.web.phase != .Off { web_wake(mut engine.web, engine.jobs.len()) }
+    if job.dht.bootstrap.is_some() && job.state != .Paused {
+        dht_enable(mut engine.discovery, engine.jobs.len())
+    }
     engine.jobs.push(move job)
 }
 
 priv fn attach(mut e: Engine, move fd: std.os.Fd, addr: std.sys.SocketAddr,
-    job: Option<u64>, phase: Phase, now: u64)
+    target: Option<Dial>, phase: Phase, now: u64)
     needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     errdefer std.sys.Net.close_quiet(move fd)
     if e.peers.len() >= PEER_LIMIT || !allowed_peer(addr) { fail std.sys.io(.Denied, "peer limit or policy") }
     let token = e.next_token
     e.next_token += 1
-    let writing = job.is_some()
+    let writing = target.is_some()
     std.sys.Poll.register_fd(mut e.poll, fd.borrow(), std.sys.Token { raw: token }, interests(writing))?
-    add_peer(mut e, .Tcp(move fd), addr, job, phase, token, now)
+    add_peer(mut e, .Tcp(move fd), addr, target, phase, token, now)
 }
 
 priv fn add_peer(mut e: Engine, move stream: PeerStream, addr: std.sys.SocketAddr,
-    job: Option<u64>, phase: Phase, token: u64, now: u64) {
-    let direction = if job.is_some() { Direction.Outbound } else { Direction.Inbound }
+    target: Option<Dial>, phase: Phase, token: u64, now: u64) {
+    let direction = if target.is_some() { Direction.Outbound } else { Direction.Inbound }
     let writing = direction == .Outbound
     let data = ChannelState { token, rates: Rates { sampled: now } }
+    let job: Option<u64> = .None
+    let origin = PeerOrigin.Direct
     if e.bind.family() == addr.family() { data.ext.listen_port = .Some(e.bind.port()) }
-    if job is .Some(i) { data.tx = peer_hello(e.jobs[i], e.jobs[i].meta.info_hash) }
+    if target is .Some(t) {
+        job = .Some(t.job)
+        origin = t.origin
+        data.v2 = t.v2
+        let key = if t.v2 { e.jobs[t.job].meta.v2_key() } else { e.jobs[t.job].meta.info_hash }
+        data.tx = peer_hello(e.jobs[t.job], key)
+    }
     e.peers.push_linear(Peer {
-        stream: move stream, addr, token, direction, job, phase, data: move data, writing,
+        stream: move stream, addr, token, direction, origin, job, phase, data: move data, writing,
         opened: now, last_rx: now, last_tx: now
     })
 }
@@ -174,21 +191,21 @@ priv fn accept(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll, std.o
     }
 }
 
-priv fn dial(mut e: Engine, index: u64, addr: std.sys.SocketAddr, now: u64)
+priv fn dial(mut e: Engine, target: Dial, addr: std.sys.SocketAddr, now: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
     if !allowed_peer(addr) || addr == e.bind { fail std.sys.io(.Denied, "peer address") }
     if e.peers.len() >= PEER_LIMIT { return }
     for peer in e.peers {
-        if peer.job == .Some(index) && peer.addr == addr { return }
+        if peer.job == .Some(target.job) && peer.addr == addr { return }
     }
-    if e.udp.is_some() {
-        dial_utp(mut e, index, addr, now)?
+    if e.protocol == .Utp {
+        dial_utp(mut e, target, addr, now)?
         return
     }
     let start = std.sys.Net.connect_start(addr)?
     match move start {
-        .Connected { fd } => attach(mut e, move fd, addr, .Some(index), .Handshake, now)?
-        .InProgress { fd } => attach(mut e, move fd, addr, .Some(index), .Connecting, now)?
+        .Connected { fd } => attach(mut e, move fd, addr, .Some(target), .Handshake, now)?
+        .InProgress { fd } => attach(mut e, move fd, addr, .Some(target), .Connecting, now)?
     }
 }
 
@@ -252,7 +269,7 @@ priv fn maintain(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll, std
         sample(mut e.jobs[index].rates, now)
         if !e.jobs[index].active() || e.jobs[index].next_dial > now { continue }
         if e.jobs[index].target is .Some(target) {
-            if (try dial(mut e, index, target, now)).is_err() { e.dropped += 1 }
+            if (try dial(mut e, Dial { job: index }, target, now)).is_err() { e.dropped += 1 }
             e.jobs[index].next_dial = now + e.jobs[index].retry_seconds * SECOND
             e.jobs[index].retry_seconds = std.num.min(60, e.jobs[index].retry_seconds * 2)
         }
@@ -322,7 +339,8 @@ pub fn Engine.tick(mut e: Engine, timeout_ns: u64)
     if !e.shutting_down && (!e.ranges.is_empty() || !e.web.waiting.is_empty()) {
         wait = service_web(mut e, now, wait)
     }
-    if e.udp.is_some() {
+    if !e.shutting_down { wait = service_dht(mut e, now, wait) }
+    if e.protocol == .Utp {
         wait = service_datagrams(mut e, now, wait)?
     }
     let n = std.sys.Poll.wait(mut e.poll, mut e.events, .Some(wait))?

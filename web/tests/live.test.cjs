@@ -122,10 +122,29 @@ test('real daemon: operator lifecycle, file pagination, viewer and preserved sou
   await page.setViewportSize({width:1280,height:800});
   await $('[name=metadata]').fill(source.metadata);
   await $('[name=root]').fill(root);
+  // A silent, explicit loopback node should produce one observed timeout.
+  // Leave KRPC reply and token checks to tests/test_dht.py.
+  const node=require('node:dgram').createSocket('udp4');
+  const probes=[];
+  node.on('message',(msg,addr)=>probes.push({msg,addr}));
+  await new Promise((resolve,reject)=>node.once('error',reject).bind(0,'127.0.0.1',resolve));
+  t.after(()=>node.close());
+  const bootstrap=`127.0.0.1:${node.address().port}`;
+  await $('[name=dht]').fill(bootstrap);
   await $('#import .primary').click();
   await confirmed('Torrent added');
   await $('#rows .status.seed').waitFor();
   await $('#rows button').click();
+  await $('#tab2').click();
+  await page.getByText(/Timeouts: 1 · Connection attempts: 0/).waitFor();
+  assert.equal(probes.length,1);
+  assert.equal(probes[0].addr.address,'127.0.0.1');
+  assert.ok(probes[0].msg.includes('9:get_peers'));
+  const detail=await $('.tracker').innerText();
+  assert.equal(await $('.tracker dd').last().innerText(),String(probes[0].addr.port));
+  assert.ok(detail.includes('Queries: 1 · Replies: 0')&&!detail.includes(bootstrap));
+  await capture('dht-retry');
+  await $('#tab0').click();
   await page.getByText('No connected peers. Demand is unknown.',{exact:true}).waitFor();
   assert.equal(await $('.finding p').count(),1);
   await $('#act').click();

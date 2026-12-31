@@ -1,0 +1,191 @@
+namespace session
+
+// Only live lookups keep a shortlist, outstanding transactions or tokens.
+// The daemon has no global bootstrap list. Each job names its first node.
+priv const DHT_LOOKUPS: u64 = 16
+priv const DHT_FANOUT: u64 = 3
+priv const DHT_SEARCH: u64 = 16
+priv const DHT_CLOSEST: u64 = 8
+priv const DHT_CONTACTS: u64 = 32
+priv const DHT_REQUEST_TIMEOUT: u64 = 2 * SECOND
+priv const DHT_LOOKUP_TIMEOUT: u64 = 20 * SECOND
+
+@derive(Copy, Eq)
+pub enum DhtPhase { Off, Waiting, Looking, Announcing, Announced, Partial, Retry, Unavailable, Paused }
+
+pub fn DhtPhase.label(phase: DhtPhase) -> str {
+    match phase {
+        .Off => "Off"
+        .Waiting => "Waiting for discovery"
+        .Looking => "Looking for peers"
+        .Announcing => "Announcing to nearby nodes"
+        .Announced => "Announce confirmed"
+        .Partial => "Announce confirmed for one hybrid swarm"
+        .Retry => "No confirmed announce. Waiting to retry"
+        .Unavailable => "Cannot open the local UDP port"
+        .Paused => "Discovery paused"
+    }
+}
+
+pub struct DhtState {
+    pub phase: DhtPhase = .Off
+    pub queries: u64 = 0
+    pub replies: u64 = 0
+    pub dials: u64 = 0
+    pub timeouts: u64 = 0
+    priv bootstrap: Option<std.sys.SocketAddr> = .None
+    priv due: u64 = 0
+    priv backoff: u64 = 15
+    priv skip: [u8; 2] = [0; 2]
+    priv early: bool = false
+}
+
+priv fn dht_endpoint(address: std.sys.SocketAddr, bind: std.sys.SocketAddr) -> bool {
+    allowed_peer(address) && address.family() == bind.family() && address != bind
+}
+
+pub fn Job.use_dht(mut j: Job, target: str, bind: std.sys.SocketAddr) fails { std.sys.IoError } {
+    let addr = endpoint(target, false)?
+    if j.meta.private_torrent || target != addr.text() || !dht_endpoint(addr, bind) {
+        fail std.sys.io(.Denied, "DHT requires a public transfer and a distinct loopback node in the listener family")
+    }
+    j.dht.bootstrap = .Some(addr)
+    j.dht.phase = if j.state == .Paused { DhtPhase.Paused } else { DhtPhase.Waiting }
+}
+
+priv struct DhtContact {
+    node: torrent.DhtNode
+    token: Vec<u8> = []
+}
+
+priv struct DhtProbe {
+    address: std.sys.SocketAddr
+    expected: Option<[u8; 20]>
+    method: torrent.DhtMethod
+    transaction: Vec<u8>
+    deadline: u64
+}
+
+priv struct Lookup {
+    job: u64
+    generation: u64
+    hash: [u8; 20]
+    deadline: u64
+    visited: Vec<torrent.DhtNode> = []
+    frontier: Vec<DhtContact> = []
+    closest: Vec<DhtContact> = []
+    probes: Vec<DhtProbe> = []
+    peers: Vec<std.sys.SocketAddr> = []
+    cursor: DialCursor = DialCursor {}
+    announcing: bool = false
+    confirmed: bool = false
+    primary: Option<bool> = .None
+}
+
+priv fn lookup(job: u64, generation: u64, hash: [u8; 20], bootstrap: std.sys.SocketAddr, now: u64) -> Lookup {
+    let entry = DhtContact { node: torrent.DhtNode { id: [0; 20], address: bootstrap } }
+    Lookup { job, generation, hash, deadline: now + DHT_LOOKUP_TIMEOUT, frontier: [move entry] }
+}
+
+// Compare 160-bit XOR distances in network order. Keep the nearest node
+// last for constant-time removal. A repeated address never buys a new turn.
+priv fn nearer(a: [u8; 20], b: [u8; 20], target: [u8; 20]) -> bool {
+    for k in 0..20 {
+        if a[k] != b[k] { return (a[k] ^ target[k]) < (b[k] ^ target[k]) }
+    }
+    false
+}
+
+priv fn shortlist(mut list: Vec<DhtContact>, move entry: DhtContact, hash: [u8; 20], limit: u64) {
+    for other in list {
+        if other.node.id == entry.node.id || other.node.address == entry.node.address { return }
+    }
+    if list.len() == limit {
+        if !nearer(entry.node.id, list[0].node.id, hash) { return }
+        let _ = list.try_remove(0)
+    }
+    let i = list.len()
+    list.push(move entry)
+    while i > 0 && nearer(list[i - 1].node.id, list[i].node.id, hash) {
+        list.swap(i - 1, i)
+        i -= 1
+    }
+}
+
+priv fn dht_referrals(mut l: Lookup, move reply: torrent.DhtReply, responder: std.sys.SocketAddr,
+    bind: std.sys.SocketAddr, identity: [u8; 20]) {
+    // Bootstrap IDs are learned from the first matched reply. A referred
+    // node must have answered with exactly the ID in its compact record.
+    if l.visited[0].address == responder { l.visited[0].id = reply.id }
+    for n in reply.nodes {
+        if !dht_endpoint(n.address, bind) || n.id == identity { continue }
+        let known = for old in l.visited {
+            if old.address == n.address || old.id == n.id { break true }
+        } else { false }
+        if !known { shortlist(mut l.frontier, DhtContact { node: n }, l.hash, DHT_SEARCH) }
+    }
+    for addr in reply.values {
+        if l.peers.len() == DHT_CONTACTS { break }
+        if dht_endpoint(addr, bind) && !l.peers.contains(addr) { l.peers.push(addr) }
+    }
+    let n = torrent.DhtNode { id: reply.id, address: responder }
+    shortlist(mut l.closest, DhtContact { node: n, token: move reply.token }, l.hash, DHT_CLOSEST)
+}
+
+priv fn dht_want(bind: std.sys.SocketAddr) -> torrent.DhtWant {
+    torrent.DhtWant { ipv4: bind.is_v4(), ipv6: !bind.is_v4() }
+}
+
+// A token belongs to one responding address and one lookup. BEP 43 allows
+// a client to discover and announce without accepting incoming KRPC queries.
+priv fn dht_next(mut l: Lookup, bind: std.sys.SocketAddr, identity: [u8; 20], move tx: Vec<u8>, now: u64)
+    -> Option<Vec<u8>> fails { torrent.Error } {
+    if l.probes.len() == DHT_FANOUT || now >= l.deadline { return .None }
+    let query = torrent.DhtQuery {
+        id: identity, transaction: move tx, method: .GetPeers { info_hash: l.hash }, read_only: true
+    }
+    let expected: Option<[u8; 20]> = .None
+    let dest = bind
+    if !l.announcing && l.visited.len() < DHT_SEARCH && !l.frontier.is_empty() {
+        let .Some(contact) = l.frontier.try_pop() else { return .None }
+        if !l.visited.is_empty() { expected = .Some(contact.node.id) }
+        dest = contact.node.address
+        l.visited.push(contact.node)
+        query.want = dht_want(bind)
+    } else {
+        if !l.announcing && !l.probes.is_empty() { return .None }
+        l.announcing = true
+        let .Some(contact) = l.closest.try_pop() else { return .None }
+        expected = .Some(contact.node.id)
+        dest = contact.node.address
+        query.method = .AnnouncePeer { info_hash: l.hash, port: bind.port(), implied_port: false }
+        query.token = move contact.token
+    }
+    let bytes = torrent.dht_query(query)?
+    l.probes.push(DhtProbe {
+        address: dest, expected, method: query.method, transaction: move query.transaction,
+        deadline: now + DHT_REQUEST_TIMEOUT
+    })
+    .Some(move bytes)
+}
+
+priv fn dht_can_send(l: Lookup) -> bool {
+    if l.probes.len() == DHT_FANOUT { return false }
+    if !l.announcing && !l.frontier.is_empty() && l.visited.len() < DHT_SEARCH { return true }
+    !l.closest.is_empty() && (l.announcing || l.probes.is_empty())
+}
+
+priv fn dht_accept(mut l: Lookup, index: u64, src: [u8], bind: std.sys.SocketAddr, identity: [u8; 20]) -> bool {
+    let result = torrent.parse_dht_reply(src, l.probes[index].transaction, l.probes[index].method) catch {
+        torrent.Error { .. } => return false
+    }
+    if move result is .Reply(reply) {
+        if reply.id == identity || (l.probes[index].expected is .Some(id) && reply.id != id) { return false }
+        if l.probes[index].method is .GetPeers {
+            let from = l.probes[index].address
+            dht_referrals(mut l, move reply, from, bind, identity)
+        } else { l.confirmed = true }
+    }
+    let _ = l.probes.swap_remove(index) catch { std.NotFound {} => return false }
+    true
+}

@@ -29,6 +29,7 @@ python3 -I -B tests/test_reference_magnet_v2.py
 python3 -I -B tests/interop.py build/typebt
 python3 -I -B tests/test_daemon.py build/typebtd build/typebt build/index.html
 python3 -I -B tests/test_webseed.py build/typebtd build/typebt build/index.html
+python3 -I -B tests/test_dht.py build/typebtd build/typebt build/index.html
 
 if [[ ${TYPEBT_BROWSER:-0} == 1 ]]; then
   TYPEBTD="$PWD/build/typebtd" node --test web/tests/*.test.cjs
@@ -40,6 +41,8 @@ if [[ ${TYPEBT_REFERENCE:-0} == 1 ]]; then
   python3 -I -B tests/reference_magnet_v2.py build/typebt
   python3 -I -B tests/reference_webseed.py baseline
   python3 -I -B tests/reference_webseed.py build/typebt
+  python3 -I -B tests/reference_dht.py baseline
+  python3 -I -B tests/reference_dht.py build/typebt
   python3 -I -B tests/reference_pex.py baseline
   python3 -I -B tests/reference_pex.py build/typebt
   python3 -I -B tests/reference_utp.py baseline

@@ -83,7 +83,7 @@ test('TypeBT local lab',async t=>{
     await $('#auth button.primary').click();
     await p.getByText('No transfers yet').waitFor();
     await $('#add').click();
-    const body={metadata:'/tmp/test.torrent',root:'/tmp/data',connect:'127.0.0.1:42',mode:'download',announce:false,pex:false,web_seed:false};
+    const body={metadata:'/tmp/test.torrent',root:'/tmp/data',connect:'127.0.0.1:42',mode:'download',announce:false,pex:false,web_seed:false,dht:''};
     assert.equal(await $('[name=pex]').isChecked(),false);
     assert.equal(await $('[name=announce]').isChecked(),false);
     for(const field of ['metadata','root','connect'])await $(`[name=${field}]`).fill(body[field]);
@@ -237,11 +237,47 @@ test('TypeBT local lab',async t=>{
     await $('[name=mode]').selectOption('download');
     assert.ok(!await mirror.isChecked());
   });
+  await example('DHT requires a specific, valid node and displays verified observations',async(p,$,api)=>{
+    await $('#add').click();
+    const node=$('[name=dht]');
+    assert.equal(await node.inputValue(),'');
+    await $('[name=metadata]').fill('/tmp/source.torrent');
+    await $('[name=root]').fill('/tmp/root');
+    for(const bad of ['localhost:5123','[::1]:65536','127.0.0.1:0','127.0.0.1:001']){
+      await node.fill(bad);
+      await $('#import .primary').click();
+      assert.equal(api.writes.length,0);
+      assert.match(await $('#import [role=alert]').innerText(),/DHT node/);
+      assert.equal(await node.evaluate(el=>document.activeElement===el),true);
+    }
+    await node.fill('127.0.0.1:6881');
+    await $('[name=metadata]').fill('/tmp/other.torrent');
+    assert.equal(await node.inputValue(),'');
+    await node.fill('[::1]:60123');
+    await $('#import .primary').click();
+    await $('#notice').waitFor();
+    assert.equal(api.writes[0][1].dht,'[::1]:60123');
+    Object.assign(api.items[0],{private_torrent:false,tracker_status:'Discovery off',pex:false,dht:true,dht_queries:5,dht_replies:3,
+      dht_timeouts:2,dht_dials:1,dht_status:hostile});
+    await $('.record').first().click();
+    await $('#tab2').click();
+    await p.getByText('DHT',{exact:true}).waitFor();
+    assert.equal(await $('#x').count(),0);
+    const detail=await $('.tracker').innerText();
+    assert.ok(detail.includes(hostile));
+    assert.match(detail,/Queries: 5 · Replies: 3/);
+    assert.doesNotMatch(detail,/Discovery off/);
+    assert.equal(await $('.tracker h3+p').first().textContent(),'Off');
+    assert.match(detail,/Timeouts: 2 · Connection attempts: 1/);
+    assert.ok(!detail.includes('[::1]:60123'));
+    assert.equal(await $('#panel').evaluate(el=>el.scrollWidth-el.clientWidth),0);
+  },{width:320,height:640,n:1});
   await example('IPv6 peer, tracker opt-in and viewer credential changes',async(p,$,api)=>{
     await $('#add').click();
     await $('[name=metadata]').fill('/tmp/source.torrent');
     await $('[name=root]').fill('/tmp/root');
     await $('[name=connect]').fill('[::1]:65001');
+    await $('[name=dht]').fill('[::1]:49001');
     await $('[name=announce]').check();
     await $('[name=pex]').check();
     if(process.env.REVIEW)await $('#dialog').screenshot({path:'build/web-review/add.png'});
@@ -249,7 +285,9 @@ test('TypeBT local lab',async t=>{
     await $('#notice').waitFor();
     assert.equal(api.writes[0][1].announce,true);
     assert.equal(api.writes[0][1].pex,true);
-    Object.assign(api.items[0],{private_torrent:false,pex:true,pex_received:4,pex_sent:3,pex_dials:2});
+    Object.assign(api.items[0],{private_torrent:false,pex:true,pex_received:4,pex_sent:3,pex_dials:2,
+      dht:true,dht_queries:5,dht_replies:4,dht_dials:1,dht_timeouts:1,dht_status:'Announce confirmed',
+      web_seed:true,web_seed_bytes:524288,web_seed_requests:4,web_seed_mirrors:2,web_seed_failures:0,web_seed_status:'Download complete'});
     await $('#tab2').click();
     await p.getByText('Peer exchange · On').waitFor();
     assert.match(await $('.tracker').innerText(),/4 updates received · 3 sent/);
@@ -316,8 +354,9 @@ test('TypeBT local lab',async t=>{
     const row=api.items[0],older=row.peer_list[0];
     const utp={...older,transport:'utp',protocol:'v2',utp_rtt_us:18700,utp_window:24576,
       retransmissions:1,address:'[::1]:49101',pending:3,up_rate:7654321};
-    const tcp={...older,transport:'tcp',protocol:'v1',direction:'outbound',
+    const tcp={...older,transport:'tcp',protocol:'v1',direction:'outbound',source:'dht',
       address:'127.0.0.1:49102',retransmissions:0,utp_rtt_us:0};
+    row.private_torrent=false;
     row.peer_list=[utp,tcp,older];
     row.peers=row.interested=row.unchoked=3;
     row.pending=3;
@@ -326,6 +365,7 @@ test('TypeBT local lab',async t=>{
     assert.match(await $('.subtable tbody tr').first().innerText(),/µTP · v2/);
     assert.equal(await $('.subtable [title="Congestion window: 24.0 KiB"]').count(),1);
     assert.match(await $('.subtable tbody tr').nth(1).innerText(),/TCP · v1/);
+    assert.match(await $('.subtable tbody tr').nth(1).innerText(),/outbound · DHT/);
     assert.doesNotMatch(await $('.subtable tbody tr').nth(1).innerText(),/RTT|retr/);
     assert.doesNotMatch(await $('.subtable tbody tr').last().innerText(),/TCP|µTP|RTT|retry/);
     for(const [width,height] of [[1280,800],[761,740],[320,640]]){
@@ -337,6 +377,7 @@ test('TypeBT local lab',async t=>{
         await $('#tab1').click();
         await $('.peer-list').getByText(/18.7 ms RTT/).waitFor();
         assert.match(await $('.peer-list').innerText(),/Congestion window: 24.0 KiB/);
+        assert.match(await $('.peer-list').innerText(),/outbound · DHT/);
       }
       assert.ok(await $('#panel').evaluate(el=>el.scrollWidth<=el.clientWidth));
       if(process.env.REVIEW)await $('#inspector').screenshot({path:`build/web-review/peers-${width}.png`});

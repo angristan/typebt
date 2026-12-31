@@ -111,6 +111,15 @@ priv fn dht_flag(tree: Index, src: [u8], parent: u64, key: str) -> bool fails { 
     n == 1
 }
 
+/// Match an outstanding request on a shared UDP socket before decoding
+/// the method-specific result. Full reply validation is still required.
+pub fn dht_transaction_id(src: [u8]) -> [u8] from { src } fails { Error } {
+    let tree = dht_packet(src)?
+    let tx = dht_bytes(tree, src, 0, "t")?
+    dht_transaction(tx)?
+    tx
+}
+
 priv fn dht_transaction(bytes: [u8]) fails { Error } {
     if bytes.is_empty() || bytes.len() > DHT_TRANSACTION_LIMIT { fail invalid(0, "invalid KRPC transaction") }
 }

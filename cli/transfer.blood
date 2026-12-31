@@ -5,6 +5,7 @@ priv struct Options {
     announce: bool = false
     pex: bool = false
     web_seed: bool = false
+    dht: str = ""
     protocol: session.PeerProtocol = .Tcp
     target: Option<std.sys.SocketAddr> = .None
 }
@@ -17,6 +18,11 @@ priv fn net_options(args: [str]) -> Options fails { Usage, std.sys.IoError } {
             "--announce" => opts.announce = true
             "--pex" => opts.pex = true
             "--web-seed" => opts.web_seed = true
+            "--dht" if i + 1 < args.len() && opts.dht.is_empty() => {
+                i += 1
+                if args[i].is_empty() { fail Usage {} }
+                opts.dht = args[i].clone()
+            }
             "--utp" => opts.protocol = .Utp
             "--listen" if i + 1 < args.len() => {
                 i += 1
@@ -51,6 +57,7 @@ priv fn transfer(args: [str]) -> u8
     job.tracking = opts.announce
     job.pex = opts.pex
     if opts.web_seed { job.use_web_seed()? }
+    if !opts.dht.is_empty() { job.use_dht(opts.dht, opts.listen_addr)? }
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer {
         signals.close() catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("typebt: signal cleanup failed") }
@@ -75,6 +82,7 @@ priv fn transfer(args: [str]) -> u8
     engine.add(move job)?
     std.sys.Stdio.write_out("listening ${engine.bind.text()}\n")?
     let status: u8 = 0
+    let reported_udp = false
     while std.sys.Signals.try_recv(signals)?.is_none() {
         if engine.jobs[0].ready_to_publish() {
             engine.jobs[0].publish()?
@@ -92,7 +100,12 @@ priv fn transfer(args: [str]) -> u8
             break
         }
         engine.tick(100_000_000)?
-        if opts.web_seed && !opts.announce && opts.target.is_none() && !opts.pex &&
+        let unavailable = engine.jobs[0].dht.phase == .Unavailable
+        if unavailable && !reported_udp {
+            std.sys.Stdio.eprintln("typebt: cannot open the DHT UDP port; TCP is still available, discovery will retry")
+        }
+        reported_udp = unavailable
+        if opts.web_seed && opts.dht.is_empty() && !opts.announce && opts.target.is_none() && !opts.pex &&
             engine.web_stalled(0) {
             std.sys.Stdio.eprintln("typebt: no working HTTP web seed")
             status = 1

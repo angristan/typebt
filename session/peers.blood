@@ -11,13 +11,32 @@ priv enum Direction { Inbound, Outbound }
 @derive(Copy, Eq)
 priv enum Phase { Connecting, Handshake, Ready, Closing }
 
+@derive(Copy, Eq)
+priv enum PeerOrigin { Direct, Tracker, Pex, Dht }
+
+priv fn source_label(o: PeerOrigin) -> str {
+    match o {
+        .Direct => "direct"
+        .Tracker => "tracker"
+        .Pex => "pex"
+        .Dht => "dht"
+    }
+}
+
+@derive(Copy)
+priv struct Dial {
+    job: u64
+    origin: PeerOrigin = .Direct
+    v2: bool = false
+}
+
 priv linear struct Peer {
     stream: PeerStream
     pending_udp: std.bytes.Bytes = std.bytes.Bytes.new()
     token: u64
     addr: std.sys.SocketAddr
     direction: Direction
-    via_pex: bool = false
+    origin: PeerOrigin = .Direct
     phase: Phase
     job: Option<u64>
     rx: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -85,6 +104,7 @@ priv fn peer_handshake(mut p: Peer, jobs: [Job], by_id: std.SecureMap<str, u64>)
     // hash; the receiver accepts by sending the truncated v2 hash back.
     let hybrid = j.meta.format == .Hybrid
     let received_v2 = j.meta.format == .V2 || (hybrid && std.bytes.eq(bytes[28..48], j.meta.v2_key()))
+    if p.data.v2 && !received_v2 { fail protocol_error() }
     let received_key = if received_v2 { j.meta.v2_key() } else { j.meta.info_hash }
     let _ = wire.check_handshake(bytes, received_key, j.peer_id) catch { _ => fail protocol_error() }
     let v2 = received_v2 || (hybrid && p.direction == .Inbound && (bytes[27] & 16) != 0)

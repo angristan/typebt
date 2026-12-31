@@ -1,0 +1,150 @@
+namespace session
+
+// Waiting for a peer slot must never tie up a KRPC lookup. A completed
+// search contributes at most one bounded list, with its original deadline.
+// Across the session we retain at most 64 * 32 contact addresses here.
+priv const DHT_DIAL_BATCHES: u64 = 64
+priv const DHT_DIALS: u64 = 8
+priv const DHT_LIVE_PEERS: u64 = 16
+priv const DHT_PER_LOOKUP: u64 = 4
+
+@derive(Copy)
+priv struct DialCursor {
+    next: u64 = 0
+    attempts: u64 = 0
+}
+
+priv struct DhtDials {
+    job: u64
+    generation: u64
+    swarm: u64
+    deadline: u64
+    peers: Vec<std.sys.SocketAddr>
+    cursor: DialCursor
+}
+
+priv fn dht_waiting(d: Discovery, job: u64) -> bool {
+    for batch in d.waiting { if batch.job == job { return true } }
+    false
+}
+
+priv fn dht_retry_contacts(mut state: DhtState, now: u64) {
+    // The regular announcement delay may still be undecided (e.g. the
+    // other swarm on a hybrid). Do not admit a second concurrent lookup.
+    if state.due == std.u64.MAX { state.early = true }
+    else { state.due = std.num.min(state.due, now + 15 * SECOND) }
+}
+
+// Each reply appends distinct addresses. Once a response extends beyond
+// the previous cursor, the untried suffix is available immediately. Only
+// a finished, shorter list needs to wrap back to its first address.
+priv fn dht_position(cursor: DialCursor, skip: u8, count: u64) -> DialCursor {
+    if cursor.next == 0 && skip.to_u64() < count { return DialCursor { next: skip.to_u64() } }
+    cursor
+}
+
+// Detach only addresses and their progress. Discard tokens and node IDs.
+priv fn dht_queue(mut d: Discovery, pos: u64, mut state: DhtState, now: u64) {
+    if d.active[pos].peers.is_empty() || (!d.active[pos].announcing && now < d.active[pos].deadline) { return }
+    let peers = std.mem.replace(mut d.active[pos].peers, [])
+    let swarm: u64 = if d.active[pos].primary.is_some() { 1 } else { 0 }
+    let skip = state.skip[swarm]
+    let cursor = dht_position(d.active[pos].cursor, skip, peers.len())
+    if cursor.next == peers.len() {
+        state.skip[swarm] = 0
+        return
+    }
+    if d.waiting.len() == DHT_DIAL_BATCHES {
+        state.skip[swarm] = cursor.next.to_u8()
+        dht_retry_contacts(mut state, now)
+        return
+    }
+    d.waiting.push(DhtDials {
+        job: d.active[pos].job, generation: d.active[pos].generation, swarm,
+        deadline: d.active[pos].deadline, peers: move peers, cursor
+    })
+}
+
+// Skip duplicates even when all slots are occupied. Only an eligible,
+// untried address should keep a batch alive or schedule an early retry.
+priv fn dht_attempt(mut e: Engine, target: Dial, addr: std.sys.SocketAddr, now: u64,
+    mut cursor: DialCursor, mut active: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if !discovery_candidate(e, target.job, addr) {
+        cursor.next += 1
+        return true
+    }
+    if cursor.attempts == DHT_PER_LOOKUP || active >= DHT_LIVE_PEERS ||
+        e.peers.len() >= PEER_LIMIT || e.discovery.dials >= DHT_DIALS { return false }
+    cursor.next += 1
+    cursor.attempts += 1
+    e.discovery.dials += 1
+    e.jobs[target.job].dht.dials += 1
+    let before = e.peers.len()
+    if (try dial(mut e, target, addr, now)).is_err() { e.dropped += 1 }
+    if e.peers.len() > before { active += 1 }
+    true
+}
+
+// Keep the original list until the end of get_peers for deduplication.
+priv fn dht_early(mut e: Engine, pos: u64, now: u64, mut active: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let count = e.discovery.active[pos].peers.len()
+    if count == 0 { return false }
+    let job = e.discovery.active[pos].job
+    let swarm: u64 = if e.discovery.active[pos].primary.is_some() { 1 } else { 0 }
+    let skip = e.jobs[job].dht.skip[swarm]
+    if skip.to_u64() >= count { return false }
+    let target = Dial { job, origin: .Dht, v2: swarm == 1 }
+    let cursor = dht_position(e.discovery.active[pos].cursor, skip, count)
+    while cursor.next < count {
+        let addr = e.discovery.active[pos].peers[cursor.next]
+        if !dht_attempt(mut e, target, addr, now, mut cursor, mut active) { break }
+    }
+    e.discovery.active[pos].cursor = cursor
+    cursor.next < count && cursor.attempts < DHT_PER_LOOKUP
+}
+
+priv fn dht_dial(mut e: Engine, now: u64, maximum: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let active: u64 = 0
+    for p in e.peers { if p.origin == .Dht { active += 1 } }
+    let wait = maximum
+    let pos: u64 = 0
+    while pos < e.discovery.waiting.len() {
+        let job = e.discovery.waiting[pos].job
+        let valid = job < e.jobs.len() && e.jobs[job].generation == e.discovery.waiting[pos].generation &&
+            dht_eligible(e.jobs[job])
+        if !valid {
+            let _ = e.discovery.waiting.try_remove(pos)
+            continue
+        }
+        let count = e.discovery.waiting[pos].peers.len()
+        let deadline = e.discovery.waiting[pos].deadline
+        let swarm = e.discovery.waiting[pos].swarm
+        let cursor = e.discovery.waiting[pos].cursor
+        let target = Dial { job, origin: .Dht, v2: swarm == 1 }
+        while now < deadline && cursor.next < count {
+            let addr = e.discovery.waiting[pos].peers[cursor.next]
+            if !dht_attempt(mut e, target, addr, now, mut cursor, mut active) { break }
+        }
+        if cursor.next == count || now >= deadline || cursor.attempts == DHT_PER_LOOKUP {
+            // Resume at the next untried address on a stable response.
+            // Independent cursors keep a hybrid's two swarms separate.
+            e.jobs[job].dht.skip[swarm] = if cursor.next < count { cursor.next.to_u8() } else { 0 }
+            if cursor.next < count { dht_retry_contacts(mut e.jobs[job].dht, now) }
+            let _ = e.discovery.waiting.try_remove(pos)
+            continue
+        }
+        e.discovery.waiting[pos].cursor = cursor
+        wait = std.num.min(wait, deadline - now)
+        pos += 1
+    }
+    let waiting = !e.discovery.waiting.is_empty()
+    for i in 0..e.discovery.active.len() {
+        if dht_early(mut e, i, now, mut active) { waiting = true }
+    }
+    if e.discovery.dials >= DHT_DIALS && waiting {
+        wait = std.num.min(wait, e.discovery.window - now)
+    }
+    wait
+}

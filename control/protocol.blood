@@ -9,6 +9,7 @@ pub struct Import {
     pub announce: bool = false
     pub pex: bool = false
     pub web_seed: bool = false
+    pub dht: str = ""
 }
 
 pub fn hex(s: str, length: u64) -> bool {
