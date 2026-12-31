@@ -208,3 +208,61 @@ test "a cooperating writer invalidates even the already confirmed prefix of a wi
         assert std.sys.Fs.read_text("$root/X/part-0")? == "x"
     }
 }
+
+priv fn narrow_meta(data: str, width: u64) -> torrent.Meta fails { torrent.Error } {
+    let count = (data.len() + width - 1) / width
+    let src = std.bytes.Bytes.new()
+    src.push_str("d4:infod6:lengthi${data.len()}e4:name1:X12:piece lengthi${width}e6:pieces${count * 20}:")
+    for i in 0..count {
+        let end = std.num.min((i + 1) * width, data.len())
+        src.push_bytes(std.crypto.sha1(data[i * width..end]))
+    }
+    src.push_str("ee")
+    torrent.inspect(src)?
+}
+
+test "seed verification bounds tiny runs and stops at trusted holes and short tails" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = fixture_dir()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let data = std.text.repeat("abc", PIECES_PER_READ + 4)
+        let m = narrow_meta("${data}d", 3)?
+        std.sys.write_text("$root/X", "${data}d")?
+        let dir = open_root(root)?
+        defer dir.close_quiet()
+        let c = Check.start(m, dir)?
+        mark(mut c.bits, PIECES_PER_READ + 2)
+        account_reuse(mut c, m, 0, m.piece_count())
+        assert !c.advance(m, dir)?
+        assert c.report.verified == PIECES_PER_READ && c.report.bytes_read == 3 * PIECES_PER_READ
+        assert !c.advance(m, dir)?
+        assert c.cursor == PIECES_PER_READ + 2
+        assert c.advance(m, dir)?
+        assert c.complete() && c.report.bytes_read == data.len() - 2
+        assert c.report.reused == 1 && c.report.verified_bytes == data.len() + 1
+        let single = Check.start(m, dir)?
+        single.step(m, dir)?
+        assert single.report.verified == 1 && single.report.bytes_read == 3
+    }
+}
+
+test "seed runs respect the byte ceiling and check later file generations" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = fixture_dir()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let data = std.text.repeat("x", CHUNK + 1)
+        let m = narrow_meta(data, 16384)?
+        std.sys.write_text("$root/X", data)?
+        let dir = open_root(root)?
+        defer dir.close_quiet()
+        let c = Check.start(m, dir)?
+        assert !c.advance(m, dir)?
+        assert c.report.verified == CHUNK / 16384 && c.report.bytes_read == CHUNK
+        std.sys.Fs.rename("$root/X", "$root/saved")?
+        std.sys.write_text("$root/X", data)?
+        assert (try c.advance(m, dir)).is_err()
+        assert c.report.unchecked == 1
+    }
+}

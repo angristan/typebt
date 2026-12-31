@@ -343,7 +343,7 @@ priv fn advance_download(mut c: DownloadCheck, m: torrent.Meta, root: str) -> bo
         stage_batch(mut c, m, stage, marker)?
         if c.check.stamps.len() < m.files.len() { return false }
     }
-    hash_batch(mut c.check, m, stage)?
+    hash_batch(mut c.check, m, stage, 1)?
     if c.mode == .Publish && c.check.report.failed != 0 { fail std.sys.io(.Invalid, "incomplete download") }
     if c.check.report.unchecked != 0 { return false }
 

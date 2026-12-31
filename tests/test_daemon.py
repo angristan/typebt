@@ -431,20 +431,23 @@ class Daemon(DaemonHarness):
             self.assertEqual(self.transfer("error")["uploaded"], 1)
 
     def test_small_job_finishes_during_long_check(self):
-        # A tiny transfer with many small pieces keeps the first check running
-        # over many scheduler turns without requiring a giant payload.
-        count = 50000
-        digest = hashlib.sha1(b"a").digest()
-        big = {b"length": count, b"piece length": 1, b"name": b"long", b"pieces": digest * count}
+        # Adjacent tiny pieces share reads. Use a sparse file so even a
+        # batched verifier needs thousands of turns, with no large fixture.
+        count, piece = 32768, 16384
+        digest = hashlib.sha1(bytes(piece)).digest()
+        big = {b"length": count * piece, b"piece length": piece,
+               b"name": b"long", b"pieces": digest * count}
         path = self.data / "long.torrent"
         path.write_bytes(bencode({b"info": big}))
-        (self.data / "long").write_bytes(b"a" * count)
+        with (self.data / "long").open("xb") as file:
+            file.truncate(count * piece)
         with self.server():
             self.add(metadata=str(path))
             self.add()
             self.transfer("seeding")
             running = self.transfer(hash_=hashlib.sha1(bencode(big)).hexdigest())
             self.assertEqual(running["state"], "checking")
+            self.assertGreater(running["verified_pieces"], 0)
             self.assertLess(running["verified_pieces"], count)
             self.action("remove", running["id"])
             self.assertEqual(self.transfer()["state"], "seeding")

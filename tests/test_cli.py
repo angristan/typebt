@@ -48,6 +48,32 @@ class Inspect(Scenario):
         self.assertNotEqual(retry.returncode, 0)
         self.assertEqual(sample.read_bytes(), b"keep")
 
+    def test_adjacent_verification_honors_piece_limits_failures_and_partial_tails(self):
+        width = 17
+        data = hashlib.shake_256(b"small pieces").digest(width * 1030 + 1)
+        pieces = b"".join(hashlib.sha1(data[i:i + width]).digest() for i in range(0, len(data), width))
+        metadata = {b"length": len(data), b"piece length": width, b"name": b"adjacent", b"pieces": pieces}
+        self.meta.write_bytes(bencode({b"info": metadata}))
+        payload = self.root / "adjacent"
+        payload.write_bytes(data)
+        args = ["verify", self.meta, self.root, "--json", "--checkpoint", self.root / "state"]
+        for limit in (1, 255, 256, 257, 1023, 1024, 1027):
+            with self.subTest(limit=limit):
+                part = json.loads(self.cli(*args, "--limit-pieces", str(limit), status=3).stdout)
+                self.assertEqual((part["verified"], part["bytes_read"]), (limit, limit * width))
+                rest = json.loads(self.cli(*args, "--trust-stat").stdout)
+                self.assertEqual((rest["verified"], rest["reused"]), (1031 - limit, limit))
+                self.assertEqual(rest["bytes_read"], len(data) - limit * width)
+        damaged = bytearray(data)
+        for i in (27, 154, 258, 1030):
+            damaged[i * width] ^= 0x80
+        payload.write_bytes(damaged)
+        row = json.loads(self.cli(*args, "--trust-stat", status=1).stdout)
+        self.assertEqual((row["first_failed"], row["failed"], row["verified"]), (27, 4, 1027))
+        self.assertEqual((row["bytes_read"], row["verified_bytes"]), (len(data), len(data) - 3 * width - 1))
+        second = json.loads(self.cli(*args, "--trust-stat", status=1).stdout)
+        self.assertEqual((second["failed"], second["reused"], second["bytes_read"]), (4, 1027, 3 * width + 1))
+
     def test_exact_identity(self):
         for single in (True, False):
             f = Fixture(single)
