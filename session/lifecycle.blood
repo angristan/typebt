@@ -32,6 +32,7 @@ pub fn Engine.recheck(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Po
     e.jobs[index].reserved.clear()
     e.jobs[index].next_piece = 0
     e.jobs[index].rejected = 0
+    e.jobs[index].single_source = false
     e.jobs[index].verified_bytes = 0
     e.jobs[index].verified_pieces = 0
     e.jobs[index].state = .Checking

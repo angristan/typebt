@@ -59,7 +59,11 @@ priv fn handle_fast(mut c: ChannelState, mut j: Job, mut pool: Pool,
             }
         }
         .Reject { block } => {
-            rejected_block(mut c.fetch, block, now)?
+            if c.fetch.racing.is_some() && c.fetch.pending.contains(block) {
+                reject_race(mut c.fetch, mut pool.endgames, block, now)?
+            } else {
+                rejected_block(mut c.fetch, block, now)?
+            }
             // Respect a peer that retracts a grant under load. Outstanding
             // replies are still owed; don't keep asking while choked.
             if c.fetch.choked {

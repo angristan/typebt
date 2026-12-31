@@ -1,0 +1,213 @@
+namespace session
+
+// Race one outstanding block on the last piece, with at most one extra
+// request per transfer. A second peer borrows the same reservation; even a
+// 64 MiB piece at the download limit needs no additional payload buffer.
+priv const ENDGAME_LIMIT: u64 = 8
+priv const ENDGAME_DELAY: u64 = SECOND / 2
+
+priv struct Endgame {
+    key: u64
+    owner: u64
+    origin: u64
+    retry: Option<u64> = .None
+    both_rejected: bool = false
+    helper: u64
+    block: wire.Block
+    required: u64
+    bytes: std.bytes.Bytes
+}
+
+priv struct Endgames {
+    active: Vec<Endgame> = []
+    settle: bool = false
+    started: u64 = 0
+    helped: u64 = 0
+    cancels: u64 = 0
+}
+
+priv fn race_position(g: Endgames, token: u64) -> Option<u64> {
+    for k in 0..g.active.len() {
+        if g.active[k].owner == token || g.active[k].helper == token { return .Some(k) }
+    }
+    .None
+}
+
+priv fn race_block(c: ChannelState, j: Job, now: u64) -> Option<wire.Block> {
+    let .Some(index) = c.fetch.index else { return .None }
+    if j.single_source || c.fetch.duplicated || c.fetch.pending.len() != 1 || !c.fetch.retry.is_empty() ||
+        !c.fetch.tx.is_empty() || now - c.fetch.progress < ENDGAME_DELAY ||
+        j.state != .Downloading || !j.active() || j.verified_pieces + 1 != j.meta.piece_count() { return .None }
+    let .Some(block) = c.fetch.pending.front() else { return .None }
+    let required = if c.v2 { j.meta.payload_size(index) } else { j.meta.piece_size(index) }
+    if c.fetch.requested != required || c.fetch.received + block.length.to_u64() != required { return .None }
+    .Some(block)
+}
+
+priv fn idle_helper(c: ChannelState, block: wire.Block, v2: bool) -> bool {
+    let i = block.index.to_u64()
+    // A hybrid's v1 range can include padding omitted by the v2 picker.
+    c.v2 == v2 && c.fetch.racing.is_none() && c.fetch.index.is_none() && !c.fetch.writing &&
+        c.fetch.tx.is_empty() && c.fetch.pending.is_empty() && c.fetch.retry.is_empty() &&
+        !c.fetch.retired.contains(block) && bit(c.fetch.available, i) && permitted(c.fetch, i) &&
+        c.tx.len() <= READ_QUANTUM
+}
+
+priv fn start_race(mut f: Fetch, mut g: Endgames, key: u64, block: wire.Block,
+    owner: u64, helper: u64) {
+    let bytes = std.mem.replace(mut f.bytes, std.bytes.Bytes.new())
+    g.active.push(Endgame { key, owner, origin: owner, helper, block, required: f.requested, bytes: move bytes })
+    f.racing = .Some(owner)
+    f.index = .None
+    f.requested = 0
+    f.received = 0
+    g.started += 1
+}
+
+priv fn join_race(mut f: Fetch, token: u64, block: wire.Block, now: u64) {
+    f.racing = .Some(token)
+    f.progress = now
+    let _ = f.pending.push(block)
+    f.tx.push_bytes(wire.encode(.Request(block)))
+}
+
+// The owner and helper use monotonically increasing connection tokens.
+// Neither a slot swap nor reuse of a descriptor can claim a different job.
+priv fn start_endgames(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    if e.pool.slots == 0 { return }
+    for i in 0..e.peers.len() {
+        if e.pool.endgames.active.len() == ENDGAME_LIMIT { return }
+        if e.peers[i].phase != .Ready { continue }
+        let .Some(job) = e.peers[i].job else { continue }
+        let .Some(block) = race_block(e.peers[i].data, e.jobs[job], now) else { continue }
+        let key = cache_key(e.jobs[job], block.index.to_u64())
+        let owner = e.peers[i].token
+        for n in 0..e.peers.len() {
+            if n == i || e.peers[n].job != .Some(job) || e.peers[n].phase != .Ready ||
+                !idle_helper(e.peers[n].data, block, e.peers[i].data.v2) { continue }
+            let helper = e.peers[n].token
+            start_race(mut e.peers[i].data.fetch, mut e.pool.endgames, key, block, owner, helper)
+            join_race(mut e.peers[n].data.fetch, helper, block, now)
+            if (try update_interest(mut e.poll, mut e.peers[n])).is_err() {
+                disconnect(mut e, n)
+                return
+            }
+            break
+        }
+    }
+}
+
+// Release only the departing participant. The survivor can still finish
+// the whole piece, including when its last block arrives in this poll batch.
+priv fn leave_race(mut f: Fetch, mut j: Job, mut pool: Pool) {
+    let .Some(token) = f.racing else { return }
+    f.racing = .None
+    f.pending = wire.Queue.new()
+    f.retry = wire.Queue.new()
+    let .Some(k) = race_position(pool.endgames, token) else { return }
+    if pool.endgames.active[k].owner == token { pool.endgames.active[k].owner = 0 }
+    else { pool.endgames.active[k].helper = 0 }
+    pool.endgames.settle = true
+    if pool.endgames.active[k].owner != 0 || pool.endgames.active[k].helper != 0 { return }
+    let d = pool.endgames.active.swap_remove(k) catch { std.NotFound {} => return }
+    set_bit(mut j.reserved, d.block.index.to_u64(), false)
+    j.pick_epoch += 1
+    release_download(mut pool, d.bytes.len())
+}
+
+priv fn restore_race(mut f: Fetch, move d: Endgame) {
+    f.mixed = f.racing != .Some(d.origin) && d.required > d.block.length.to_u64()
+    f.racing = .None
+    f.duplicated = true
+    f.index = .Some(d.block.index.to_u64())
+    f.requested = d.required
+    f.received = d.required - d.block.length.to_u64()
+    f.bytes = move d.bytes
+}
+
+// A reject answers one participant's request. Keep the reservation until
+// the other finishes or leaves. Two rejects fall back to one ordinary
+// retry, even if both responses were delivered in the same poll batch.
+priv fn reject_race(mut f: Fetch, mut g: Endgames, block: wire.Block, now: u64) fails { std.sys.IoError } {
+    let .Some(token) = f.racing else { fail protocol_error() }
+    rejected_block(mut f, block, now)?
+    if !f.retry.contains(block) { return }
+    let .Some(k) = race_position(g, token) else {
+        f.racing = .None
+        f.retry = wire.Queue.new()
+        return
+    }
+    if g.active[k].retry.is_some() {
+        g.active[k].both_rejected = true
+        g.settle = true
+    }
+    if g.active[k].retry.is_none() || permitted(f, block.index.to_u64()) {
+        g.active[k].retry = .Some(token)
+    }
+}
+
+// Delay the retry decision until the poll batch ends: the preferred
+// participant could still disconnect after replying. Return false only
+// when the other participant already took the assembly.
+priv fn resume_race(mut f: Fetch, mut g: Endgames) -> bool {
+    let .Some(token) = f.racing else { return true }
+    let .Some(k) = race_position(g, token) else { return false }
+    if g.active[k].owner != 0 && g.active[k].helper != 0 {
+        if !g.active[k].both_rejected { return true }
+        if g.active[k].retry != .Some(token) {
+            f.racing = .None
+            f.retry = wire.Queue.new()
+            return true
+        }
+    }
+    let d = g.active.swap_remove(k) catch { std.NotFound {} => return true }
+    restore_race(mut f, move d)
+    true
+}
+
+// Called only after matching the block to a fully transmitted request.
+// A second response in this same poll batch is valid but cannot win twice.
+priv fn win_race(mut f: Fetch, j: Job, mut pool: Pool, block: wire.Block) -> bool fails { std.sys.IoError } {
+    let .Some(token) = f.racing else { return true }
+    let .Some(k) = race_position(pool.endgames, token) else {
+        f.racing = .None
+        let _ = f.pending.cancel(block)
+        return false
+    }
+    if pool.endgames.active[k].key != cache_key(j, block.index.to_u64()) ||
+        pool.endgames.active[k].block != block { fail protocol_error() }
+    let d = pool.endgames.active.swap_remove(k) catch { std.NotFound {} => fail protocol_error() }
+    if d.helper == token { pool.endgames.helped += 1 }
+    pool.endgames.settle = true
+    restore_race(mut f, move d)
+    true
+}
+
+priv fn cancel_race(mut c: ChannelState) -> bool {
+    c.fetch.racing = .None
+    c.fetch.retry = wire.Queue.new()
+    let .Some(block) = c.fetch.pending.pop() else { return false }
+    if !c.fetch.tx.is_empty() && c.fetch.sent == 0 {
+        c.fetch.tx.clear()
+        return false
+    }
+    // A partly written request must finish before this cancel. Retain one
+    // correlation for a late piece or Fast/v2 reject on the same connection.
+    retire(mut c.fetch, block)
+    c.tx.push_bytes(wire.encode(.Cancel(block)))
+    true
+}
+
+// Resolve both outcomes before starting storage or allocating more pieces.
+// A missing entry means its winner already owns the pending storage write.
+priv fn settle_endgames(mut e: Engine) needs { std.sys.Net, std.sys.Poll } {
+    if !e.pool.endgames.settle { return }
+    e.pool.endgames.settle = false
+    let i = e.peers.len()
+    while i > 0 {
+        i -= 1
+        if resume_race(mut e.peers[i].data.fetch, mut e.pool.endgames) { continue }
+        if cancel_race(mut e.peers[i].data) { e.pool.endgames.cancels += 1 }
+        if (try update_interest(mut e.poll, mut e.peers[i])).is_err() { disconnect(mut e, i) }
+    }
+}

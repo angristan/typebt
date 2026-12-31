@@ -9,6 +9,9 @@ priv const REQUEST_FRAME: u64 = 17
 priv struct Fetch {
     choked: bool = true
     writing: bool = false
+    racing: Option<u64> = .None
+    duplicated: bool = false
+    mixed: bool = false
     available: Vec<u8> = []
     allowed: Vec<u32> = []
     suggested: Vec<u32> = []
@@ -78,6 +81,14 @@ pub fn Job.publish(mut job: Job)
     if stage_step(mut job, .Publish)? { job.state = .Complete }
 }
 
+priv fn retire(mut f: Fetch, block: wire.Block) {
+    if f.retired.contains(block) { return }
+    if !f.retired.push(block) {
+        let _ = f.retired.pop()
+        let _ = f.retired.push(block)
+    }
+}
+
 // A choke retires outstanding requests. Finish a partially transmitted frame
 // so the byte stream stays valid, but never start an unsent old request.
 priv fn choke(mut f: Fetch) {
@@ -92,11 +103,7 @@ priv fn choke(mut f: Fetch) {
     }
     while f.pending.len() != 0 {
         let .Some(block) = f.pending.pop() else { break }
-        if f.retired.contains(block) { continue }
-        if !f.retired.push(block) {
-            let _ = f.retired.pop()
-            let _ = f.retired.push(block)
-        }
+        retire(mut f, block)
     }
 }
 
@@ -122,6 +129,7 @@ priv fn flush_requests(mut link: PeerStream, mut f: Fetch) -> u64
 }
 
 priv fn release_fetch(mut fetch: Fetch, mut job: Job, mut pool: Pool) {
+    leave_race(mut fetch, mut job, mut pool)
     if fetch.index is .Some(i) {
         set_bit(mut job.reserved, i, false)
         job.pick_epoch += 1
@@ -160,11 +168,13 @@ priv fn request_more(mut c: ChannelState, job: Job, now: u64) {
 priv fn receive_piece(mut c: ChannelState, mut job: Job, mut pool: Pool, block: wire.Block,
     payload: [u8], now: u64) fails { std.sys.IoError } {
     let index = block.index.to_u64()
-    if job.state != .Downloading || c.fetch.index != .Some(index) || unsent(c.fetch, block) ||
-        !c.fetch.pending.cancel(block) {
+    if job.state != .Downloading || (c.fetch.index != .Some(index) && c.fetch.racing.is_none()) ||
+        !c.fetch.pending.contains(block) || unsent(c.fetch, block) {
         if c.fetch.retired.cancel(block) { return }
         fail protocol_error()
     }
+    if !win_race(mut c.fetch, job, mut pool, block)? { return }
+    let _ = c.fetch.pending.cancel(block)
     c.fetch.bytes.copy_from_slice(block.begin.to_u64(), payload, 0, payload.len())
     c.fetch.received += payload.len()
     c.fetch.progress = now

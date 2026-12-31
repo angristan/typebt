@@ -129,6 +129,7 @@ priv fn add_peer(mut e: Engine, move stream: PeerStream, addr: std.sys.SocketAdd
 
 priv fn disconnect(mut e: Engine, i: u64) needs { std.sys.Net, std.sys.Poll } {
     let peer = e.peers.swap_remove(i) catch { std.NotFound {} => return }
+    withdraw_waiter(mut e.pool, peer.token)
     if peer.job is .Some(index) {
         release_fetch(mut peer.data.fetch, mut e.jobs[index], mut e.pool)
         let active = for other in e.peers {
@@ -209,7 +210,8 @@ priv fn maintain(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll, std
         }
         if (e.peers[i].phase != .Ready && now - e.peers[i].opened >= 10 * SECOND) ||
             now - e.peers[i].last_rx >= 180 * SECOND ||
-            (e.peers[i].data.fetch.index.is_some() && now - e.peers[i].data.fetch.progress >= 30 * SECOND) {
+            ((e.peers[i].data.fetch.index.is_some() || e.peers[i].data.fetch.racing.is_some()) &&
+                now - e.peers[i].data.fetch.progress >= 30 * SECOND) {
             disconnect(mut e, i)
             continue
         }
@@ -248,6 +250,7 @@ priv fn maintain(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll, std
             e.jobs[index].retry_seconds = std.num.min(60, e.jobs[index].retry_seconds * 2)
         }
     }
+    start_endgames(mut e, now)
     dial_contacts(mut e, now)
 }
 
@@ -294,6 +297,7 @@ pub fn Engine.tick(mut e: Engine, timeout_ns: u64)
     if now >= e.next_sample {
         if e.shutting_down { e.next_sample = now + SECOND } else { maintain(mut e, now) }
     }
+    settle_endgames(mut e)
     e.pool.loaded = 0
     e.pool.operations = 0
     let working = !e.shutting_down && (!e.pool.writes.is_empty() || !e.pool.reads.is_empty())

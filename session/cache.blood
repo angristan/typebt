@@ -23,9 +23,11 @@ priv struct Pool {
     reserved: u64 = 0
     slots: u64 = 0
     repick: bool = false
+    waiter: Option<WaitingPiece> = .None
     reading: u64 = 0
     reads: Vec<Fill> = []
     writes: Vec<Commit> = []
+    endgames: Endgames = Endgames {}
     next_read: u64 = 0
     next_write: u64 = 0
     loaded: u64 = 0
@@ -76,6 +78,15 @@ priv fn forget(mut pool: Pool, generation: u64) {
         if pool.reads[pos].key >> 32 == generation {
             let item = pool.reads.swap_remove(pos) catch { std.NotFound {} => continue }
             pool.reading -= item.size
+        }
+    }
+    pos = pool.endgames.active.len()
+    while pos > 0 {
+        pos -= 1
+        if pool.endgames.active[pos].key >> 32 == generation {
+            let item = pool.endgames.active.swap_remove(pos) catch { std.NotFound {} => continue }
+            release_download(mut pool, item.bytes.len())
+            pool.endgames.settle = true
         }
     }
     pos = pool.writes.len()

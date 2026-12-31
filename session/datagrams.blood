@@ -186,6 +186,7 @@ priv fn send_datagrams(fd: std.os.Fd, mut p: Peer, mut state: DatagramState,
 /// returns its reservation immediately, even if the FIN is never ACKed.
 priv fn close_stream(mut p: Peer, mut jobs: Vec<Job>, mut pool: Pool, now: u64) {
     if p.phase == .Closing { return }
+    withdraw_waiter(mut pool, p.token)
     if p.job is .Some(i) { release_fetch(mut p.data.fetch, mut jobs[i], mut pool) }
     p.data = ChannelState { token: p.token, rates: p.data.rates }
     p.rx = std.bytes.Bytes.new()

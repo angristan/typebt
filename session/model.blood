@@ -61,6 +61,7 @@ pub struct Job {
     priv metadata_read_bytes: u64 = 0
     priv metadata_path: str = ""
     priv rejected: u64 = 0
+    priv single_source: bool = false
     pub hash_failures: u64 = 0
     priv reserved: Vec<u8> = []
     priv next_piece: u64 = 0

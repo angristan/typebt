@@ -480,6 +480,205 @@ class Daemon(unittest.TestCase):
         os.chmod(self.state, 0o755)
         self.assertEqual(subprocess.run(self.args, capture_output=True, timeout=3).returncode, 1)
 
+    def test_partial_fast_download_only_yields_to_an_actual_waiting_piece(self):
+        from lab import BLOCK, PROTOCOL
+        size = 64 * 1024 * 1024
+        large = {b"name": b"large", b"length": size, b"piece length": size, b"pieces": b"x" * 20}
+        tiny = {b"name": b"tiny", b"length": 2, b"piece length": 1,
+                b"pieces": hashlib.sha1(b"a").digest() + hashlib.sha1(b"b").digest()}
+
+        def register(info, sock):
+            meta = self.data / (info[b"name"].decode() + ".torrent")
+            meta.write_bytes(bencode({b"info": info}))
+            digest = hashlib.sha1(bencode(info)).digest()
+            self.add(metadata=str(meta), mode="download")
+            self.transfer("downloading", digest.hex())
+            w = Wire(sock, 15)
+            w.send(PROTOCOL + bytes(7) + b"\x04" + digest + LEECH_ID)
+            self.assertTrue(w.read(68)[27] & 4)
+            self.assertEqual((w.receive(), w.receive()), (b"\x0f", b"\x02"))
+            w.message(b"\x05\x80")
+            w.message(b"\x01")
+            return digest.hex(), w
+
+        def choke(w, pending):
+            w.message(b"\x00")
+            for block in pending:
+                w.message(b"\x10" + block[1:])
+
+        with self.server("--metrics"), connect(self.peer) as second:
+            small_id, small = register(tiny, second)
+            self.assertEqual(small.receive(), struct.pack("!BIII", 6, 0, 0, 1))
+            small.message(b"\x07" + bytes(8) + b"a")
+            until(lambda: self.transfer(hash_=small_id)["verified_pieces"] == 1)
+            with connect(self.peer) as first:
+                big_id, big = register(large, first)
+                blocks = [big.receive() for _ in range(16)]
+                self.assertEqual(blocks[0], struct.pack("!BIII", 6, 0, 0, BLOCK))
+                big.message(b"\x00")
+                big.message(b"\x07" + bytes(8) + bytes(BLOCK))
+                for block in blocks[1:]:
+                    big.message(b"\x10" + block[1:])
+                until(lambda: self.transfer(hash_=big_id)["outstanding"] == 0)
+                # Cross more than two maintenance ticks. The other peer
+                # only has a piece we already verified.
+                self.assertFalse(select.select([first, second], [], [], 3.2)[0])
+                self.assertIn(b"typebt_download_reserved_bytes 67108864\n", self.request("/metrics"))
+                big.message(b"\x01")
+                again = [big.receive() for _ in range(16)]
+                self.assertEqual(again[:15], blocks[1:])
+                self.assertEqual(again[-1], struct.pack("!BIII", 6, 0, 16 * BLOCK, BLOCK))
+                choke(big, again)
+                small.message(struct.pack("!BI", 4, 1))
+                self.assertEqual(small.receive(), struct.pack("!BIII", 6, 1, 0, 1))
+                small.message(b"\x07" + struct.pack("!II", 1, 0) + b"b")
+                self.transfer("seeding", small_id)
+                self.assertEqual((self.data / "tiny").read_bytes(), b"ab")
+                self.assertIn(b"typebt_download_reserved_bytes 0\n", self.request("/metrics"))
+                self.action("remove", big_id)
+
+    @contextmanager
+    def endgame(self, corrupt=False):
+        from lab import BLOCK, PROTOCOL
+        content = b"x" * BLOCK + b"abcdefg"
+        info = {b"name": b"finish", b"length": len(content), b"piece length": 2 * BLOCK,
+                b"pieces": hashlib.sha1(content).digest()}
+        self.meta.write_bytes(bencode({b"info": info}))
+        self.hash = hashlib.sha1(bencode(info)).hexdigest()
+
+        def hello(sock, peer):
+            w = Wire(sock, 8)
+            w.send(PROTOCOL + bytes(7) + b"\x04" + bytes.fromhex(self.hash) + peer)
+            self.assertTrue(w.read(68)[27] & 4)
+            self.assertEqual((w.receive(), w.receive()), (b"\x0f", b"\x02"))
+            w.message(b"\x0e")
+            w.message(b"\x01")
+            return w
+
+        with self.server("--metrics"):
+            self.add(mode="download")
+            self.transfer("downloading")
+            with connect(self.peer) as first, connect(self.peer) as second:
+                owner = hello(first, LEECH_ID)
+                self.assertEqual(owner.receive(), struct.pack("!BIII", 6, 0, 0, BLOCK))
+                last = owner.receive()
+                self.assertEqual(last, struct.pack("!BIII", 6, 0, BLOCK, 7))
+                first_block = bytes(BLOCK) if corrupt else content[:BLOCK]
+                owner.message(b"\x07" + bytes(8) + first_block)
+                helper = hello(second, b"-PY0001-second000002")
+                self.assertEqual(helper.receive(), last)
+                stats = self.request("/metrics")
+                for name, value in (("download_slots", 1), ("download_reserved_bytes", len(content)),
+                                    ("endgame_active", 1), ("endgame_started_total", 1)):
+                    self.assertIn(f"typebt_{name} {value}\n".encode(), stats)
+                yield owner, helper, last, content
+                stats = self.request("/metrics")
+                for name in ("download_slots", "download_reserved_bytes", "endgame_active"):
+                    self.assertIn(f"typebt_{name} 0\n".encode(), stats)
+
+    def test_endgame_helper_wins_and_cancels_only_the_missing_block(self):
+        with self.endgame() as (owner, helper, last, content):
+            helper.message(b"\x07" + last[1:9] + content[-7:])
+            self.assertEqual(owner.receive(), b"\x08" + last[1:])
+            row = self.transfer("seeding")
+            self.assertEqual((row["downloaded"], row["verified_bytes"]), (len(content), len(content)))
+            self.assertEqual((self.data / "finish").read_bytes(), content)
+            stats = self.request("/metrics")
+            self.assertIn(b"typebt_endgame_helped_total 1\n", stats)
+            self.assertIn(b"typebt_endgame_cancels_total 1\n", stats)
+
+    def test_endgame_owner_disconnect_transfers_assembly_to_helper(self):
+        with self.endgame() as (owner, helper, last, content):
+            owner.sock.close()
+            until(lambda: self.transfer()["peers"] == 1)
+            helper.message(b"\x07" + last[1:9] + content[-7:])
+            self.transfer("seeding")
+            self.assertEqual((self.data / "finish").read_bytes(), content)
+
+    def test_endgame_reject_leaves_original_request_live(self):
+        with self.endgame() as (owner, helper, last, content):
+            helper.message(b"\x10" + last[1:])
+            until(lambda: self.transfer()["outstanding"] == 1)
+            owner.message(b"\x07" + last[1:9] + content[-7:])
+            self.transfer("seeding")
+            self.assertEqual((self.data / "finish").read_bytes(), content)
+            self.assertIn(b"typebt_endgame_helped_total 0\n", self.request("/metrics"))
+
+    def test_endgame_corrupt_earlier_bytes_do_not_disqualify_the_helper(self):
+        from lab import BLOCK
+        with self.endgame(corrupt=True) as (owner, helper, last, content):
+            helper.message(b"\x07" + last[1:9] + content[-7:])
+            self.assertEqual(owner.receive(), b"\x08" + last[1:])
+            until(lambda: self.transfer()["hash_failures"] == 1)
+            self.assertFalse((self.data / "finish").exists())
+            self.assertEqual(self.transfer()["peers"], 2)
+            owner.sock.close()
+            # No trustworthy attribution. Retry the whole piece from one
+            # peer, keeping the helper available even when it replied last.
+            self.assertEqual(helper.receive(), struct.pack("!BIII", 6, 0, 0, BLOCK))
+            self.assertEqual(helper.receive(), last)
+            helper.message(b"\x07" + bytes(8) + content[:BLOCK])
+            helper.message(b"\x07" + last[1:9] + content[-7:])
+            self.assertEqual(self.transfer("seeding")["hash_failures"], 1)
+            self.assertEqual((self.data / "finish").read_bytes(), content)
+
+    def test_endgame_two_rejects_retry_only_the_tail(self):
+        with self.endgame() as (owner, helper, last, content):
+            owner.message(b"\x10" + last[1:])
+            helper.message(b"\x10" + last[1:])
+            ready = select.select([owner.sock, helper.sock], [], [], 3)[0]
+            self.assertEqual(len(ready), 1)
+            sender = owner if owner.sock in ready else helper
+            self.assertEqual(sender.receive(), last)
+            sender.message(b"\x07" + last[1:9] + content[-7:])
+            self.assertEqual(self.transfer("seeding")["downloaded"], len(content))
+            self.assertEqual((self.data / "finish").read_bytes(), content)
+
+    def test_lost_large_waiter_unblocks_smaller_downloads(self):
+        from lab import BLOCK
+
+        def register(name, size, sock):
+            info = {b"name": name, b"length": size, b"piece length": size, b"pieces": b"x" * 20}
+            meta = self.data / (name.decode() + ".torrent")
+            meta.write_bytes(bencode({b"info": info}))
+            digest = hashlib.sha1(bencode(info)).digest()
+            self.add(metadata=str(meta), mode="download")
+            self.transfer("downloading", digest.hex())
+            w = Wire(sock, 8)
+            w.handshake(digest, LEECH_ID, True)
+            self.assertEqual((w.receive(), w.receive()), (b"\x05\x00", b"\x02"))
+            w.message(b"\x05\x80")
+            w.message(b"\x01")
+            return w
+
+        for action in ("choke", "disconnect"):
+            with self.subTest(action=action), self.server("--metrics"), connect(self.peer) as first, \
+                    connect(self.peer) as waiting, connect(self.peer) as last:
+                a = register(b"active", 32 << 20, first)
+                self.assertEqual(a.receive(), struct.pack("!BIII", 6, 0, 0, BLOCK))
+                b = register(b"waiting", 64 << 20, waiting)
+                c = register(b"small", 1 << 20, last)
+                self.assertFalse(select.select([waiting, last], [], [], 0.15)[0])
+                if action == "choke":
+                    b.message(b"\x00")
+                else:
+                    waiting.close()
+                self.assertTrue(select.select([last], [], [], 2)[0])
+                self.assertEqual(c.receive(), struct.pack("!BIII", 6, 0, 0, BLOCK))
+                self.assertIn(b"typebt_download_reserved_bytes 34603008\n", self.request("/metrics"))
+                for row in self.request()["transfers"]:
+                    self.action("remove", row["id"])
+
+    def test_endgame_pause_releases_both_peers_and_one_buffer(self):
+        with self.endgame() as (owner, helper, _, _):
+            self.action("pause")
+            self.assertEqual(owner.sock.recv(1), b"")
+            self.assertEqual(helper.sock.recv(1), b"")
+            self.assertEqual(self.transfer("paused")["outstanding"], 0)
+            self.assertFalse((self.data / "finish").exists())
+            self.action("resume")
+            self.assertEqual(self.transfer("downloading")["verified_pieces"], 0)
+
     def test_maximum_piece_returns_budget_to_waiting_transfer(self):
         # The first peer has two 64 MiB pieces; its first commit releases the
         # whole download budget. The second peer must get the next turn.

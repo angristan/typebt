@@ -115,6 +115,9 @@ priv fn accept_message(mut channel: ChannelState, mut job: Job, body: [u8], mut 
         return false
     }
     channel.seen_message = true
+    if pool.waiter is .Some(w) && w.token == channel.token && !permitted(channel.fetch, w.index) {
+        withdraw_waiter(mut pool, channel.token)
+    }
     // Keep received blocks across explicit chokes. A peer can still
     // unchoke us after the last reply; maintenance arbitrates contention.
     if channel.fetch.index is .Some(i) && channel.fetch.received == 0 &&
@@ -152,7 +155,14 @@ priv fn ordinary_message(mut channel: ChannelState, mut job: Job, body: [u8], mu
         }
         .Choke => {
             if accepts_reject(channel) {
-                explicit_choke(mut channel.fetch)?
+                if channel.fetch.racing.is_some() {
+                    channel.fetch.choked = true
+                    if channel.fetch.sent == 0 && !channel.fetch.tx.is_empty() &&
+                        channel.fetch.pending.front() is .Some(b) && !permitted(channel.fetch, b.index.to_u64()) {
+                        channel.fetch.tx.clear()
+                        leave_race(mut channel.fetch, mut job, mut pool)
+                    }
+                } else { explicit_choke(mut channel.fetch)? }
             } else {
                 choke(mut channel.fetch)
                 release_fetch(mut channel.fetch, mut job, mut pool)

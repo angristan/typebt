@@ -8,6 +8,7 @@ priv struct Commit {
     key: u64
     size: u64
     token: u64
+    mixed: bool
     cursor: storage.PieceWrite
 }
 
@@ -18,7 +19,7 @@ priv fn queue_write(mut c: ChannelState, j: Job, mut pool: Pool, index: u64) fai
         fail protocol_error()
     }
     pool.writes.push(Commit {
-        id: j.id.clone(), key: cache_key(j, index), size, token: c.token, cursor: move cursor
+        id: j.id.clone(), key: cache_key(j, index), size, token: c.token, mixed: c.fetch.mixed, cursor: move cursor
     })
     c.fetch.index = .None
     c.fetch.writing = true
@@ -59,12 +60,18 @@ priv fn advance_write(mut e: Engine)
     } else {
         e.jobs[job].pick_epoch += 1
         e.jobs[job].hash_failures += 1
-        e.jobs[job].rejected += 1
-        if e.jobs[job].rejected >= 3 { stop_error(mut e.jobs[job], "Three downloaded pieces failed verification") }
+        // A bad piece assembled from two peers cannot be attributed to
+        // either peer. Require single-source retries before penalizing one.
+        if item.mixed {
+            e.jobs[job].single_source = true
+        } else {
+            e.jobs[job].rejected += 1
+            if e.jobs[job].rejected >= 3 { stop_error(mut e.jobs[job], "Three downloaded pieces failed verification") }
+        }
     }
     for i in 0..e.peers.len() {
         if e.peers[i].token != item.token { continue }
-        if step == .Rejected {
+        if step == .Rejected && !item.mixed {
             disconnect(mut e, i)
             return
         }

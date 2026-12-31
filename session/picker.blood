@@ -63,15 +63,37 @@ priv fn release_download(mut pool: Pool, size: u64) {
     pool.repick = true
 }
 
+// Record a concrete failed admission. A connected peer can be unchoked
+// while offering only pieces we already have. Its nominal piece length
+// says nothing about whether it can use a released reservation.
+@derive(Copy)
+priv struct WaitingPiece {
+    token: u64
+    index: u64
+}
+
+priv fn withdraw_waiter(mut pool: Pool, token: u64) {
+    if pool.waiter is .Some(w) && w.token == token {
+        pool.waiter = .None
+        pool.repick = true
+    }
+}
+
+priv fn waiting_for_pool(pool: Pool, c: ChannelState, j: Job) -> bool {
+    let .Some(w) = pool.waiter else { return false }
+    if c.token != w.token || !permitted(c.fetch, w.index) || !bit(c.fetch.available, w.index) ||
+        bit(j.bitfield, w.index) || bit(j.reserved, w.index) { return false }
+    pool.slots == PEER_LIMIT || j.meta.piece_size(w.index) > DOWNLOAD_LIMIT - pool.reserved
+}
+
 @derive(Copy, Eq)
 priv enum Admission { Skip, Searching, Full, Assigned }
 
 priv fn assign(mut c: ChannelState, mut j: Job, mut pool: Pool, now: u64) -> Admission {
     if j.state != .Downloading || !j.active() || j.ready_to_publish() ||
-        c.fetch.index.is_some() || c.fetch.writing || c.fetch.available.is_empty() || (c.fetch.choked && c.fetch.allowed.is_empty()) {
+        c.fetch.index.is_some() || c.fetch.racing.is_some() || c.fetch.writing || c.fetch.available.is_empty() || (c.fetch.choked && c.fetch.allowed.is_empty()) {
         return .Skip
     }
-    if pool.slots == PEER_LIMIT || pool.reserved == DOWNLOAD_LIMIT { return .Full }
     let count = j.meta.piece_count()
     let selected = hinted(c.fetch, j)
     if selected.is_none() {
@@ -82,9 +104,14 @@ priv fn assign(mut c: ChannelState, mut j: Job, mut pool: Pool, now: u64) -> Adm
         return if c.fetch.search.left == 0 { .Skip } else { .Searching }
     }
     let size = j.meta.piece_size(i)
-    if !reserve_download(mut pool, size) { return .Full }
+    if !reserve_download(mut pool, size) {
+        pool.waiter = .Some(WaitingPiece { token: c.token, index: i })
+        return .Full
+    }
     c.fetch.bytes = std.bytes.Bytes.zeroed(size)
     c.fetch.index = .Some(i)
+    c.fetch.duplicated = false
+    c.fetch.mixed = false
     c.fetch.suggested.retain { hint => hint.to_u64() != i }
     c.fetch.progress = now
     c.fetch.search = Search {}
@@ -108,11 +135,10 @@ priv fn yield_partial(e: Engine, i: u64, job: u64, now: u64) -> bool {
         if p.phase != .Ready || p.token == e.peers[i].token { continue }
         let .Some(other) = p.job else { continue }
         let f = p.data.fetch
-        if f.writing || f.index.is_some() || f.available.is_empty() || !e.jobs[other].active() ||
+        if f.writing || f.index.is_some() || f.racing.is_some() || f.available.is_empty() || !e.jobs[other].active() ||
             e.jobs[other].state != .Downloading || e.jobs[other].ready_to_publish() { continue }
         if other == job && bit(f.available, index) && permitted(f, index) { return true }
-        if other != job && !f.choked && (e.pool.slots == PEER_LIMIT ||
-            e.jobs[other].meta.piece_length > DOWNLOAD_LIMIT - e.pool.reserved) { return true }
+        if other != job && waiting_for_pool(e.pool, p.data, e.jobs[other]) { return true }
     }
     false
 }
@@ -121,6 +147,7 @@ priv fn yield_partial(e: Engine, i: u64, job: u64, now: u64) -> bool {
 // to the writer that just finished can starve all other large downloads.
 priv fn schedule_downloads(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll } {
     e.pool.repick = false
+    e.pool.waiter = .None
     let start = e.pick_cursor
     let budget = ASSIGNMENTS
     for offset in 0..e.peers.len() {

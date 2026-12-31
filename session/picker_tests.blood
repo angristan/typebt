@@ -56,18 +56,46 @@ test "download admission bounds commit slots independently of payload bytes" {
     assert reserve_download(mut pool, 1)
 }
 
-test "full queue of disconnected senders applies backpressure before another request" {
-    let hashes = std.text.repeat("x", PEER_LIMIT * 20)
-    let src = "d4:infod6:lengthi${PEER_LIMIT}e4:name1:x12:piece lengthi1e6:pieces${hashes.len()}:${hashes}ee"
+test "an exhausted search cannot evict another download for a nominally large piece" {
+    let src = "d4:infod6:lengthi5e4:name1:x12:piece lengthi4e6:pieces40:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxee"
     let job = Job {
         id: "local", generation: 1, cost: 0, root: "/", meta: torrent.inspect(src)?,
         mode: .Download, state: .Downloading, peer_id: [0; 20], rates: Rates { sampled: 1 },
-        bitfield: Vec.filled((PEER_LIMIT + 7) / 8, 0), reserved: Vec.filled((PEER_LIMIT + 7) / 8, 0)
+        bitfield: [128], reserved: [0], verified_pieces: 1, verified_bytes: 4
+    }
+    let pool = Pool { reserved: DOWNLOAD_LIMIT, slots: 1 }
+    let c = ChannelState { token: 7, rates: Rates { sampled: 1 } }
+    c.fetch.available = [128]
+    c.fetch.choked = false
+    assert assign(mut c, mut job, mut pool, 12) == .Skip
+    assert c.fetch.search.left == 0 && !waiting_for_pool(pool, c, job)
+    c.fetch.available = [192]
+    c.fetch.search = Search {}
+    assert assign(mut c, mut job, mut pool, 13) == .Full
+    assert waiting_for_pool(pool, c, job)
+    c.fetch.choked = true
+    assert !waiting_for_pool(pool, c, job)
+    c.fetch.allowed.push(1)
+    assert waiting_for_pool(pool, c, job)
+    pool.reserved -= 1
+    assert !waiting_for_pool(pool, c, job)
+    assert assign(mut c, mut job, mut pool, 14) == .Assigned
+    assert c.fetch.index == .Some(1) && c.fetch.bytes.len() == 1
+}
+
+test "full queue of disconnected senders applies backpressure before another request" {
+    let count = PEER_LIMIT + 1
+    let hashes = std.text.repeat("x", count * 20)
+    let src = "d4:infod6:lengthi${count}e4:name1:x12:piece lengthi1e6:pieces${hashes.len()}:${hashes}ee"
+    let job = Job {
+        id: "local", generation: 1, cost: 0, root: "/", meta: torrent.inspect(src)?,
+        mode: .Download, state: .Downloading, peer_id: [0; 20], rates: Rates { sampled: 1 },
+        bitfield: Vec.filled((count + 7) / 8, 0), reserved: Vec.filled((count + 7) / 8, 0)
     }
     let pool = Pool {}
     for i in 0..PEER_LIMIT {
         let c = ChannelState { token: i + 1, rates: Rates { sampled: 1 } }
-        c.fetch.available = full_bitmap(PEER_LIMIT)
+        c.fetch.available = full_bitmap(count)
         c.fetch.choked = false
         assert assign(mut c, mut job, mut pool, 12) == .Assigned
         assert c.fetch.index == .Some(i)
@@ -78,7 +106,7 @@ test "full queue of disconnected senders applies backpressure before another req
         release_fetch(mut c.fetch, mut job, mut pool)
     }
     let replacement = ChannelState { token: PEER_LIMIT + 1, rates: Rates { sampled: 20 } }
-    replacement.fetch.available = full_bitmap(PEER_LIMIT)
+    replacement.fetch.available = full_bitmap(count)
     replacement.fetch.choked = false
     assert pool.writes.len() == PEER_LIMIT && pool.slots == PEER_LIMIT
     assert assign(mut replacement, mut job, mut pool, 21) == .Full
