@@ -70,6 +70,10 @@ assert the lifecycle events TypeBT sends.
 - **Transport:** TCP is the default. `--utp` selects µTP for outbound peer
   connections and enables a UDP listener. TypeBT currently uses at most
   1,200 payload bytes per µTP packet to fit IPv6 MTU 1,280 with SACK.
+  TypeBT emits a four-byte selective ACK mask. The decoder also accepts
+  [libtorrent's byte-sized masks](https://github.com/arvidn/libtorrent/blob/87b77c039e98200e0e7625ddc5bdc55b44c7f2c1/src/utp_stream.cpp#L1519-L1523).
+  A captured one-byte mask acknowledged all packets through 12 and packet
+  14. Discarding it caused repeated retransmission of 9 while 13 was lost.
   A zero-window probe before the first DATA packet depends on peer
   behavior. Testing a cap with a UDP relay cannot establish actual VPN
   path-MTU recovery.

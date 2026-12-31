@@ -59,9 +59,18 @@ pub fn UtpPacket.decode(bytes: [u8]) -> UtpPacket fails { UtpError } {
         let size = bytes[pos + 1].to_u64()
         if pos + 2 + size > n { fail .Extension }
         if ext == 1 {
-            if seen || size < 4 || size % 4 != 0 { fail .Extension }
+            if seen || size == 0 { fail .Extension }
             seen = true
-            mask = std.bytes.load_u32_le(bytes, pos + 2)
+            // libtorrent sizes SACK in bytes, even for a single gap:
+            // https://github.com/arvidn/libtorrent/blob/87b77c039e98200e0e7625ddc5bdc55b44c7f2c1/src/utp_stream.cpp#L1519-L1523
+            // Keep the cumulative ACK, zero-extend a short mask and ignore
+            // bits outside our send window. Always emit BEP 29's four bytes.
+            mask = match size {
+                1 => bytes[pos + 2].to_u32()
+                2 => std.bytes.load_u16_le(bytes, pos + 2).to_u32()
+                3 => std.bytes.load_u24_le(bytes, pos + 2)
+                _ => std.bytes.load_u32_le(bytes, pos + 2)
+            }
         }
         ext = bytes[pos]
         pos += 2 + size

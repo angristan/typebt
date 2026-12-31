@@ -43,12 +43,60 @@ test "utp linked unknown and long SACK skip safely and bit zero means ack plus t
     }
     let raw = p.encode()
     let size = raw.slice_mut(21, 22)
-    size[0] = 3
+    size[0] = 0
     assert (try UtpPacket.decode(raw)).is_err()
     let tag = raw.slice_mut(0, 1)
     tag[0] = 2
     assert (try UtpPacket.decode(raw)).is_err()
     assert (try Utp.accept(bytes, 2, 0)).is_err()
+}
+
+test "utp compact SACK masks end at their declared byte, including before other extensions" {
+    let header = b"\x01\x01\x12\x34\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\xff\xfe\xff\xff"
+    let masks: Vec<u32> = [0x81, 0x0281, 0x030281, 0x80030281, 0x80030281]
+    let bits = b"\x81\x02\x03\x80\xef"
+    for i in 0..masks.len() {
+        let packet = std.bytes.Bytes.new()
+        packet.push_bytes(header)
+        packet.push_byte(99)
+        packet.push_byte((i + 1).to_u8())
+        packet.push_bytes(bits[0..i + 1])
+        packet.push_bytes(b"\x00\x01Zx")
+        let p = UtpPacket.decode(packet)?
+        assert p.sack == masks[i] && std.bytes.eq(p.payload, b"x")
+        let encoded = p.encode()
+        assert encoded.len() == 27 && encoded.byte(21) == 4
+        for n in 20..packet.len() { assert (try UtpPacket.decode(packet.view_range(0, n))).is_err() }
+    }
+    let duplicate = std.bytes.Bytes.new()
+    duplicate.push_bytes(header)
+    duplicate.push_bytes(b"\x01\x01\x01\x00\x01\x01x")
+    assert (try UtpPacket.decode(duplicate)).is_err()
+}
+
+test "utp a one-byte libtorrent SACK advances the cumulative ACK and retries only the hole" {
+    let a = Utp.connect(8)
+    let b = open_pair(mut a, 7)?
+    for i in 0..6 {
+        assert a.enqueue(b"b") == 1
+        let data = emitted(mut a, 4000 + i)?
+        if i != 4 { assert b.input(data.encode(), 5000 + i) }
+    }
+    let ack = emitted(mut b, 6000)?
+    assert ack.ack == 5 && ack.sack == 1
+    let compact = ack.encode()
+    compact.truncate(23)
+    let size = compact.slice_mut(21, 22)
+    size[0] = 1
+    assert a.input(compact, 7000)
+    assert a.buffered() == 2 && a.in_flight() == 1
+    let deadline = 7000 + a.timeout_us()
+    let retry = emitted(mut a, deadline)?
+    assert retry.seq == 6 && retry.kind == .Data
+    assert b.input(retry.encode(), 1100000)
+    assert std.bytes.eq(b.read(6), b"bbbbbb")
+    assert a.input(emitted(mut b, 1100001)?.encode(), 1100002)
+    assert a.buffered() == 0 && a.in_flight() == 0
 }
 
 test "utp duplicate SYN recovers lost STATE, ignores wrong IDs and forged future ACK" {
