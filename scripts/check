@@ -31,6 +31,7 @@ python3 -I -B tests/test_daemon.py build/typebtd build/typebt build/index.html
 python3 -I -B tests/test_webseed.py build/typebtd build/typebt build/index.html
 python3 -I -B tests/test_dht.py build/typebtd build/typebt build/index.html
 python3 -I -B tests/test_trackers.py build/typebtd build/typebt build/index.html
+python3 -I -B tests/test_tracker_http.py build/typebtd build/typebt build/index.html
 python3 -I -B tests/test_seed_resume.py build/typebtd build/typebt build/index.html
 python3 -I -B tests/test_daemon_magnet.py build/typebtd build/typebt build/index.html
 

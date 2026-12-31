@@ -1,7 +1,7 @@
 namespace session
 
 priv fn invalid_http(head: str, refusal: bool) -> bool {
-    let _ = http_length(head) catch {
+    let _ = tracker_framing(head) catch {
         std.sys.IoError { .. } => return !refusal
         torrent.TrackerRefusal {} => return refusal
     }
@@ -23,12 +23,135 @@ test "announce destinations are canonical loopback literals only" {
 }
 
 test "ambiguous and too large HTTP replies are refused" {
-    assert http_length("HTTP/1.1 200 OK\r\nContent-Length: 42")? == .Some(42)
-    assert http_length("HTTP/1.0 200 OK")?.is_none()
+    assert tracker_framing("HTTP/1.1 200 OK\r\nContent-Length: 42")? == .Length(42)
+    assert tracker_framing("HTTP/1.0 200 OK")? == .Close
     assert invalid_http("HTTP/1.1 302 Found", false)
     assert invalid_http("HTTP/1.1 403 Forbidden", true)
     assert invalid_http("HTTP/1.0 401", true)
     assert invalid_http("HTTP/1.1 200 OK\r\nContent-Length: 9999999", false)
     assert invalid_http("HTTP/1.1 200 OK\r\nContent-Length: 3\r\ncontent-length: 4", false)
-    assert invalid_http("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked", false)
+    assert tracker_framing("HTTP/1.1 200 OK\r\nTransfer-Encoding:\tChUnKeD ")? == .Chunked
+}
+
+test "tracker chunking requires one unambiguous HTTP/1.1 coding" {
+    let bad: Vec<str> = [
+        "Transfer-Encoding: gzip, chunked", "Transfer-Encoding: chunked, chunked",
+        "Transfer-Encoding: chunked\r\nTRANSFER-ENCODING: chunked",
+        "Transfer-Encoding: chunked\r\nContent-Length: 1",
+        "content-length: 1\r\nTransfer-Encoding: chunked",
+        "Transfer-Encoding: chunked\r\nContent-Encoding: gzip",
+        "Transfer-Encoding : chunked", " Transfer-Encoding: chunked",
+        "X: a\nTransfer-Encoding: chunked", "Transfer-Encoding: chunked;",
+        "Content-Length: +1", "Content-Length:", "Content-Length: 1_0", "Content-Length: 1 0"
+    ]
+    for field in bad { assert invalid_http("HTTP/1.1 200 OK\r\n$field", false) }
+    assert invalid_http("HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked", false)
+    assert invalid_http("HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: gzip", true)
+}
+
+test "tracker chunks survive every split and reject EOF at every incomplete prefix" {
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("00A ; name = \"a;\\\"b\";flag\r\n0123456789\r\n2;key=value\r\n")
+    wire.push_u16_be(0xff00)
+    wire.push_str("\r\n00;last\r\nX-Note: yes\r\n\r\n")
+    let expected = std.bytes.Bytes.new()
+    expected.push_str("0123456789")
+    expected.push_u16_be(0xff00)
+    let single = TrackerChunks {}
+    for i in 0..wire.len() {
+        let d = TrackerChunks {}
+        assert !feed_chunks(mut d, wire.view_range(0, i), false)?
+        assert (try feed_chunks(mut d, "", true)).is_err()
+        assert feed_chunks(mut d, wire.view_range(i, wire.len()), false)?
+        assert std.bytes.eq(d.body, expected)
+        assert feed_chunks(mut single, wire.view_range(i, i + 1), false)? == (i + 1 == wire.len())
+    }
+    assert std.bytes.eq(single.body, expected)
+}
+
+test "tracker chunks reject bad delimiters, extensions, trailers and buffered excess" {
+    let bad: Vec<str> = [
+        "\r\n", "-1\r\n", "+1\r\n", "0x0\r\n", " 0\r\n", "1 \r\n",
+        "1;\r\n", "1;x=\r\n", "1;x=\"open\r\n", "1;x=\"\"junk\r\n",
+        "1\n", "1\rX", "1\r\nx!", "1\r\nx\r!", "0\r\n\n",
+        "0\r\n bad: x\r\n", "0\r\nBad : x\r\n", "0\r\nX: y\n",
+        "0\r\nContent-Length: 0\r\n", "0\r\ntransfer-encoding: chunked\r\n",
+        "0\r\nContent-Encoding: gzip\r\n", "0\r\n\r\nx"
+    ]
+    for wire in bad {
+        let d = TrackerChunks {}
+        assert (try feed_chunks(mut d, wire, false)).is_err()
+    }
+}
+
+test "tracker body and framing quotas are cumulative and independent" {
+    let d = TrackerChunks {}
+    assert !feed_chunks(mut d, "40000\r\n", false)?
+    let block = Vec.filled<u8>(16384, 0)
+    for _ in 0..16 { assert !feed_chunks(mut d, block, false)? }
+    assert d.body.len() == HTTP_LIMIT
+    assert !feed_chunks(mut d, "\r\n", false)?
+    assert (try tracker_chunk_size("1", HTTP_LIMIT - d.body.len())).is_err()
+    assert feed_chunks(mut d, "0\r\n\r\n", false)?
+    assert (try tracker_chunk_size("40001", HTTP_LIMIT)).is_err()
+    assert (try tracker_chunk_size("10000000000000000", HTTP_LIMIT)).is_err()
+
+    let long = TrackerChunks {}
+    for _ in 0..1024 { assert !feed_chunks(mut long, "0", false)? }
+    assert (try feed_chunks(mut long, "0", false)).is_err()
+    let tiny = TrackerChunks {}
+    for _ in 0..3276 { assert !feed_chunks(mut tiny, "1\r\nx\r\n", false)? }
+    assert (try feed_chunks(mut tiny, "0\r\n\r\n", false)).is_err()
+}
+
+priv fn heads_failed(rx: [u8], previous: u64, offset: u64, refusal: bool) -> bool {
+    let start = offset
+    let _ = tracker_heads(rx, previous, mut start) catch {
+        std.sys.IoError { .. } => return !refusal
+        torrent.TrackerRefusal {} => return refusal
+    }
+    false
+}
+
+test "tracker informational heads require a final response and forbid framing or switching" {
+    assert tracker_framing("HTTP/1.1 100 Continue")? == .Headers
+    assert tracker_framing("HTTP/1.1 103 Early Hints\r\nContent-Encoding: gzip")? == .Headers
+    assert tracker_framing("HTTP/1.1 199 Other")? == .Headers
+    assert invalid_http("HTTP/1.0 103 Early Hints", false)
+    assert invalid_http("HTTP/1.1 101 Switching Protocols", false)
+    assert invalid_http("HTTP/1.1 10x Bad", false)
+    assert invalid_http("HTTP/1.1 103 Early Hints\r\nContent-Length: 0", false)
+    assert invalid_http("HTTP/1.1 100 Continue\r\nTransfer-Encoding: chunked", false)
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("HTTP/1.1 103 Early Hints\r\nX: ")
+    rx.push_byte(255)
+    rx.push_str("\r\n\r\n")
+    let start: u64 = 0
+    assert tracker_heads(rx, 0, mut start)? == .Headers
+    assert start == rx.len()
+    assert heads_failed(rx, rx.len(), start, false)
+    let previous = rx.len()
+    rx.push_str("HTTP/1.1 401 Unauthorized\r\n\r\n")
+    assert heads_failed(rx, previous, start, true)
+}
+
+test "tracker interim heads share one budget across tiny and fragmented responses" {
+    let rx = std.bytes.Bytes.new()
+    for _ in 0..900 { rx.push_str("HTTP/1.1 103 \r\n\r\n") }
+    rx.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX: ")
+    while rx.len() < HEAD_LIMIT { rx.push_byte('a') }
+    rx.push_str("\r\n\r\n")
+    let start: u64 = 0
+    for i in 0..rx.len() - 1 {
+        assert tracker_heads(rx.view_range(0, i + 1), i, mut start)? == .Headers
+    }
+    assert tracker_heads(rx, rx.len() - 1, mut start)? == .Chunked
+    assert start == rx.len()
+    let full: u64 = 0
+    assert tracker_heads(rx, 0, mut full)? == .Chunked
+    assert full == start
+    let over = std.bytes.Bytes.new()
+    over.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+    over.push_bytes(rx)
+    assert heads_failed(over, 0, 0, false)
 }

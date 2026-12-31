@@ -1,0 +1,213 @@
+namespace session
+
+@derive(Copy, Eq)
+priv enum TrackerFraming { Headers, Close, Length(u64), Chunked }
+
+priv fn http_token_end(line: [u8], start: u64) -> u64 {
+    let i = start
+    while i < line.len() {
+        let c = line[i]
+        if !std.text.is_ascii_alnum(c) && std.bytes.find_byte_opt("!#$%&'*+-.^_`|~", c).is_none() { break }
+        i += 1
+    }
+    i
+}
+
+priv fn http_space(line: [u8], start: u64) -> u64 {
+    let i = start
+    while i < line.len() && (line[i] == ' ' || line[i] == '\t') { i += 1 }
+    i
+}
+
+priv fn http_visible(line: [u8]) fails { std.sys.IoError } {
+    for c in line {
+        if (c < 32 && c != '\t') || c == 127 { fail tracker_error() }
+    }
+}
+
+priv fn http_field(line: [u8]) -> u64 fails { std.sys.IoError } {
+    let end = http_token_end(line, 0)
+    if end == 0 || end == line.len() || line[end] != ':' { fail tracker_error() }
+    http_visible(line[end + 1..])?
+    end
+}
+
+// Keep offsets into the original receive buffer. Interim and final heads
+// share one limit; after a short read only the last three bytes can start
+// a split delimiter. Never move or rescan an already consumed prefix.
+priv fn tracker_heads(rx: [u8], previous: u64, mut start: u64) -> TrackerFraming
+    fails { std.sys.IoError, torrent.TrackerRefusal } {
+    let from = if previous >= 3 { std.num.max(start, previous - 3) } else { start }
+    let limit = std.num.min(rx.len(), HEAD_LIMIT + 4)
+    loop {
+        let sep = std.bytes.find(rx, from, limit, "\r\n\r\n")
+        if sep == limit {
+            if previous == rx.len() || limit == HEAD_LIMIT + 4 { fail tracker_error() }
+            return .Headers
+        }
+        let framing = tracker_framing(rx[start..sep])?
+        start = sep + 4
+        if framing != .Headers { return framing }
+        from = start
+    }
+}
+
+// Parse octets: reason phrases and opaque field values need not be UTF-8.
+// .Headers means an informational response still needs a final head.
+priv fn tracker_framing(head: [u8]) -> TrackerFraming fails { std.sys.IoError, torrent.TrackerRefusal } {
+    let end = std.bytes.find(head, 0, head.len(), "\r\n")
+    let first = head[..end]
+    let http11 = std.bytes.starts_with(first, "HTTP/1.1 ")
+    if !http11 && !std.bytes.starts_with(first, "HTTP/1.0 ") { fail tracker_error() }
+    let status = first[9..]
+    if std.bytes.starts_with(status, "401 ") || std.bytes.starts_with(status, "403 ") ||
+        std.bytes.eq(status, "401") || std.bytes.eq(status, "403") {
+        fail torrent.TrackerRefusal {}
+    }
+    let interim = http11 && status.len() >= 4 && status[0] == '1' &&
+        std.text.is_ascii_digit(status[1]) && std.text.is_ascii_digit(status[2]) &&
+        status[3] == ' ' && !std.bytes.starts_with(status, "101 ")
+    if !interim && !std.bytes.starts_with(status, "200 ") { fail tracker_error() }
+    http_visible(first)?
+    let framing = if interim { TrackerFraming.Headers } else { TrackerFraming.Close }
+    while end < head.len() {
+        let pos = end + 2
+        end = std.bytes.find(head, pos, head.len(), "\r\n")
+        let line = head[pos..end]
+        let colon = http_field(line)?
+        if !interim && std.bytes.eq_ignore_ascii_case(line, 0, colon, "content-encoding") { fail tracker_error() }
+        let transfer = std.bytes.eq_ignore_ascii_case(line, 0, colon, "transfer-encoding")
+        if !transfer && !std.bytes.eq_ignore_ascii_case(line, 0, colon, "content-length") { continue }
+        // Neither framing field is legal on a 1xx, even Content-Length: 0.
+        if framing != .Close { fail tracker_error() }
+        let start = http_space(line, colon + 1)
+        let stop = line.len()
+        while stop > start && (line[stop - 1] == ' ' || line[stop - 1] == '\t') { stop -= 1 }
+        if transfer {
+            if !http11 || !std.bytes.eq_ignore_ascii_case(line, start, stop, "chunked") { fail tracker_error() }
+            framing = .Chunked
+        } else {
+            let at = start
+            let size = std.bytes.parse_u64(line[..stop], 10, mut at) catch { _ => fail tracker_error() }
+            if at != stop || size > HTTP_LIMIT { fail tracker_error() }
+            framing = .Length(size)
+        }
+    }
+    framing
+}
+
+// RFC 9112 §7.1.1: ignore extensions only after validating their syntax.
+// The caller has already excluded controls other than HTAB.
+priv fn extension_value(line: [u8], start: u64) -> u64 fails { std.sys.IoError } {
+    if start == line.len() { fail tracker_error() }
+    if line[start] != '"' {
+        let end = http_token_end(line, start)
+        if end == start { fail tracker_error() }
+        return end
+    }
+    let i = start + 1
+    while i < line.len() {
+        if line[i] == '"' { return i + 1 }
+        if line[i] == '\\' { i += 1 }
+        i += 1
+    }
+    fail tracker_error()
+}
+
+priv fn tracker_chunk_size(line: [u8], room: u64) -> u64 fails { std.sys.IoError } {
+    let size: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let .Some(digit) = std.enc.hex_nibble(line[i]) else { break }
+        // Every prefix fits in the remaining body budget before multiplying.
+        size = size * 16 + digit.to_u64()
+        if size > room { fail tracker_error() }
+        i += 1
+    }
+    if i == 0 { fail tracker_error() }
+    while i < line.len() {
+        i = http_space(line, i)
+        if i == line.len() || line[i] != ';' { fail tracker_error() }
+        let start = http_space(line, i + 1)
+        i = http_token_end(line, start)
+        if i == start { fail tracker_error() }
+        let eq = http_space(line, i)
+        if eq < line.len() && line[eq] == '=' { i = extension_value(line, http_space(line, eq + 1))? }
+    }
+    size
+}
+
+@derive(Copy, Eq)
+priv enum ChunkPhase { Size, Data, DataCr, DataLf, Trailers, Done }
+
+priv struct TrackerChunks {
+    phase: ChunkPhase = .Size
+    remaining: u64 = 0
+    overhead: u64 = 0
+    cr: bool = false
+    line: std.bytes.Bytes = std.bytes.Bytes.new()
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn chunk_line(mut d: TrackerChunks) fails { std.sys.IoError } {
+    if d.phase == .Size {
+        d.remaining = tracker_chunk_size(d.line, HTTP_LIMIT - d.body.len())?
+        d.phase = if d.remaining == 0 { .Trailers } else { .Data }
+    } else if d.line.is_empty() {
+        d.phase = .Done
+    } else {
+        // Never merge trailers into the head or allow reframing.
+        let colon = http_field(d.line)?
+        if std.bytes.eq_ignore_ascii_case(d.line, 0, colon, "content-length") ||
+            std.bytes.eq_ignore_ascii_case(d.line, 0, colon, "transfer-encoding") ||
+            std.bytes.eq_ignore_ascii_case(d.line, 0, colon, "content-encoding") {
+            fail tracker_error()
+        }
+    }
+    d.line.clear()
+}
+
+// Consume each receive quantum once. The overhead budget includes every
+// delimiter, size, extension and trailer, also bounding the chunk count.
+priv fn feed_chunks(mut d: TrackerChunks, src: [u8], eof: bool) -> bool fails { std.sys.IoError } {
+    let i: u64 = 0
+    while i < src.len() {
+        if d.phase == .Data {
+            let n = std.num.min(d.remaining, src.len() - i)
+            d.body.push_bytes(src[i..i + n])
+            i += n
+            d.remaining -= n
+            if d.remaining == 0 { d.phase = .DataCr }
+            continue
+        }
+        d.overhead += 1
+        if d.overhead > HEAD_LIMIT { fail tracker_error() }
+        let c = src[i]
+        i += 1
+        match d.phase {
+            .DataCr => {
+                if c != '\r' { fail tracker_error() }
+                d.phase = .DataLf
+            }
+            .DataLf => {
+                if c != '\n' { fail tracker_error() }
+                d.phase = .Size
+            }
+            .Size | .Trailers => {
+                if d.cr {
+                    if c != '\n' { fail tracker_error() }
+                    d.cr = false
+                    chunk_line(mut d)?
+                } else if c == '\r' {
+                    d.cr = true
+                } else {
+                    if (c < 32 && c != '\t') || c == 127 || d.line.len() >= 1024 { fail tracker_error() }
+                    d.line.push_byte(c)
+                }
+            }
+            .Done | .Data => fail tracker_error()
+        }
+    }
+    if eof && d.phase != .Done { fail tracker_error() }
+    d.phase == .Done
+}

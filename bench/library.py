@@ -37,7 +37,8 @@ class Announcer(BaseRequestHandler):
             self.request.settimeout(1)
             with self.request.makefile("rb") as stream:
                 line = stream.readline(4096)
-                check(line.startswith(b"GET /announce?") and line.endswith(b" HTTP/1.0\r\n"),
+                check(line.startswith(b"GET /announce?") and
+                      line.endswith((b" HTTP/1.0\r\n", b" HTTP/1.1\r\n")),
                       "unexpected announce request")
                 remaining = 4096
                 while remaining > 0:
