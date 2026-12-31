@@ -115,5 +115,7 @@ pub fn Engine.unwatch(mut e: Engine, fd: std.os.Fd) needs { std.sys.Poll } {
     if (try std.sys.Poll.deregister_fd(mut e.poll, fd.borrow())).is_err() { e.dropped += 1 }
 }
 pub fn Engine.refresh_peers(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Poll } {
-    finish_peers(mut e, .Some(index), e.event_time)
+    if index >= e.jobs.len() { return }
+    if e.jobs[index].state == .Seeding && e.jobs[index].active() { seed_peers(mut e, index) }
+    else { finish_peers(mut e, .Some(index), e.event_time) }
 }

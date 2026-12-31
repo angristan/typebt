@@ -16,6 +16,17 @@ priv struct Fill {
     cursor: storage.PieceRead
 }
 
+// Give one newly completed read a turn to reach the wire. An incremental
+// proof can extend that turn while the same peer consumes the same page.
+// Backpressure, disconnection or completing the proof ends the extension.
+@derive(Copy)
+priv struct ReadTurn {
+    key: u64
+    owner: Option<u64> = .None
+    progressed: bool = false
+    contested: bool = false
+}
+
 priv struct Pool {
     pages: std.OrderedMap<u64, std.bytes.Bytes> = std.OrderedMap.new<u64, std.bytes.Bytes>()
     leaves: Map<u64, torrent.PieceLeaves> = Map.new<u64, torrent.PieceLeaves>()
@@ -25,6 +36,8 @@ priv struct Pool {
     repick: bool = false
     waiter: Option<WaitingPiece> = .None
     reading: u64 = 0
+    turn: Option<ReadTurn> = .None
+    blocks_first: bool = false
     reads: Vec<Fill> = []
     writes: Vec<Commit> = []
     endgames: Endgames = Endgames {}
@@ -55,6 +68,7 @@ priv fn promote(mut pool: Pool, key: u64) -> bool {
 }
 
 priv fn evict(mut pool: Pool, key: u64) {
+    if pool.turn is .Some(t) && t.key == key { pool.turn = .None }
     let removed = pool.pages.remove(key)
     match move removed {
         .Some(page) => {
@@ -106,6 +120,42 @@ priv fn room(mut pool: Pool, size: u64) {
     }
 }
 
+priv fn begin_read_turn(mut pool: Pool) {
+    pool.loaded = 0
+    pool.operations = 0
+    pool.blocks_first = false
+    if pool.turn is .Some(t) {
+        if t.progressed {
+            pool.turn = .Some(ReadTurn { key: t.key, owner: t.owner })
+        } else {
+            // A second queued proof cannot immediately reclaim a page
+            // that prevented a competing payload from being read.
+            pool.blocks_first = t.contested && t.owner.is_some()
+            pool.turn = .None
+        }
+    }
+}
+
+priv fn proof_progress(mut pool: Pool, key: u64, token: u64) {
+    if pool.turn is .Some(t) && (t.key != key || (t.owner.is_some() && t.owner != .Some(token))) { return }
+    pool.turn = .Some(ReadTurn { key, owner: .Some(token), progressed: true })
+}
+
+// Only defer a competing miss if the two pieces cannot coexist. Admission
+// for downloads and completed writes still has priority over cached reads.
+priv fn can_fill(mut pool: Pool, size: u64) -> bool {
+    let .Some(t) = pool.turn else { return true }
+    let used = pool.reserved + pool.reading + size
+    if pool.bytes + used <= POOL_LIMIT && pool.pages.len() < SLOT_LIMIT { return true }
+    let .Some(page) = pool.pages.get_view(t.key) else { return true }
+    if page.len() + used > POOL_LIMIT {
+        pool.turn = .Some(ReadTurn { key: t.key, owner: t.owner, progressed: t.progressed, contested: true })
+        return false
+    }
+    let _ = promote(mut pool, t.key)
+    true
+}
+
 priv fn credit_read(mut j: Job, bytes: u64) {
     j.read_bytes += bytes
     j.seed_read_bytes += bytes
@@ -127,7 +177,10 @@ priv fn advance_read(mut e: Engine) needs { std.os.Libc, std.sys.Fs } {
     let item = e.pool.reads.swap_remove(pos) catch { std.NotFound {} => return }
     e.pool.reading -= item.size
     let .Some(index) = e.find(item.id) else { return }
-    if e.jobs[index].generation != item.key >> 32 || e.jobs[index].state != .Seeding { return }
+    if e.jobs[index].generation != item.key >> 32 || !can_send_piece(e.jobs[index], item.key & 0xffffffff) { return }
+    // Publication moved the tree. Drop an unfinished stage read and let a
+    // still-interested peer restart from the published path on its next turn.
+    if item.cursor.is_staged() != (e.jobs[index].state == .Downloading) { return }
     // A canceled request or a closed socket must not pin a partial buffer.
     let wanted = for peer in e.peers {
         if peer.job != .Some(index) { continue }
@@ -157,6 +210,7 @@ priv fn advance_read(mut e: Engine) needs { std.os.Libc, std.sys.Fs } {
     }
     room(mut e.pool, item.size)
     insert_page(mut e.pool, item.key, move bytes, move leaves)
+    if e.pool.turn.is_none() { e.pool.turn = .Some(ReadTurn { key: item.key }) }
 }
 
 /// Keep the one-span fast path. All other reads are shared across peers
@@ -180,16 +234,18 @@ priv fn load(mut pool: Pool, mut j: Job, index: u64, mut waiting: Option<u64>) -
     let .Some(span) = j.meta.span(index * j.meta.piece_length, size) else {
         fail std.sys.io(.Invalid, "piece range")
     }
-    let simple = size <= DIRECT_READ && span.length == size
+    let staged = j.state == .Downloading
+    let simple = !staged && size <= DIRECT_READ && span.length == size
     if !simple && pool.reads.len() >= FILL_LIMIT { return .None }
+    if !can_fill(mut pool, size) { return .None }
     room(mut pool, size)
     pool.operations += 1
     j.cache_misses += 1
     if !simple {
         pool.reading += size
-        pool.reads.push(Fill {
-            id: j.id.clone(), key, size, cursor: storage.PieceRead.start(j.meta, index)
-        })
+        let cursor = if staged { storage.PieceRead.staged(j.meta, index) }
+            else { storage.PieceRead.start(j.meta, index) }
+        pool.reads.push(Fill { id: j.id.clone(), key, size, cursor: move cursor })
         waiting = .Some(key)
         return .None
     }

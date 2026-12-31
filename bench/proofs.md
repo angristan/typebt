@@ -79,14 +79,23 @@ jobs and piece layers already at leaf height allocate no leaf tables.
 
 `potential_leaf_bytes` covers the entire synthetic image. In the engine,
 128 MiB of full blocks needs at most 256 KiB of digests. Even allowing one
-additional partial block per page or pending fill, the hard digest bound is
-`32 × (128 MiB / 16 KiB + 8192 + 4) = 524416` bytes. Direct fills reserve
-space by eviction before hashing; pending fills count against the same
-payload budget. The separate index holds at most 8,192 live records, each
-with a generation/piece key, layout identity, piece index and buffer handle.
+additional partial block per page, pending fill or download slot, the digest
+bound is `32 × (128 MiB / 16 KiB + 8192 + 4 + 64) = 526464` bytes. Direct
+fills reserve space by eviction before hashing. Pending fills and writes
+count against the same payload budget. A committed piece can move directly
+to the cache with its verified leaves. The separate index holds at most
+8,192 live records, each with a generation/piece key, layout identity,
+piece index and buffer handle.
 It is released with the last hashed page. The digest bound excludes map
 capacity, allocator overhead and temporary proof scratch; it is not a PSS
 limit. There is no per-idle-seed leaf allocation.
+
+An in-progress proof can keep using the same page across bounded steps.
+The engine defers a competing read only if the two pages cannot fit
+together. A stalled proof loses its turn. After a contested proof, payload
+requests get a turn before the next proof. The [contention test](../tests/test_swarm.py)
+checks exact bytes, response order and logical read volume with 64 MiB
+already reserved for a download.
 
 For a comparison, run the same command with both release binaries, then
 reverse their order. Compare `replay` and `other_leaves` at zero logical

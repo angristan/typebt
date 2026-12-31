@@ -1,0 +1,71 @@
+namespace session
+
+priv fn can_send_piece(j: Job, index: u64) -> bool {
+    j.active() && (j.state == .Seeding || bit(j.bitfield, index))
+}
+
+priv fn unchoke(mut c: ChannelState) {
+    if !c.interested || c.unchoked { return }
+    c.tx.push_bytes(wire.encode(.Unchoke))
+    c.unchoked = true
+}
+
+priv fn queue_have(mut c: ChannelState, index: u64, have: [u8]) -> bool {
+    let missing = !bit(c.fetch.available, index)
+    if missing { c.tx.push_bytes(have) }
+    unchoke(mut c)
+    missing && c.interested
+}
+
+// Handshakes in progress pick up the committed bit in advertise(). For a
+// ready peer append to the existing stream so a partial block or request
+// cannot be interleaved with a HAVE. Never grow an unbounded update queue.
+priv fn announce_piece(mut e: Engine, job: u64, index: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll } {
+    if !can_send_piece(e.jobs[job], index) { return false }
+    let have = wire.encode(.Have { index: index.to_u32() })
+    let wanted = false
+    let i = e.peers.len()
+    while i > 0 {
+        i -= 1
+        if e.peers[i].job != .Some(job) || e.peers[i].phase != .Ready { continue }
+        let reader = queue_have(mut e.peers[i].data, index, have)
+        if e.peers[i].data.tx.len() > OUTPUT_LIMIT ||
+            (try update_interest(mut e.poll, mut e.peers[i])).is_err() {
+            e.dropped += 1
+            disconnect(mut e, i)
+        } else if reader { wanted = true }
+    }
+    wanted
+}
+
+priv fn redundant_source(p: Peer) -> bool {
+    p.data.complete_source && !p.data.interested && p.rx.is_empty() && !wants_write(p)
+}
+
+// Keep readers through publication. Release idle complete sources so
+// keepalives alone cannot fill every slot. Update the BEP 10 upload flag
+// without violating the one-bitfield rule.
+priv fn seed_peers(mut e: Engine, job: u64) needs { std.sys.Net, std.sys.Poll } {
+    let delta = torrent.extension_handshake(torrent.ExtensionHandshake { upload_only: .Some(true) }) ?? []
+    let i = e.peers.len()
+    while i > 0 {
+        i -= 1
+        if e.peers[i].job != .Some(job) || e.peers[i].phase != .Ready { continue }
+        e.peers[i].data.complete_source = std.bytes.eq(e.peers[i].data.fetch.available, e.jobs[job].bitfield)
+        if redundant_source(e.peers[i]) {
+            finish_peer(mut e, i, e.event_time)
+            continue
+        }
+        e.peers[i].data.fetch.available = []
+        e.peers[i].data.tx.push_bytes(wire.encode(.NotInterested))
+        if e.peers[i].data.ext.enabled && exchanging(e.jobs[job]) && !delta.is_empty() {
+            extension_frame(mut e.peers[i].data.tx, delta)
+        }
+        if e.peers[i].data.tx.len() > OUTPUT_LIMIT ||
+            (try update_interest(mut e.poll, mut e.peers[i])).is_err() {
+            e.dropped += 1
+            disconnect(mut e, i)
+        }
+    }
+}

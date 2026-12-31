@@ -1,17 +1,15 @@
 namespace session
 
-// Announce availability before any peer messages, including requests for
-// metadata. A staged v2 file can't serve a leaf proof until publication.
+// The bitmap includes only fully checked and committed pieces. Staged
+// payload and Merkle leaves use the same authenticated cache as seeds.
 priv fn advertise(mut c: ChannelState, j: Job, addr: std.sys.SocketAddr,
     key: [u8; 20], remote: u8) {
     c.fast = wire.fast_enabled(wire.FAST_BIT, remote)
     let seed = j.state == .Seeding
     if c.fast && seed {
         c.tx.push_bytes(wire.encode_fast(.HaveAll))
-    } else if c.fast && (c.v2 || j.verified_pieces == 0) {
+    } else if c.fast && j.verified_pieces == 0 {
         c.tx.push_bytes(wire.encode_fast(.HaveNone))
-    } else if c.v2 && !seed {
-        c.tx.push_bytes(wire.bitfield(Vec.filled<u8>(j.bitfield.len(), 0)))
     } else {
         c.tx.push_bytes(wire.bitfield(j.bitfield))
     }

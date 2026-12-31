@@ -209,9 +209,10 @@ pub fn HashPlan.finish(move p: HashPlan) -> Vec<u8> {
 }
 
 /// Alternative global piece index for the current span in an identical file.
-/// Copy 0 is the first occurrence, as returned by next(). Lookup is O(1).
+/// Copy 0 is the first occurrence in torrent order. Lookup is O(1).
 pub fn Meta.hash_copy(m: Meta, p: HashPlan, copy: u64) -> Option<u64> {
     let .Some(span) = p.next() else { return .None }
+    if p.layout != m.layout_hash { return .None }
     let .Some(layout) = m.v2 else { return .None }
     let l = layout.view()
     if p.root >= l.roots.len() || copy >= l.roots.len() - p.root { return .None }
@@ -220,6 +221,15 @@ pub fn Meta.hash_copy(m: Meta, p: HashPlan, copy: u64) -> Option<u64> {
     if l.piece_length != p.width || run.length != p.length ||
         !std.bytes.eq(entry.hash, p.answer.view_of()[1..33]) { return .None }
     .Some(run.first + (span.piece - p.first))
+}
+
+/// Follow another occurrence of the same authenticated file. The logical
+/// cursor stays file-relative; next() and put_cached() now agree on the
+/// global piece index of the selected occurrence.
+pub fn HashPlan.select_copy(mut p: HashPlan, m: Meta, copy: u64) -> bool {
+    let .Some(index) = m.hash_copy(p, copy) else { return false }
+    p.first = index - p.cursor / p.width
+    true
 }
 
 /// Parse ID 21 with no length prefix. Framing errors have no echoable

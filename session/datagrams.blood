@@ -213,18 +213,22 @@ priv fn reset_stream(fd: std.os.Fd, mut p: Peer, now: u64) -> bool needs { std.s
     false
 }
 
+priv fn finish_peer(mut e: Engine, n: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    if e.peers[n].phase == .Closing { return }
+    if e.peers[n].stream is .Utp { connection } &&
+        connection.view().phase() == .Open && e.peers[n].phase == .Ready {
+        close_stream(mut e.peers[n], mut e.jobs, mut e.pool, now)
+    } else {
+        disconnect(mut e, n)
+    }
+}
+
 priv fn finish_peers(mut e: Engine, job: Option<u64>, now: u64) needs { std.sys.Net, std.sys.Poll } {
     let n = e.peers.len()
     while n > 0 {
         n -= 1
         if job.is_some() && e.peers[n].job != job { continue }
-        if e.peers[n].phase == .Closing { continue }
-        if e.peers[n].stream is .Utp { connection } &&
-            connection.view().phase() == .Open && e.peers[n].phase == .Ready {
-            close_stream(mut e.peers[n], mut e.jobs, mut e.pool, now)
-        } else {
-            disconnect(mut e, n)
-        }
+        finish_peer(mut e, n, now)
     }
 }
 

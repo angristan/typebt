@@ -565,7 +565,7 @@ class Network(TransferFixture):
             w.send(frame(reject))  # unsolicited rejection
             self.assertEqual(sock.recv(1), b"")
 
-    def test_v2_retry_one_rejected_block_and_resume_without_unservable_bits(self):
+    def test_v2_retry_one_rejected_block_and_resume_with_verified_leaves(self):
         from v2_vectors import fixture
         from v2_proof import response, tree
         content = b"a" * (5 * BLOCK) + b"x"
@@ -573,18 +573,18 @@ class Network(TransferFixture):
         digest = hashlib.sha256(bencode(meta[b"info"])).digest()[:20]
         self.meta.write_bytes(bencode(meta))
 
-        def peer(sock):
+        def peer(sock, present):
             w = Wire(sock, 4)
             w.handshake(digest, SEED_ID, False)
             w.send(frame(b"\x05\xc0") + frame(b"\x01"))
-            self.assertEqual(w.receive(), b"\x05\x00")
+            self.assertEqual(w.receive(), bytes([5, present]))
             self.assertEqual(w.receive(), b"\x02")
             return w
 
         with listen() as source:
             args = ["download", self.meta, self.dest, "--connect", f"{HOST}:{source.getsockname()[1]}"]
             with process(*args) as (proc, _), source.accept()[0] as sock:
-                w = peer(sock)
+                w = peer(sock, 0)
                 for n in range(4):
                     self.assertEqual(w.receive(), request(0, n * BLOCK)[4:])
                 w.send(request(0, BLOCK, BLOCK, 16))
@@ -596,12 +596,15 @@ class Network(TransferFixture):
                 proc.kill()
                 proc.wait(timeout=3)
             with process(*args) as (proc, _), source.accept()[0] as sock:
-                w = peer(sock)
+                w = peer(sock, 0x80)
                 self.assertEqual(w.receive(), request(1, 0)[4:])
                 self.assertEqual(w.receive(), request(1, BLOCK, 1)[4:])
                 proof = response(tree(content), 0, 0, 2, 2)
                 w.message(b"\x15" + proof[1:49])
-                self.assertEqual(w.receive(), b"\x17" + proof[1:49])
+                self.assertEqual(w.receive(), proof)
+                missing = response(tree(content), 0, 4, 2, 2)
+                w.message(b"\x15" + missing[1:49])
+                self.assertEqual(w.receive(), b"\x17" + missing[1:49])
                 w.message(b"\x07" + struct.pack("!II", 1, 0) + b"a" * BLOCK)
                 w.message(b"\x07" + struct.pack("!II", 1, BLOCK) + b"x")
                 self.assertEqual(proc.wait(timeout=4), 0)

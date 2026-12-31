@@ -1,0 +1,58 @@
+namespace session
+
+// Inject a cut at every byte of a partially sent request or payload. The
+// peer must see the remainder, HAVE and unchoke in that order. Only payload
+// bytes count, even when a write covers the end of one frame and the next.
+priv fn have_after_prefix(payload: bool, sent: u64)
+    needs { std.sys.Net } fails { std.sys.IoError, torrent.Error } {
+    let (a, b) = std.sim.SimNet.pair()?
+    defer std.sys.Net.close_quiet(move b)
+    let p = Peer {
+        stream: .Tcp(move a), addr: std.sys.SocketAddr.localhost(9), job: .Some(0),
+        token: 1, direction: .Inbound, origin: .Direct, phase: .Ready,
+        data: ChannelState { rates: Rates { sampled: 1 }, interested: true },
+        opened: 1, last_rx: 1, last_tx: 1
+    }
+    defer close_peer(move p)
+    let j = Job {
+        id: "local", generation: 1, cost: 0, root: "/", mode: .Download, state: .Downloading,
+        meta: torrent.inspect("d4:infod6:lengthi7e4:name1:x12:piece lengthi7e6:pieces20:xxxxxxxxxxxxxxxxxxxxee")?,
+        peer_id: [0; 20], rates: Rates { sampled: 1 }, bitfield: [128]
+    }
+    let block = wire.Block { index: 0, begin: 0, length: 7 }
+    let frame = wire.encode(if payload { .Piece(block) } else { .Request(block) })
+    if payload {
+        p.data.payload_start = frame.len()
+        frame.push_str("payload")
+        p.data.payload_end = frame.len()
+        p.data.tx.push_bytes(frame)
+        p.data.sent = sent
+    } else {
+        p.data.fetch.tx.push_bytes(frame)
+        p.data.fetch.sent = sent
+    }
+    let have = wire.encode(.Have { index: 0 })
+    assert queue_have(mut p.data, 0, have)
+    let expected = std.bytes.Bytes.new()
+    expected.push_bytes(frame.view_range(sent, frame.len()))
+    expected.push_bytes(have)
+    expected.push_bytes(wire.encode(.Unchoke))
+    assert flush_frames(mut p, mut j, 2)?
+    assert !wants_write(p)
+    let got = std.bytes.Bytes.new()
+    while got.len() < expected.len() {
+        assert std.sys.Net.recv_upto(b, mut got, 128)? > 0
+    }
+    assert std.bytes.eq(got, expected)
+    let unsent = if payload { std.num.min(7, frame.len() - sent) } else { 0 }
+    assert j.rates.uploaded == unsent && p.data.rates.uploaded == unsent
+}
+
+test "queued availability never splits an outgoing request or counts as upload payload" {
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimNetStore() } {
+        provide { std.sim.NetEnv } {
+            for cut in 1..REQUEST_FRAME { have_after_prefix(false, cut)? }
+            for cut in 0..20 { have_after_prefix(true, cut)? }
+        }
+    }
+}

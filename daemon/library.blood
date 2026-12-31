@@ -159,7 +159,6 @@ priv fn advance(mut lib: Library, mut e: session.Engine) -> bool
             save(mut lib)?
             e.compact_seed(i)
             e.completed(i)
-            // Renegotiate with a complete bitfield and upload slots.
             e.refresh_peers(i)
         }
     }

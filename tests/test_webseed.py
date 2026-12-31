@@ -151,6 +151,32 @@ class WebSeed(DaemonHarness):
             self.assertEqual(self.dest.read_bytes(), self.content)
             self.metrics(corrupt_pieces_total=2, web_seed_failures_total=1, download_slots=0)
 
+    def test_committed_web_pieces_are_shared_while_the_next_range_is_pending(self):
+        size = 16384
+        self.content = hashlib.shake_256(b"web to swarm").digest(9 * size)
+        with listen() as server, self.server("--metrics"):
+            self.metadata([server])
+            self.add(mode="download", web_seed=True)
+            with self.accept(server) as (conn, lo, hi), connect(self.peer) as peer:
+                self.assertEqual((lo, hi + 1), (0, 8 * size))
+                wire = Wire(peer, 6)
+                wire.handshake(bytes.fromhex(self.hash), LEECH_ID, True)
+                self.assertEqual((wire.receive(), wire.receive()), (b"\x05\x00\x00", b"\x02"))
+                wire.message(b"\x02")
+                until(lambda: self.transfer()["interested"] == 1)
+                conn.sendall(response(len(self.content), lo, hi) + self.content[:hi + 1])
+                expected = [struct.pack("!BI", 4, i) for i in range(8)] + [b"\x01"]
+                self.assertCountEqual([wire.receive() for _ in expected], expected)
+                with self.accept(server) as (_, start, _):
+                    self.assertEqual(start, 8 * size)
+                    wire.message(struct.pack("!BIII", 6, 4, 0, size))
+                    self.assertEqual(wire.receive(), struct.pack("!BII", 7, 4, 0) + self.content[4 * size:5 * size])
+                    row = self.transfer("downloading")
+                    self.assertEqual((row["uploaded"], row["seed_read_bytes"]), (size, 0))
+                    self.assertFalse(self.dest.exists())
+                    self.action("pause")
+            self.metrics(download_slots=0, pool_bytes=0)
+
     def test_full_mirror_failure_is_recoverable_without_publication(self):
         with listen() as server, self.server("--metrics"):
             self.metadata([server])

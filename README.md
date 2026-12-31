@@ -44,7 +44,9 @@ build/typebt verify lab/data/sample.torrent lab/received --json
 
 `ROOT` is the directory **containing** the named file or top-level directory. The destination directory must exist and the final name must be free.
 
-The standalone downloader exits after verification and publication. Run the same command after an interruption to recheck the stage and fetch missing pieces. For outgoing seeding, start a listening downloader and specify its address with `--connect` on the seed. `--announce` explicitly enables loopback tracker discovery. Private torrents require that option and forbid manual peers.
+TypeBT can upload verified pieces while it downloads the rest. A piece becomes available only after its hashes match and the staged writes have synced. The standalone downloader exits after verification and publication. Run the same command after an interruption to recheck the stage and fetch missing pieces.
+
+For outgoing seeding, start a listening downloader and specify its address with `--connect` on the seed. `--announce` explicitly enables loopback tracker discovery. Private torrents require that option and forbid manual peers.
 
 `typebt magnet - --connect IP:PORT` reads a magnet URI from standard input and writes binary metainfo to standard output. Redirect it to a fresh file and check the exit code before importing it. Tracker hints never become part of this output.
 

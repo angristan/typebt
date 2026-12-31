@@ -43,8 +43,8 @@ priv fn advance_write(mut e: Engine)
     e.pool.next_write = pos + 1
     let item = e.pool.writes.swap_remove(pos) catch { std.NotFound {} => return }
     let size = item.size
-    let pending = false
-    defer { if !pending { release_download(mut e.pool, size) } }
+    let reserved = true
+    defer { if reserved { release_download(mut e.pool, size) } }
     let .Some(job) = e.find(item.id) else { return }
     if e.jobs[job].generation != item.key >> 32 || e.jobs[job].state != .Downloading { return }
     let index = item.key & 0xffffffff
@@ -55,22 +55,38 @@ priv fn advance_write(mut e: Engine)
         }
     }
     if step == .Pending {
-        pending = true
+        reserved = false
         e.pool.writes.push(move item)
         e.pool.writes.swap(pos, e.pool.writes.len() - 1)
         return
     }
     set_bit(mut e.jobs[job].reserved, index, false)
+    let source = item.source
     if step == .Committed {
         set_bit(mut e.jobs[job].bitfield, index, true)
         e.jobs[job].verified_pieces += 1
         e.jobs[job].verified_bytes += item.size
         if e.jobs[job].ready_to_publish() { work_schedule(mut e.work, job) }
+        // Only a waiting reader warrants displacing existing seed data.
+        // The reservation already owns this buffer; move it into the LRU
+        // without an extra allocation, rehash or staging read.
+        if announce_piece(mut e, job, index) {
+            let (bytes, leaves) = item.cursor.into_cache() catch {
+                std.sys.IoError { .. } => {
+                    stop_error(mut e.jobs[job], "Incomplete piece handoff")
+                    return
+                }
+            }
+            release_download(mut e.pool, size)
+            reserved = false
+            room(mut e.pool, size)
+            insert_page(mut e.pool, item.key, move bytes, move leaves)
+        }
     } else {
         e.jobs[job].pick_epoch += 1
         e.jobs[job].hash_failures += 1
     }
-    if item.source is .Web { mirror } {
+    if source is .Web { mirror } {
         if step == .Rejected && e.jobs[job].web.phase == .Verifying { e.jobs[job].next_piece = index }
         web_verified(mut e.jobs[job], mirror, step == .Committed, e.event_time)
         if e.jobs[job].web.pending == 0 && !e.jobs[job].ready_to_publish() {
@@ -78,7 +94,7 @@ priv fn advance_write(mut e: Engine)
         }
         return
     }
-    let .Peer { token, mixed } = item.source else { return }
+    let .Peer { token, mixed } = source else { return }
     if step == .Rejected {
         // A bad piece assembled from two peers cannot be attributed to
         // either peer. Require single-source retries before penalizing one.

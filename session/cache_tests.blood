@@ -1,5 +1,29 @@
 namespace session
 
+test "a contested read yields after one turn without progress by its proof owner" {
+    let pool = Pool { reserved: DOWNLOAD_LIMIT }
+    insert_page(mut pool, 1, std.bytes.Bytes.zeroed(32), .None)
+    insert_page(mut pool, 2, std.bytes.Bytes.zeroed(16), .None)
+    pool.turn = .Some(ReadTurn { key: 1 })
+    let room_left = POOL_LIMIT - DOWNLOAD_LIMIT - 32
+    assert !can_fill(mut pool, room_left + 1)
+    assert can_fill(mut pool, room_left)
+    room(mut pool, room_left)
+    assert pool.pages.contains(1) && !pool.pages.contains(2)
+    proof_progress(mut pool, 1, 41)
+    begin_read_turn(mut pool)
+    assert !can_fill(mut pool, room_left + 1)
+    proof_progress(mut pool, 1, 42)
+    begin_read_turn(mut pool)
+    assert pool.blocks_first
+    assert can_fill(mut pool, room_left + 1)
+    begin_read_turn(mut pool)
+    assert !pool.blocks_first
+    proof_progress(mut pool, 1, 42)
+    forget(mut pool, 0)
+    assert pool.turn.is_none() && pool.bytes == 0
+}
+
 test "a striped 132-piece working set fits and invalidation is generation-specific" {
     let pool = Pool {}
     for i in 0..132 {

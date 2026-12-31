@@ -28,6 +28,8 @@ python3 -I -B tests/test_magnet.py build/typebt
 python3 -I -B tests/test_reference_magnet_v2.py
 python3 -I -B tests/interop.py build/typebt
 python3 -I -B tests/test_daemon.py build/typebtd build/typebt build/index.html
+python3 -I -B tests/test_swarm.py build/typebtd build/typebt build/index.html
+python3 -I -B tests/test_swarm_utp.py build/typebtd build/typebt build/index.html
 python3 -I -B tests/test_webseed.py build/typebtd build/typebt build/index.html
 python3 -I -B tests/test_dht.py build/typebtd build/typebt build/index.html
 python3 -I -B tests/test_trackers.py build/typebtd build/typebt build/index.html
@@ -40,6 +42,8 @@ if [[ ${TYPEBT_BROWSER:-0} == 1 ]]; then
 fi
 if [[ ${TYPEBT_REFERENCE:-0} == 1 ]]; then
   python3 -I -B tests/reference_clients.py all build/typebt
+  python3 -I -B tests/reference_swarm.py build/typebtd build/typebt build/index.html
+  python3 -I -B tests/reference_swarm_v2.py build/typebtd build/typebt build/index.html
   python3 -I -B tests/reference_transmission.py build/typebt
   python3 -I -B tests/reference_v2.py build/typebt
   python3 -I -B tests/reference_magnet.py build/typebt --serve

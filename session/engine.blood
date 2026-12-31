@@ -259,6 +259,10 @@ priv fn maintain(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll, std
             }
         }
         if e.peers[i].phase == .Ready && e.peers[i].job is .Some(job) {
+            if redundant_source(e.peers[i]) {
+                finish_peer(mut e, i, now)
+                continue
+            }
             if yield_partial(e, i, job, now) {
                 release_fetch(mut e.peers[i].data.fetch, mut e.jobs[job], mut e.pool)
             }
@@ -340,8 +344,7 @@ pub fn Engine.tick(mut e: Engine, timeout_ns: u64)
         if e.shutting_down { e.next_sample = now + SECOND } else { maintain(mut e, now) }
     }
     settle_endgames(mut e)
-    e.pool.loaded = 0
-    e.pool.operations = 0
+    begin_read_turn(mut e.pool)
     let working = !e.shutting_down && (!e.pool.writes.is_empty() || !e.pool.reads.is_empty())
     if working {
         advance_read(mut e)

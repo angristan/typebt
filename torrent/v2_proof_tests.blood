@@ -242,6 +242,22 @@ test "BEP 52 cached leaves match independent tail, virtual, partial and multi-sp
     check_cached(wide, hashes, PROOF_WIDE)?
 }
 
+test "BEP 52 can switch between verified copies without changing the proof cursor" {
+    let m = inspect(V2_PURE)?
+    let p = m.hash_request(proof_request(PROOF_MULTI))?
+    assert !p.select_copy(inspect(V2_HYBRID)?, 1)
+    assert !p.select_copy(m, 2)
+    assert p.select_copy(m, 1)
+    assert p.next() == .Some(HashSpan { piece: 7, begin: 0, length: 65536 })
+    p.put_cached(proof_leaves(m, 7, Vec.filled<u8>(65536, 3))?)
+    assert p.next() == .Some(HashSpan { piece: 8, begin: 0, length: 65536 })
+    assert p.select_copy(m, 0)
+    assert p.next() == .Some(HashSpan { piece: 3, begin: 0, length: 65536 })
+    p.put_cached(proof_leaves(m, 3, Vec.filled<u8>(65536, 4))?)
+    assert !p.select_copy(m, 0)
+    assert std.bytes.eq(p.finish(), PROOF_MULTI)
+}
+
 test "BEP 52 cached leaves require the same piece and layout and both hybrid digests" {
     let m = inspect(V2_HYBRID)?
     let data = Vec.filled<u8>(65536, 0)

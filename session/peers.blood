@@ -4,6 +4,7 @@ priv const FRAME_LIMIT: u64 = 256 * 1024
 priv const READ_QUANTUM: u64 = 64 * 1024
 priv const WRITE_QUANTUM: u64 = 16
 priv const HANDSHAKE: u64 = 68
+priv const OUTPUT_LIMIT: u64 = FRAME_LIMIT + HANDSHAKE + 8
 
 @derive(Copy, Eq)
 priv enum Direction { Inbound, Outbound }
@@ -59,6 +60,8 @@ priv struct ChannelState {
     ext: Extensions = Extensions {}
     proofs: Vec<torrent.HashPlan> = []
     proof_waiting: Option<u64> = .None
+    proof_copy: u64 = 0
+    complete_source: bool = false
     interested: bool = false
     unchoked: bool = false
     seen_message: bool = false
@@ -144,7 +147,7 @@ priv fn accept_message(mut channel: ChannelState, mut job: Job, body: [u8], mut 
         channel.fetch.pending.is_empty() && !permitted(channel.fetch, i) {
         release_fetch(mut channel.fetch, mut job, mut pool)
     }
-    if channel.tx.len() > FRAME_LIMIT + HANDSHAKE + 8 { fail protocol_error() }
+    if channel.tx.len() > OUTPUT_LIMIT { fail protocol_error() }
     true
 }
 
@@ -195,10 +198,7 @@ priv fn ordinary_message(mut channel: ChannelState, mut job: Job, body: [u8], mu
         .Piece { block } => receive_piece(mut channel, mut job, mut pool, block, body[9..], now)?
         .Interested => {
             channel.interested = true
-            if !channel.unchoked && job.state == .Seeding {
-                channel.tx.push_bytes(wire.encode(.Unchoke))
-                channel.unchoked = true
-            }
+            if job.active() && (job.state == .Seeding || job.verified_pieces > 0) { unchoke(mut channel) }
         }
         .NotInterested => {
             channel.interested = false
@@ -216,7 +216,7 @@ priv fn ordinary_message(mut channel: ChannelState, mut job: Job, body: [u8], mu
             let valid = wire.valid_block(block, job.meta.piece_count(), size)
             if !valid && !accepts_reject(channel) { fail protocol_error() }
             let slot = (channel.unchoked && channel.interested) || (!channel.unchoked && channel.grants.contains(block.index))
-            if valid && slot && job.state == .Seeding && !channel.blocks.contains(block) {
+            if valid && slot && can_send_piece(job, index) && !channel.blocks.contains(block) {
                 if !channel.blocks.push(block) { return false }
                 job.requests += 1
             } else if accepts_reject(channel) {
@@ -295,29 +295,35 @@ priv fn send_block(mut link: PeerStream, mut c: ChannelState, mut j: Job,
     n
 }
 
-priv fn send_ready(mut p: Peer, mut job: Job, mut pool: Pool, now: u64)
-    needs { std.sys.Net, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+priv fn flush_frames(mut p: Peer, mut job: Job, now: u64) -> bool
+    needs { std.sys.Net } fails { std.sys.IoError } {
     // Keep frame boundaries intact when a control message is queued while a
     // request is only partially on the wire.
     if p.data.fetch.sent > 0 {
         if flush_requests(mut p.stream, mut p.data.fetch)? > 0 { p.last_tx = now }
-        if !p.data.fetch.tx.is_empty() { return }
+        if !p.data.fetch.tx.is_empty() { return false }
     }
     if flush(mut p.stream, mut p.data, mut job, now)? > 0 { p.last_tx = now }
-    if !p.data.tx.is_empty() { return }
+    if !p.data.tx.is_empty() { return false }
     if flush_requests(mut p.stream, mut p.data.fetch)? > 0 { p.last_tx = now }
-    if !p.data.fetch.tx.is_empty() { return }
+    p.data.fetch.tx.is_empty()
+}
+
+priv fn send_ready(mut p: Peer, mut job: Job, mut pool: Pool, now: u64)
+    needs { std.sys.Net, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    if !flush_frames(mut p, mut job, now)? { return }
     if !p.data.ext.queue.is_empty() {
         share_block(mut p.data, mut job)?
         if flush(mut p.stream, mut p.data, mut job, now)? > 0 { p.last_tx = now }
     }
-    if p.data.tx.is_empty() && !p.data.proofs.is_empty() {
+    if p.data.tx.is_empty() && !p.data.proofs.is_empty() && !pool.blocks_first {
         serve_proof(mut p.data, mut job, mut pool)?
         if flush(mut p.stream, mut p.data, mut job, now)? > 0 { p.last_tx = now }
     }
     for _ in 0..WRITE_QUANTUM {
-        if p.data.tx.len() != 0 || job.state != .Seeding { return }
+        if !p.data.tx.is_empty() { return }
         let .Some(block) = p.data.blocks.front() else { return }
+        if !can_send_piece(job, block.index.to_u64()) { fail protocol_error() }
         let selected = load(mut pool, mut job, block.index.to_u64(), mut p.data.waiting) catch {
             err => {
                 stop_error(mut job, "Storage check failed for piece ${block.index}")

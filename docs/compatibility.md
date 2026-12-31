@@ -15,7 +15,8 @@ whenever the harness establishes the TCP legs or forwards datagrams.
 | --- | --- | --- |
 | [v1](https://www.bittorrent.org/beps/bep_0003.html) over TCP | [Single- and multi-file transfers](../tests/reference_clients.py) in both payload directions with qBittorrent and Transmission. A TypeBT seed can dial the downloader. A qBittorrent downloader also connects to a listening TypeBT seed via a compact tracker reply. | Transmission initiates a direct connection using a saved peer. Its tracker-only loopback case still fails. |
 | [v2 and hybrid](https://www.bittorrent.org/beps/bep_0052.html) | [TCP observer](../tests/reference_v2.py) checks identities, negotiated upgrades, piece data and coverage with qBittorrent. [Independent vectors](../tests/v2_proof.py) check Merkle replies. Hybrid payloads must pass both hash checks. | The observer forwards the stream between two sockets. A hybrid can negotiate v1. The transfer ID alone cannot establish the negotiated protocol. |
-| [Fast Extension](https://www.bittorrent.org/beps/bep_0006.html) | [Scripted peers](../tests/test_network.py) exercise bilateral negotiation, initial availability, chokes, requests, cancellation, rejection and Allowed Fast. [Daemon tests](../tests/test_daemon.py) exercise endgame races. | Local Allowed Fast generation covers IPv4. A partially verified v2 download withholds staged availability until publication. |
+| Uploads during download | Two [unfinished peers](../tests/reference_swarm.py) exchange v1 pieces over TCP. qBittorrent receives 65,536 bytes spanning files A and B, then sends 32,775 bytes from C. A [TCP relay](../tests/reference_swarm_v2.py) checks both directions on one v2 or upgraded hybrid session. [Scripted TCP peers](../tests/test_swarm.py) cover leaf proofs, private tracker authorization and publication. [Scripted µTP peers](../tests/test_swarm_utp.py) check both directions. | Peers can request committed pieces. Unverified bytes remain unavailable. Independent qBittorrent tests of partial µTP exchange remain open. |
+| [Fast Extension](https://www.bittorrent.org/beps/bep_0006.html) | [Scripted peers](../tests/test_network.py) exercise bilateral negotiation, initial availability, chokes, requests, cancellation, rejection and Allowed Fast. [Daemon tests](../tests/test_daemon.py) exercise endgame races. | Local Allowed Fast generation covers complete seeds over IPv4. |
 | [Metadata exchange](https://www.bittorrent.org/beps/bep_0009.html) and [extension negotiation](https://www.bittorrent.org/beps/bep_0010.html) | [v1](../tests/reference_magnet.py) and [v2/hybrid](../tests/reference_magnet_v2.py) magnet tests fetch from and serve to qBittorrent. A two-socket Python observer relays the v2/hybrid comparisons. [Scripted messages](../tests/test_magnet.py) cover remapping, out-of-order replies and missing layers. | [Daemon imports](../tests/test_daemon_magnet.py) and standalone resolution require an explicit TCP peer. Private metadata serving and implicit tracker or DHT discovery from magnets are disabled. |
 | [Trackers](https://www.bittorrent.org/beps/bep_0015.html) | Local [HTTP and UDP exchanges](../tests/test_network.py) check sender, transaction and lifecycle events. [Tracker tiers](../tests/test_trackers.py) cover failover, minimum intervals and pause. [HTTP tests](../tests/test_tracker_http.py) cover chunked bodies, interim responses and private refusals. | HTTP bodies up to 256 KiB with Content-Length, connection close or HTTP/1.1 chunked framing. No HTTPS, DNS, redirects, compression or UDP URL extensions. |
 | [Private torrents](https://www.bittorrent.org/beps/bep_0027.html) | Import, restoration, tracker authorization and refusal tests in [the daemon suite](../tests/test_daemon.py). Private transfers require tracker opt-in. Tracker switches drop peers. | Manual peers, DHT, PEX and HTTP web seeds are prohibited. No live private tracker has been contacted. |
@@ -44,6 +45,14 @@ assert the lifecycle events TypeBT sends.
   files and 64 MiB per piece. Symlink records and conflicting paths are
   rejected. [Padding](https://www.bittorrent.org/beps/bep_0047.html) is
   virtual. A hybrid must have the same aligned file layout in each format.
+- **Sharing incomplete downloads:** a completed piece must pass its hashes
+  and every staged write and sync before a peer sees its availability.
+  An interested reader can use the verified buffer immediately. On a
+  cache miss TypeBT checks staged file identities and rehashes the whole
+  piece before serving any block. Leaf proofs can use any verified copy
+  of an identical v2 file. On publication the daemon keeps readers
+  connected, drops idle complete sources and updates its PEX upload flag.
+  The standalone downloader exits after publication.
 - **Trackers:** [BEP 12](https://www.bittorrent.org/beps/bep_0012.html)
   tiers shuffle once at admission. A working endpoint moves to the front
   of its tier. Public rounds start at the highest-priority tier. Private
