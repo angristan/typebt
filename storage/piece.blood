@@ -1,12 +1,36 @@
 namespace storage
 
+/// Single-span fast path. Preserve the v1 one-shot digest and only retain
+/// Merkle leaves for layouts that can serve proofs below the piece layer.
+pub fn load_cache(m: torrent.Meta, dir: std.os.DirFd, index: u64, mut out: std.bytes.Bytes)
+    -> Option<torrent.PieceLeaves> needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    if m.format == .V1 {
+        load_piece(m, dir, index, mut out)?
+        return .None
+    }
+    out.clear()
+    errdefer out.clear()
+    let size = m.piece_size(index)
+    if size == 0 { fail std.sys.io(.Invalid, "piece $index") }
+    let none: Vec<std.sys.Stat> = []
+    append_range(m, dir, index * m.piece_length, size, none, mut out)?
+    let hash = torrent.PieceDigest.for_cache()
+    hash.update(m, index, out)
+    let leaves: Option<torrent.PieceLeaves> = .None
+    if !hash.finish_cache(m, index, mut leaves) {
+        fail std.sys.io(.Invalid, "piece $index failed verification")
+    }
+    move leaves
+}
+
 /// Own the cache buffer until its entire piece has passed verification.
 /// Keep the requested hash page resident (or reload it) before each step.
 pub struct PieceRead {
     priv layout: [u8; 32]
     priv index: u64
     priv data: std.bytes.Bytes
-    priv hash: torrent.PieceDigest = torrent.PieceDigest.new()
+    priv hash: torrent.PieceDigest = torrent.PieceDigest.for_cache()
+    priv leaves: Option<torrent.PieceLeaves> = .None
     priv verified: bool = false
     priv failed: bool = false
 }
@@ -35,16 +59,22 @@ pub fn PieceRead.step(mut r: PieceRead, m: torrent.Meta, root: str) -> bool
     append_range(m, dir, start, length, none, mut r.data)?
     r.hash.update(m, r.index, r.data.view_of()[pos..])
     if r.data.len() < size { return false }
-    if !r.hash.finish(m, r.index) {
+    if !r.hash.finish_cache(m, r.index, mut r.leaves) {
         fail std.sys.io(.Invalid, "piece ${r.index} failed verification")
     }
     r.verified = true
     true
 }
 
-pub fn PieceRead.into_bytes(move r: PieceRead) -> std.bytes.Bytes fails { std.sys.IoError } {
+pub fn PieceRead.into_cache(move r: PieceRead) -> (std.bytes.Bytes, Option<torrent.PieceLeaves>)
+    fails { std.sys.IoError } {
     if !r.verified { fail std.sys.io(.Invalid, "piece not verified") }
-    move r.data
+    (move r.data, move r.leaves)
+}
+
+pub fn PieceRead.into_bytes(move r: PieceRead) -> std.bytes.Bytes fails { std.sys.IoError } {
+    let (data, _) = r.into_cache()?
+    move data
 }
 
 @derive(Copy, Eq)

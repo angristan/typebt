@@ -1,0 +1,442 @@
+"""Measure restored TypeBT libraries in offline Dogrun; see library.md."""
+import argparse
+import hashlib
+import http.client
+import json
+import os
+import select
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from socketserver import BaseRequestHandler, TCPServer
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+from lab import bencode, parse_query
+
+PIECE = 16384
+SIZE = 2 * PIECE
+FILES = 128
+MIB = 1 << 20
+clock = time.monotonic
+
+
+def check(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
+class Announcer(BaseRequestHandler):
+    def handle(self):
+        try:
+            self.request.settimeout(1)
+            with self.request.makefile("rb") as stream:
+                line = stream.readline(4096)
+                check(line.startswith(b"GET /announce?") and line.endswith(b" HTTP/1.0\r\n"),
+                      "unexpected announce request")
+                remaining = 4096
+                while remaining > 0:
+                    header = stream.readline(remaining)
+                    if header == b"\r\n":
+                        break
+                    check(header, "missing headers")
+                    remaining -= len(header)
+                check(remaining > 0, "oversize headers")
+            fields = parse_query(line.split(b"?", 1)[1].split(b" ", 1)[0].decode("ascii"))
+            interval = self.server.record(fields)
+            body = bencode({b"interval": interval, b"peers": b""})
+            self.request.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+        except Exception:
+            self.server.failed.set()  # Never log a request or its query string.
+
+
+class Tracker(TCPServer):
+    request_queue_size = 64
+
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), Announcer)
+        self.url = f"http://127.0.0.1:{self.server_address[1]}/announce".encode()
+        self.lock = threading.Lock()
+        self.failed = threading.Event()
+        self.expected = set()
+        self.last = {}
+        self.total = 0
+        self.late = 0
+        self.closing = False
+
+    @staticmethod
+    def interval(key):
+        return 60 + int.from_bytes(key[:4], "big") % 60
+
+    def record(self, fields):
+        key = fields[b"info_hash"]
+        check(key in self.expected and len(fields[b"peer_id"]) == 20
+              and 0 < int(fields[b"port"]) <= 65535 and fields[b"compact"] == b"1"
+              and fields[b"uploaded"] == fields[b"downloaded"] == fields[b"left"] == b"0",
+              "invalid seed announce")
+        event = fields.get(b"event", b"")
+        interval = self.interval(key)
+        with self.lock:
+            now = clock()
+            if self.closing and event == b"stopped":
+                return interval
+            if key in self.last:
+                gap = now - self.last[key]
+                check(event == b"" and gap >= interval - 0.1, "unexpected reannounce")
+                self.late += int(gap > interval + 5)
+            else:
+                check(event == b"started", "missing started event")
+            self.last[key] = now
+            self.total += 1
+        return interval
+
+    def counts(self):
+        check(not self.failed.is_set(), "tracker rejected request or failed to reply")
+        with self.lock:
+            return len(self.last), self.total
+
+    def report(self, start, end, initial):
+        check(not self.failed.is_set(), "tracker failed during idle")
+        with self.lock:
+            unique, total = len(self.last), self.total
+            repeated = sum(t >= start for t in self.last.values())
+            overdue = sum(end - t > self.interval(k) + 5 for k, t in self.last.items())
+            check(unique == len(self.expected) and not overdue and not self.late,
+                  "missing or late tracker activity")
+        return dict(started=unique, announces=total, idle_announces=total - initial,
+                    idle_unique=repeated, all_reannounced=bool(unique and repeated == unique))
+
+
+@contextmanager
+def local_tracker(enabled):
+    if not enabled:
+        yield None
+        return
+    with Tracker() as tracker:
+        thread = threading.Thread(target=tracker.serve_forever, args=(0.05,), daemon=True)
+        thread.start()
+        try:
+            yield tracker
+        finally:
+            tracker.shutdown()
+            thread.join()
+
+
+def fixture(state, root, count, many, images, tracker):
+    zero = hashlib.sha1(bytes(PIECE)).digest() if images else None
+    state.mkdir(mode=0o700)
+    root.mkdir()
+    entries = []
+    paths = [f"segment-{i:03d}-".ljust(156, "x") + ".bin" for i in range(FILES)]
+    files = [{b"length": SIZE // FILES, b"path": [p.encode()]} for p in paths]
+    for i in range(count):
+        name = f"sample-{i:05d}.bin"
+        prefix = hashlib.shake_256(b"typebt-library-v1:" + name.encode())
+        if images:
+            data = prefix.digest(4096)
+            first = hashlib.sha1(data + bytes(PIECE - len(data))).digest()
+            pieces = first + zero * (SIZE // PIECE - 1)
+            path = root / name
+            with path.open("xb") as output:
+                output.write(data)
+                output.truncate(SIZE)
+            check(path.stat().st_blocks * 512 <= MIB, "sparse storage required")
+        else:
+            data = prefix.digest(SIZE)
+            pieces = b"".join(hashlib.sha1(data[j:j + PIECE]).digest() for j in range(0, SIZE, PIECE))
+        info = {b"name": name.encode(), b"piece length": PIECE, b"pieces": pieces}
+        if many:
+            info[b"files"] = files
+        else:
+            info[b"length"] = SIZE
+            if not images:
+                (root / name).write_bytes(data)
+        meta = bencode({b"info": info, b"announce": tracker.url} if tracker else {b"info": info})
+        digest = hashlib.sha256(meta).hexdigest()
+        (state / (digest + ".torrent")).write_bytes(meta)
+        entries.append(dict(id=hashlib.sha1(bencode(info)).hexdigest(), digest=digest,
+                            root=str(root), mode="seed", connect="", announce=bool(tracker),
+                            paused=many, publishing=False))
+    (state / "session.json").write_text(json.dumps({"version": 1, "transfers": entries}))
+    ids = [entry["id"] for entry in entries]
+    check(len(set(ids)) == count, "duplicate fixture ID")
+    if tracker:
+        tracker.expected = {bytes.fromhex(key) for key in ids}
+    return ids
+
+
+def get(state, route):
+    key = (state / "viewer-token").read_text().strip()
+    request = (f"GET {route} HTTP/1.1\r\nHost: typebt\r\nAuthorization: Bearer {key}\r\n"
+               "Connection: close\r\n\r\n").encode()
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(10)
+        start = clock()
+        sock.connect(str(state / "control.sock"))
+        sock.sendall(request)
+        with http.client.HTTPResponse(sock) as response:
+            response.begin()
+            length = int(response.getheader("Content-Length"))
+            check(0 <= length <= 64 * MIB, "unexpected response size")
+            body = response.read()
+            elapsed = clock() - start
+            check(len(body) == length, "incomplete response")
+            return response.status, body, elapsed
+
+
+def ready(state, count, many, tracker):
+    seen = tracker.counts()[1] if tracker else 0
+    status, body, _ = get(state, "/metrics")
+    check(status == 200, "metrics unavailable")
+    values = {}
+    for line in body.decode().splitlines():
+        if line.startswith("typebt_"):
+            key, value = line.split()
+            values[key] = int(value)
+    for field in ("uploaded_bytes_total", "downloaded_bytes_total", "requests_total",
+                  'peers{direction="inbound"}', 'peers{direction="outbound"}'):
+        check(values["typebt_" + field] == 0, "unexpected peer activity")
+    states = {k: v for k, v in values.items() if k.startswith("typebt_transfers{")}
+    check(sum(states.values()) == count and states['typebt_transfers{state="error"}'] == 0,
+          "restored library count or verification failure")
+    if tracker:
+        check(values["typebt_tracker_failures_total"] == values["typebt_tracker_timeouts_total"] == 0,
+              "daemon tracker failure")
+        unique, total = tracker.counts()
+        successes = values["typebt_tracker_success_total"]
+        # Up to 16 simultaneous tracker exchanges can be awaiting a reply.
+        check(seen - 16 <= successes <= total, "tracker and daemon counts disagree")
+        if unique != count or successes < count:
+            return False
+    target = "paused" if many else "seeding"
+    if states[f'typebt_transfers{{state="{target}"}}'] != count:
+        return False
+    check(values["typebt_read_bytes_total"] == (0 if many else SIZE * count),
+          "unexpected logical verification bytes")
+    return True
+
+
+def pss(pid):
+    with (Path(os.sep, "proc", str(pid)) / "smaps_rollup").open() as rollup:
+        for line in rollup:
+            if line.startswith("Pss:"):
+                return int(line.split()[1])
+    raise ValueError("PSS unavailable")
+
+
+def cpu(pid):
+    # The daemon is single-threaded today. Sum live threads for schedstat.
+    tasks = Path(os.sep, "proc", str(pid), "task")
+    runtime = sum(int(p.read_text().split()[0]) for p in tasks.glob("*/schedstat"))
+    check(runtime > 0, "daemon scheduler counters unavailable")
+    return runtime
+
+
+def idle(proc, seconds, tracker=None):
+    pid = proc.pid
+    fd_path = Path(os.sep, "proc", str(pid), "fd")
+    samples = []
+    initial = tracker.counts()[1] if tracker else 0
+    before = cpu(pid)
+    start = clock()
+    for at in [*range(0, seconds, 60), seconds]:
+        delay = start + at - clock()
+        if delay > 0:
+            try:
+                proc.wait(timeout=delay)
+            except subprocess.TimeoutExpired:
+                pass
+            else:
+                raise AssertionError("daemon exited during idle")
+        elapsed = clock() - start
+        delta = cpu(pid) - before
+        sample = dict(seconds=elapsed, cpu_ns=delta, pss_kib=pss(pid),
+                      fds=len(list(fd_path.iterdir())))
+        if tracker:
+            sample["announces"] = tracker.counts()[1] - initial
+        samples.append(sample)
+    result = dict(sample, core_pct=delta / 1e7 / elapsed, samples=samples)
+    if tracker:
+        result["tracker"] = tracker.report(start, start + elapsed, initial)
+    return result
+
+
+def verify(body, ids, many, announce):
+    data = json.loads(body)
+    rows = data["transfers"]
+    check(data["read_only"] and len(rows) == len(ids), "wrong snapshot scope or count")
+    for row, expected in zip(rows, ids):
+        check(row["id"] == expected and row["size"] == SIZE and row["pieces"] == SIZE // PIECE,
+              "snapshot identity or geometry mismatch")
+        check(row["state"] == ("paused" if many else "seeding")
+              and row["verified_bytes"] == (0 if many else SIZE)
+              and row["verified_pieces"] == (0 if many else SIZE // PIECE),
+              "unexpected verification state")
+        if announce:
+            check(row["tracker_success"] > 0 and row["tracker_failure"] == 0,
+                  "unhealthy tracker in snapshot")
+        check(row["file_count"] == (FILES if many else 1)
+              and row["uploaded"] == row["downloaded"] == row["peers"] == 0,
+              "unexpected file count or peer activity")
+    return dict(rows=len(rows), first_id=rows[0]["id"] if rows else None,
+                last_id=rows[-1]["id"] if rows else None)
+
+
+def snapshot(pid, state, ids, many, announce):
+    status, body, elapsed = get(state, "/v1/snapshot")
+    result = dict(status=status, bytes=len(body), seconds=elapsed, pss_kib=pss(pid))
+    if status == 200:
+        result.update(verify(body, ids, many, announce))
+    else:
+        check(many and status == 503 and json.loads(body).get("error") == "Snapshot size limit exceeded.",
+              "unexpected snapshot failure")
+        result["size_limit"] = True
+        # The library is still addressable even when the full view fails.
+        for key in (ids[0], ids[-1]):
+            code, page, _ = get(state, f"/v1/transfers/{key}/files?offset=0")
+            check(code == 200 and json.loads(page)["file_count"] == FILES, "file page unavailable")
+        result.update(first_id=ids[0], last_id=ids[-1], id_source="file pages")
+    return result
+
+
+def measure(proc, start, state, ids, many, options, tracker, seconds):
+    check(select.select([proc.stdout], [], [], options.deadline)[0], "startup deadline")
+    check(proc.stdout.readline().startswith(b"control http://127.0.0.1:"), "startup failed")
+    listening = clock()
+    while not ready(state, len(ids), many, tracker):
+        time.sleep(1 if options.images and len(ids) > 10 else 0.05)
+    checked = clock()
+    signal.alarm(seconds + 90)
+    result = dict(logical_bytes=0 if many else SIZE * len(ids),
+                  listen_s=listening - start, check_wait_s=checked - listening,
+                  ready_s=checked - start, ready_pss_kib=pss(proc.pid),
+                  before=idle(proc, seconds, tracker))
+    result["snapshots"] = [snapshot(proc.pid, state, ids, many, bool(tracker)) for _ in range(2)]
+    result["after"] = idle(proc, min(seconds, 5), tracker)
+    check(ready(state, len(ids), many, tracker), "library changed")
+    if options.cli and result["snapshots"][-1]["status"] == 200:
+        start = clock()
+        cmd = [options.cli, "status", "--json", "--viewer", "--state", state]
+        cli = subprocess.run(cmd, cwd=state.parent, capture_output=True, timeout=15)
+        elapsed = clock() - start
+        check(cli.returncode == 0, "CLI status failed")
+        result["cli"] = dict(seconds=elapsed, bytes=len(cli.stdout),
+                             **verify(cli.stdout, ids, many, bool(tracker)))
+    return result
+
+
+def timeout(*_):
+    raise TimeoutError("case deadline")
+
+
+def trial(options, count, many):
+    seconds = options.idle if count else min(options.idle, 5)
+    with (tempfile.TemporaryDirectory(dir=Path(os.sep, "tmp")) as tmp,
+          local_tracker(options.announce and not many) as tracker):
+        base = Path(tmp)
+        state, root = base / "state", base / "data"
+        signal.alarm(options.deadline)
+        try:
+            ids = fixture(state, root, count, many, options.images, tracker)
+            command = [options.binary, "--state", state, "--allow-root", root, "--metrics"]
+            start = clock()
+            with subprocess.Popen(command, cwd=base, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+                try:
+                    result = measure(proc, start, state, ids, many, options, tracker, seconds)
+                finally:
+                    signal.alarm(0)
+                    if tracker:
+                        tracker.closing = True
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                        raise
+                check(proc.returncode == 0, "abnormal daemon exit")
+            if options.images:
+                result["allocated_payload_bytes"] = sum(p.stat().st_blocks * 512 for p in root.iterdir())
+            return result
+        finally:
+            signal.alarm(0)
+
+
+def main():
+    global PIECE, SIZE
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--cli", type=Path)
+    profile = parser.add_mutually_exclusive_group()
+    profile.add_argument("--dense", action="store_true", help="1,024 digests per 32 KiB payload")
+    profile.add_argument("--images", action="store_true", help="sparse 1 GiB seeds, 1 MiB pieces")
+    parser.add_argument("--announce", action="store_true", help="use a private loopback tracker")
+    parser.add_argument("--counts", nargs="+", type=int)
+    parser.add_argument("--idle", type=int, default=5, help="pre-snapshot seconds per populated case")
+    parser.add_argument("--deadline", type=int, help="fixture and readiness deadline per case (seconds)")
+    parser.add_argument("--many", nargs="+", type=int, default=[])
+    options = parser.parse_args()
+    if options.images:
+        if options.many or not options.counts:
+            parser.error("--images requires explicit --counts and excludes --many")
+        SIZE, PIECE = 1 << 30, MIB
+    elif options.dense:
+        PIECE = 32
+    if options.counts is None:
+        options.counts = [1000, 10000]
+    if options.deadline is None:
+        options.deadline = 600 if options.dense else 180
+        if options.images:
+            options.deadline += 5 * max(options.counts)
+    if not (1 <= options.idle <= 1800 and 1 <= options.deadline <= 86400
+            and len(options.counts) + len(options.many) <= 10
+            and all(0 <= n <= 10000 for n in options.counts)
+            and all(1 <= n <= 1600 for n in options.many)):
+        parser.error("up to ten counts: 0..10000 active, 1..1600 paused; idle 1..1800 s, deadline 1..86400 s")
+    if options.idle > 60 and len(set(options.counts) - {0}) + len(options.many) != 1:
+        parser.error("select exactly one populated case for a long idle window")
+    check(Path.cwd() == Path(os.sep, "workspace") and socket.if_nameindex() == [(1, "lo")],
+          "requires offline Dogrun")
+    options.binary = options.binary.resolve(strict=True)
+    if options.cli:
+        options.cli = options.cli.resolve(strict=True)
+    signal.signal(signal.SIGALRM, timeout)
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    os.umask(0o077)
+    print(json.dumps(dict(daemon_sha256=hashlib.sha256(options.binary.read_bytes()).hexdigest(),
+                          announce=options.announce, images=options.images, deadline_s=options.deadline,
+                          piece_bytes=PIECE, bytes_per_transfer=SIZE, idle_s=options.idle)), flush=True)
+    cases = [(n, False) for n in dict.fromkeys([0, *options.counts])]
+    cases.extend((n, True) for n in options.many)
+    for count, many in cases:
+        row = dict(count=count, state="paused" if many else "seeding", files=FILES if many else 1)
+        try:
+            row.update(trial(options, count, many))
+        except Exception as error:
+            # Never include response data, request headers or subprocess output.
+            row["error"] = type(error).__name__
+            if type(error) is AssertionError:
+                row["detail"] = str(error)
+            print(json.dumps(row), flush=True)
+            return 1
+        if not count:
+            baseline = row
+        for phase in ("before", "after"):
+            delta = row[phase]["pss_kib"] - baseline[phase]["pss_kib"]
+            row[phase]["increment_kib"] = delta
+            row[phase]["mib_per_1000"] = delta * 1000 / count / 1024 if count else None
+        print(json.dumps(row), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

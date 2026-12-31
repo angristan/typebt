@@ -290,3 +290,66 @@ test "pure v2 tiny files use one byte per piece even with maximum alignment" {
         assert std.bytes.eq(out, "b")
     }
 }
+
+test "direct and incremental proof caches expose identical leaves only after validation" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = fixture_dir()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let data = std.text.repeat("a", CHUNK + 1)
+        // 16 full leaves in the left subtree, one real byte on the right.
+        let left = std.crypto.sha256(std.text.repeat("a", 16384))
+        let right = std.crypto.sha256("a")
+        let zero: [u8; 32] = [0; 32]
+        for _ in 0..4 {
+            left = piece_pair(left, left)
+            right = piece_pair(right, zero)
+            zero = piece_pair(zero, zero)
+        }
+        let hash = piece_pair(left, right)
+        let src = std.bytes.Bytes.new()
+        src.push_str("d4:infod9:file treed1:xd0:d6:lengthi${data.len()}e11:pieces root32:")
+        src.push_bytes(hash)
+        src.push_str("eee12:meta versioni2e4:name1:x12:piece lengthi524288ee12:piece layersdee")
+        let m = torrent.inspect(src)?
+        std.sys.write_text("$root/x", data)?
+        let dir = open_root(root)?
+        defer dir.close_quiet()
+        let bytes = std.bytes.Bytes.new()
+        let assert .Some(direct) = load_cache(m, dir, 0, mut bytes)?
+        let r = PieceRead.start(m, 0)
+        assert !r.step(m, root)? && r.leaves.is_none()
+        assert r.step(m, root)?
+        let (payload, verified) = r.into_cache()?
+        let assert .Some(incremental) = move verified
+        assert std.bytes.eq(payload, bytes)
+        let body: Vec<u8> = [21]
+        body.push_bytes(hash)
+        body.push_u32_be(0)
+        body.push_u32_be(16)
+        body.push_u32_be(2)
+        body.push_u32_be(4)
+        let a = m.hash_request(body)?
+        let b = m.hash_request(body)?
+        let c = m.hash_request(body)?
+        while a.next() is .Some(span) {
+            a.put_cached(direct)
+            b.put_cached(incremental)
+            c.put(bytes.view_range(span.begin, span.begin + span.length))
+        }
+        let expected = c.finish()
+        assert expected[0] == 22 && std.bytes.eq(a.finish(), expected) && std.bytes.eq(b.finish(), expected)
+        std.sys.write_text("$root/x", std.text.repeat("z", data.len()))?
+        assert (try load_cache(m, dir, 0, mut bytes)).is_err() && bytes.is_empty()
+        let bad = PieceRead.start(m, 0)
+        assert !bad.step(m, root)?
+        assert (try bad.step(m, root)).is_err() && (try bad.into_cache()).is_err()
+    }
+}
+
+priv fn piece_pair(a: [u8], b: [u8]) -> [u8; 32] {
+    let both = std.bytes.Bytes.new()
+    both.push_bytes(a)
+    both.push_bytes(b)
+    std.crypto.sha256(both)
+}

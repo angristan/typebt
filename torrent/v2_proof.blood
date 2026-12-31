@@ -103,6 +103,7 @@ pub struct HashSpan {
 /// Owned bounded state. Base hashes are emitted in order, followed by one
 /// sibling per non-omitted proof layer, from the bottom up.
 pub struct HashPlan {
+    priv layout: [u8; 32]
     priv answer: Vec<u8>
     priv tail: Vec<u8> = []
     priv root: u64 = 0
@@ -158,35 +159,45 @@ pub fn HashPlan.next(p: HashPlan) -> Option<HashSpan> {
     .Some(HashSpan { piece: p.first + p.cursor / p.width, begin, length })
 }
 
+priv fn proof_hashes(mut p: HashPlan, hashes: [u8]) {
+    if p.base {
+        p.answer.push_bytes(hashes)
+    } else if p.level < 4 {
+        p.partial.push_bytes(hashes)
+    } else {
+        p.partial.push_bytes(proof_reduce(hashes, 16, V2_BLOCK, [0; 32]))
+    }
+    p.cursor += hashes.len() / 32 * V2_BLOCK
+    proof_advance(mut p)
+}
+
+/// Consume only the next span of the piece authenticated by the cache digest.
+pub fn HashPlan.put_cached(mut p: HashPlan, leaves: PieceLeaves) {
+    let .Some(span) = p.next() else { p.bad = true; return }
+    let start = span.begin / V2_BLOCK * 32
+    let end = start + ((span.length + V2_BLOCK - 1) / V2_BLOCK) * 32
+    if leaves.layout != p.layout || leaves.index != span.piece || end > leaves.hashes.len() {
+        p.bad = true
+        return
+    }
+    proof_hashes(mut p, leaves.hashes.view_range(start, end))
+}
+
 /// The caller must supply verified pool data. A wrong extent latches a reject.
 pub fn HashPlan.put(mut p: HashPlan, data: [u8]) {
-    let .Some(span) = p.next() else {
-        p.bad = true
-        return
-    }
-    if data.len() != span.length {
-        p.bad = true
-        return
-    }
+    let .Some(span) = p.next() else { p.bad = true; return }
+    if data.len() != span.length { p.bad = true; return }
     let group: [u8; 512] = [0; 512]
+    let used: u64 = 0
     let i: u64 = 0
     while i < data.len() {
         let end = std.num.min(i + V2_BLOCK, data.len())
         let hash = std.crypto.sha256(data[i..end])
-        if p.base {
-            p.answer.push_bytes(hash)
-        } else if p.level < 4 {
-            p.partial.push_bytes(hash)
-        } else {
-            let offset = i / V2_BLOCK * 32
-            for j in 0..32 { group[offset + j] = hash[j] }
-        }
+        for j in 0..32 { group[used + j] = hash[j] }
+        used += 32
         i = end
     }
-    if !p.base && p.level >= 4 { p.partial.push_bytes(v2_layer_root(group, V2_BLOCK)) }
-    // A short final block still occupies one full leaf slot.
-    p.cursor += ((data.len() + V2_BLOCK - 1) / V2_BLOCK) * V2_BLOCK
-    proof_advance(mut p)
+    proof_hashes(mut p, group[0..used])
 }
 
 /// Consume even an unfinished plan to reject unavailable data. No length prefix.
@@ -215,7 +226,7 @@ pub fn Meta.hash_copy(m: Meta, p: HashPlan, copy: u64) -> Option<u64> {
 /// request and fail; unsupported requests yield a ready ID 23 response.
 pub fn Meta.hash_request(m: Meta, body: [u8]) -> HashPlan fails { Error } {
     if body.len() != 49 || body[0] != 21 { fail invalid(0, "invalid hash request frame") }
-    let p = HashPlan { answer: body.to_vec(), bad: true }
+    let p = HashPlan { layout: m.layout_hash, answer: body.to_vec(), bad: true }
     p.answer[0] = 23
     let .Some(layout) = m.v2 else { return move p }
     let l = layout.view()

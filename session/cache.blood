@@ -18,6 +18,7 @@ priv struct Fill {
 
 priv struct Pool {
     pages: std.OrderedMap<u64, std.bytes.Bytes> = std.OrderedMap.new<u64, std.bytes.Bytes>()
+    leaves: Map<u64, torrent.PieceLeaves> = Map.new<u64, torrent.PieceLeaves>()
     bytes: u64 = 0
     reserved: u64 = 0
     slots: u64 = 0
@@ -35,10 +36,32 @@ priv struct Pool {
 // components fit in 32 bits; the metadata size limit bounds the piece index.
 priv fn cache_key(j: Job, index: u64) -> u64 { (j.generation << 32) | index }
 
+// Leaf hashes share the payload's generation key and eviction lifetime.
+// LRU promotion moves the payload without copying either buffer.
+priv fn insert_page(mut pool: Pool, key: u64, move data: std.bytes.Bytes,
+    move leaves: Option<torrent.PieceLeaves>) {
+    pool.bytes += data.len()
+    pool.pages.insert(key, move data)
+    if move leaves is .Some(hashes) { pool.leaves.insert(key, move hashes) }
+}
+
+priv fn promote(mut pool: Pool, key: u64) -> bool {
+    let cached = pool.pages.remove(key)
+    let .Some(bytes) = move cached else { return false }
+    pool.pages.insert(key, move bytes)
+    true
+}
+
 priv fn evict(mut pool: Pool, key: u64) {
     let removed = pool.pages.remove(key)
     match move removed {
-        .Some(page) => pool.bytes -= page.len()
+        .Some(page) => {
+            pool.bytes -= page.len()
+            if !pool.leaves.is_empty() {
+                let _ = pool.leaves.remove(key)
+                if pool.leaves.is_empty() { pool.leaves = Map.new<u64, torrent.PieceLeaves>() }
+            }
+        }
         .None => {}
     }
 }
@@ -115,15 +138,14 @@ priv fn advance_read(mut e: Engine) needs { std.os.Libc, std.sys.Fs } {
         e.pool.reads.swap(pos, e.pool.reads.len() - 1)
         return
     }
-    let bytes = item.cursor.into_bytes() catch {
+    let (bytes, leaves) = item.cursor.into_cache() catch {
         std.sys.IoError { .. } => {
             stop_error(mut e.jobs[index], "Incomplete cache read")
             return
         }
     }
     room(mut e.pool, item.size)
-    e.pool.pages.insert(item.key, move bytes)
-    e.pool.bytes += item.size
+    insert_page(mut e.pool, item.key, move bytes, move leaves)
 }
 
 /// Keep the one-span fast path. All other reads are shared across peers
@@ -131,15 +153,10 @@ priv fn advance_read(mut e: Engine) needs { std.os.Libc, std.sys.Fs } {
 priv fn load(mut pool: Pool, mut j: Job, index: u64, mut waiting: Option<u64>) -> Option<u64>
     needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
     let key = cache_key(j, index)
-    let cached = pool.pages.remove(key)
-    match move cached {
-        .Some(bytes) => {
-            pool.pages.insert(key, move bytes)
-            if waiting != .Some(key) { j.cache_hits += 1 }
-            waiting = .None
-            return .Some(key)
-        }
-        .None => {}
+    if promote(mut pool, key) {
+        if waiting != .Some(key) { j.cache_hits += 1 }
+        waiting = .None
+        return .Some(key)
     }
     for item in pool.reads {
         if item.key == key { return .None }
@@ -170,10 +187,9 @@ priv fn load(mut pool: Pool, mut j: Job, index: u64, mut waiting: Option<u64>) -
     let dir = storage.open_root(j.root)?
     defer dir.close_quiet()
     require_hash(mut j, index)?
-    storage.load_piece(j.meta, dir, index, mut bytes)?
+    let leaves = storage.load_cache(j.meta, dir, index, mut bytes)?
     credit_read(mut j, size)
-    pool.pages.insert(key, move bytes)
-    pool.bytes += size
+    insert_page(mut pool, key, move bytes, move leaves)
     waiting = .None
     .Some(key)
 }

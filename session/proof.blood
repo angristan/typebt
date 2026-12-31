@@ -29,9 +29,13 @@ priv fn serve_proof(mut c: ChannelState, mut job: Job, mut pool: Pool)
             }
         }
         let .Some(key) = next else { return }
-        let .Some(bytes) = pool.pages.get_view(key) else { fail protocol_error() }
-        if span.begin + span.length > bytes.len() { fail protocol_error() }
-        c.proofs[0].put(bytes.view_range(span.begin, span.begin + span.length))
+        let .Some(page) = pool.pages.get_view(key) else { fail protocol_error() }
+        if span.begin + span.length > page.len() { fail protocol_error() }
+        if pool.leaves.get_view(key) is .Some(leaves) {
+            c.proofs[0].put_cached(leaves)
+        } else {
+            c.proofs[0].put(page.view_range(span.begin, span.begin + span.length))
+        }
         if c.proofs[0].next().is_some() { return }
     }
     let plan = c.proofs.remove(0) catch { std.NotFound {} => fail protocol_error() }

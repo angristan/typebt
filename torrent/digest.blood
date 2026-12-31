@@ -38,6 +38,7 @@ pub fn Meta.payload_size(m: Meta, index: u64) -> u64 {
 // v1 padding to the Merkle verifier, which requires those bytes to be zero.
 pub struct PieceDigest {
     priv sha1: std.crypto.Sha1 = std.crypto.Sha1.new()
+    priv retain: bool = false
     priv merkle: Option<V2Digest> = .None
     priv used: u64 = 0
     priv index: Option<u64> = .None
@@ -54,7 +55,12 @@ pub fn PieceDigest.update(mut d: PieceDigest, m: Meta, index: u64, data: [u8]) {
         d.layout = m.layout_hash
         if m.format != .V1 {
             let .Some(p) = m.v2_piece(index) else { d.bad = true; return }
-            d.merkle = .Some(p.digest())
+            let hash = p.digest()
+            if d.retain && m.piece_length > V2_BLOCK {
+                hash.retain = true
+                hash.leaves = std.bytes.Bytes.with_capacity(((p.payload + V2_BLOCK - 1) / V2_BLOCK) * 32)
+            }
+            d.merkle = .Some(move hash)
         }
     }
     if d.index != .Some(index) || d.layout != m.layout_hash || data.len() > PIECE_LIMIT - d.used {
@@ -71,17 +77,37 @@ pub fn PieceDigest.update(mut d: PieceDigest, m: Meta, index: u64, data: [u8]) {
     d.used += data.len()
 }
 
-/// Finalize and reset even on a mismatch. A Merkle digest authenticates the
-/// commitment selected by the first update, so bind the index and info hash
-/// explicitly instead of inferring the piece from its byte count.
-pub fn PieceDigest.finish(mut d: PieceDigest, m: Meta, index: u64) -> bool {
+/// Only a successful cache digest can produce nonempty leaves. Bind them to
+/// the exact layout and piece verified, including the v1 commitment on hybrids.
+pub struct PieceLeaves {
+    priv layout: [u8; 32]
+    priv index: u64
+    priv hashes: std.bytes.Bytes
+}
+
+pub fn PieceDigest.for_cache() -> PieceDigest { PieceDigest { retain: true } }
+
+/// Reset on every outcome. Only publish leaves after both commitments
+/// and the exact layout, index, length and virtual padding have passed.
+pub fn PieceDigest.finish_cache(mut d: PieceDigest, m: Meta, index: u64,
+    mut leaves: Option<PieceLeaves>) -> bool {
+    leaves = .None
     let saved = std.mem.replace(mut d, PieceDigest.new())
     if saved.bad || saved.index != .Some(index) || saved.layout != m.layout_hash ||
         saved.used == 0 || saved.used != m.piece_size(index) { return false }
     if m.format != .V2 && !m.matches(index, saved.sha1.finish()) { return false }
     if m.format == .V1 { return true }
     let .Some(hash) = move saved.merkle else { return false }
-    hash.finish()
+    let hashes = std.mem.replace(mut hash.leaves, std.bytes.Bytes.new())
+    if !hash.finish() { return false }
+    if hashes.is_empty() { return true }
+    leaves = .Some(PieceLeaves { layout: m.layout_hash, index, hashes: move hashes })
+    true
+}
+
+pub fn PieceDigest.finish(mut d: PieceDigest, m: Meta, index: u64) -> bool {
+    let none: Option<PieceLeaves> = .None
+    d.finish_cache(m, index, mut none)
 }
 
 pub fn Meta.verify_piece(m: Meta, index: u64, data: [u8]) -> bool {

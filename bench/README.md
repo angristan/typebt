@@ -1,0 +1,77 @@
+# Offline seeding benchmark
+
+Run from the checkout root in offline Dogrun with a release binary. The
+default smoke test runs two uncapped 8 MiB trials per sender. Use separate
+invocations for saturated throughput and matched-rate CPU measurements.
+
+```sh
+# Saturated
+dogrun --no-cache --packages python3 -- python3 -I -B bench/seed.py build/typebt
+
+# Matched at 64 MiB/s
+dogrun --no-cache --packages python3 -- python3 -I -B bench/seed.py \
+  build/typebt --mib 64 --rate 64 --repeat 3
+
+# Matched with reference clients
+dogrun --no-cache --packages python3,qbittorrent-nox,transmission_4 -- \
+  python3 -I -B bench/seed.py build/typebt --references --mib 64 --rate 32 --repeat 3
+
+# Random blocks across a working set larger than a 128 MiB piece cache
+dogrun --no-cache --packages python3 -- python3 -I -B bench/seed.py \
+  build/typebt --mib 144 --piece-kib 64 --order random --rate 64 --repeat 3
+```
+
+Repeat the last command with `--order sequential` for a control. `random`
+sorts block offsets by SHA-256 of the fixture seed and big-endian byte offset.
+`striped` visits each piece at offset zero before moving to the next block
+offset across all pieces. Each block is requested once.
+
+## What runs
+
+One Python receiver dials each fresh sender over private IPv4 TCP. TypeBT
+runs in direct mode. References use the isolated profiles and empty local
+tracker from `tests/reference_clients.py`. Each gets the same SHAKE-256 image
+in a newly written file (warm OS cache).
+
+- `framed` is a separate Python process serving a preloaded image from memory.
+  It gets the same BEP 3 requests, 16 KiB block framing, order, receiver and
+  pipeline as the clients. Its CPU includes Python protocol handling and
+  copies. It does no timed file reads or piece hashing.
+- `bulk` is the saturated-only memory-to-TCP ceiling: one unframed send,
+  sequential bytes, no requests. It shares the receiver process, so sender
+  counters are omitted.
+
+The receiver refills at half of `--depth` (default 32). `--rate` sets an
+average MiB/s target by delaying each block read until its cumulative deadline.
+A late receiver can catch up in bursts. Socket buffers allow the sender to run
+ahead. Choose a target below the slowest sustained rate, with at most 45 s
+of planned transfer per trial. The handshake and transfer share a 60 s limit.
+
+## Reading the JSON Lines
+
+The configuration includes the binary digest. Raw samples follow in execution
+order, reversed on even repetitions. The last line reports per-sender medians.
+Errors count as failed trials and cause a nonzero exit. Verified rates outside
+±2% of target count as `off_target`; they remain in `all_verified_mib_s` and
+the raw output, but are excluded from matched medians. Check `included`
+before comparing senders. Keep raw samples outside the checkout.
+
+- `mib_s` covers the first request through final block assembly, including
+  pacing, framing and receiver copies. Replies must match outstanding requests
+  and lengths. Full byte comparison follows timing. Setup, seed prechecks and
+  handshake are excluded. `request_ready_s` spans connect through unchoke and
+  can include worker startup and preload for `framed`.
+- `cpu_s_per_gib` uses the sender's Linux task `schedstat` runtime delta per
+  verified GiB. If a previously sampled thread disappears or runtime is
+  unavailable, `coarse_ticks` uses process user + system ticks, which may
+  round to zero. Threads born and gone between samples can escape accounting.
+- `sender_runqueue_s` sums runnable time waiting for CPU across threads.
+  `sender_off_cpu_s` estimates wall time minus CPU for single-threaded senders,
+  including idle time and scheduler delays. Neither isolates socket stalls.
+- `before` and `after` bracket the timed section. Summary `pss_kib` is final
+  proportional set size; peaks may be higher. `rchar_per_byte` estimates
+  logical read amplification, including unrelated read calls and excluding
+  mapped access. Missing counters are `null`. Device reads remain unknown.
+
+These single-peer diagnostics share host resources. Short trials are noisy.
+Use repeated runs on a quiet host; loopback cannot establish LAN performance.

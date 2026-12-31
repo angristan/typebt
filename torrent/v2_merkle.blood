@@ -77,6 +77,8 @@ pub struct V2Piece {
 pub struct V2Digest {
     priv piece: V2Piece
     priv frontier: V2Frontier = V2Frontier {}
+    priv leaves: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv retain: bool = false
     priv leaf: std.crypto.Sha256 = std.crypto.Sha256.new()
     priv used: u64 = 0
     priv bad: bool = false
@@ -101,7 +103,9 @@ pub fn V2Digest.update(mut d: V2Digest, data: [u8]) {
         i += n
         d.used += n
         if d.used % V2_BLOCK == 0 || d.used == d.piece.payload {
-            d.frontier.add(d.leaf.finish(), 0)
+            let hash = d.leaf.finish()
+            d.frontier.add(hash, 0)
+            if d.retain { d.leaves.push_bytes(hash) }
             d.leaf.reset()
         }
     }

@@ -204,3 +204,94 @@ test "BEP 52 v1 peers have no known roots" {
     let m = inspect("d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:abcdefghijklmnopqrstee")?
     proof_rejected(m, proof_request(PROOF_PIECES))?
 }
+
+
+priv fn proof_leaves(m: Meta, index: u64, data: [u8]) -> PieceLeaves fails { Error } {
+    let digest = PieceDigest.for_cache()
+    let leaves: Option<PieceLeaves> = .None
+    // Cross both leaf and padding boundaries independently of storage chunks.
+    let split = std.num.min(16383, data.len())
+    digest.update(m, index, data[0..split])
+    digest.update(m, index, data[split..])
+    if !digest.finish_cache(m, index, mut leaves) { fail invalid(0, "piece digest") }
+    let .Some(verified) = move leaves else { fail invalid(0, "missing leaves") }
+    move verified
+}
+
+priv fn check_cached(m: Meta, leaves: PieceLeaves, expected: [u8]) fails { Error } {
+    let p = m.hash_request(proof_request(expected))?
+    while p.next().is_some() { p.put_cached(leaves) }
+    assert std.bytes.eq(p.finish(), expected)
+}
+
+test "BEP 52 cached leaves match independent tail, virtual, partial and multi-span proofs" {
+    let m = inspect(V2_PURE)?
+    let tail = proof_leaves(m, 4, Vec.filled<u8>(16385, 5))?
+    assert tail.hashes.len() == 64
+    check_cached(m, tail, PROOF_TAIL)?
+    check_cached(m, tail, PROOF_VIRTUAL)?
+    let first = proof_leaves(m, 0, Vec.filled<u8>(65536, 1))?
+    check_cached(m, first, PROOF_PARTIAL)?
+    let p = m.hash_request(proof_request(PROOF_MULTI))?
+    p.put_cached(proof_leaves(m, 2, Vec.filled<u8>(65536, 3))?)
+    p.put_cached(proof_leaves(m, 3, Vec.filled<u8>(65536, 4))?)
+    assert std.bytes.eq(p.finish(), PROOF_MULTI)
+    let wide = inspect(proof_file(130 * 16384 + 7, 4194304, PROOF_WIDE[1..33], b""))?
+    let hashes = proof_leaves(wide, 0, Vec.filled<u8>(130 * 16384 + 7, 'a'))?
+    assert hashes.hashes.len() == 131 * 32
+    check_cached(wide, hashes, PROOF_WIDE)?
+}
+
+test "BEP 52 cached leaves require the same piece and layout and both hybrid digests" {
+    let m = inspect(V2_HYBRID)?
+    let data = Vec.filled<u8>(65536, 0)
+    for i in 0..16385 { data[i] = 5 }
+    let tail = proof_leaves(m, 4, data)?
+    assert tail.hashes.len() == 64
+    check_cached(m, tail, PROOF_TAIL)?
+    let wrong = m.hash_request(proof_request(PROOF_PARTIAL))?
+    wrong.put_cached(tail)
+    assert wrong.finish()[0] == 23
+    let other = inspect(V2_PURE)?
+    let mismatch = other.hash_request(proof_request(PROOF_TAIL))?
+    mismatch.put_cached(tail)
+    assert mismatch.finish()[0] == 23
+    let out: Option<PieceLeaves> = .Some(move tail)
+    let bad = PieceDigest.for_cache()
+    data[65535] = 1
+    bad.update(m, 4, data)
+    assert !bad.finish_cache(m, 4, mut out) && out.is_none()
+    // Even a v1 table that commits to the nonzero padding cannot admit it.
+    let at = inspect_v2(V2_HYBRID)?.v1_offset + 4 * 20
+    let padded = V2_HYBRID
+    let sha1 = std.crypto.sha1(data)
+    for i in 0..20 { padded[at + i] = sha1[i] }
+    let invalid_pad = inspect(padded)?
+    let gap = PieceDigest.for_cache()
+    gap.update(invalid_pad, 4, data)
+    assert !gap.finish_cache(invalid_pad, 4, mut out) && out.is_none()
+    data[65535] = 0
+    // Change only the v1 commitment. The Merkle tree still matches.
+    let src = V2_HYBRID
+    src[at] = src[at] ^ 1
+    let changed = inspect(src)?
+    let hybrid = PieceDigest.for_cache()
+    hybrid.update(changed, 4, data)
+    assert !hybrid.finish_cache(changed, 4, mut out) && out.is_none()
+    let corrupt = PieceDigest.for_cache()
+    data[0] = 9
+    corrupt.update(other, 4, data[0..16385])
+    assert !corrupt.finish_cache(other, 4, mut out) && out.is_none()
+}
+
+test "BEP 52 ordinary digests and leaf-sized metadata do not retain hashes" {
+    let m = inspect(V2_SMALL)?
+    let d = PieceDigest.new()
+    d.update(m, 0, Vec.filled<u8>(16391, 'q'))
+    let out: Option<PieceLeaves> = .None
+    assert d.finish_cache(m, 0, mut out) && out.is_none()
+    let leaf = inspect(V2_LEAVES)?
+    let cache = PieceDigest.for_cache()
+    cache.update(leaf, 0, Vec.filled<u8>(16384, 'x'))
+    assert cache.finish_cache(leaf, 0, mut out) && out.is_none()
+}

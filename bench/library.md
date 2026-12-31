@@ -1,0 +1,117 @@
+# Restored library scale
+
+Run from the checkout root in offline Dogrun with release binaries. Use
+`--cli build/typebt` to verify the CLI view as well as the daemon API. Keep
+the JSON Lines output outside the checkout and record the release flags
+alongside the reported binary digest.
+
+```sh
+# Default: 0, 1,000 and 10,000 small single-file seeds
+dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
+  build/typebtd --idle 5 --cli build/typebt
+
+# Independent tracker pilot, then a sparse image pilot
+dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
+  build/typebtd --counts 25 --announce --idle 1
+dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
+  build/typebtd --images --counts 2 --announce --idle 1 --cli build/typebt
+
+# Paused many-file stress test
+dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
+  build/typebtd --counts 0 --many 1187 1189 --idle 5
+```
+
+## Full image profile
+
+This is a **multi-hour** job. Use a quiet host, a sparse-capable disposable
+filesystem and an outer timeout longer than startup plus measurement and
+cleanup. Run a small pilot first. The example allows six hours for fixture
+creation, restore, verification and initial announces, then a single
+30-minute idle measurement on the populated daemon.
+
+```sh
+dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
+  build/typebtd --images --counts 10000 --announce --idle 1800 \
+  --deadline 21600 --cli build/typebt
+```
+
+`--images` requires explicit counts. Each seed has a unique deterministic
+4 KiB prefix followed by holes up to 1 GiB. Python hashes the first 1 MiB
+piece including its zero tail and repeats the independently computed zero
+piece digest for the other 1,023 pieces. The daemon must verify every piece
+and report the full logical byte count. The harness checks initial sparse
+allocation and reports payload `st_blocks` in bytes after shutdown.
+
+At 10,000 seeds this means **9.77 TiB of logical verification**, roughly
+39 MiB of prefixes and 195 MiB of v1 hashes before filesystem overhead.
+Allow additional space for the manifest, about 20,000 files, daemon memory,
+tracker state, Python and transient snapshots. Check sandbox quotas. Sparse
+zero reads do not model physical device traffic or cold storage performance.
+
+`--deadline` accepts 1–86,400 seconds per case. Defaults: 180 s for ordinary
+cases, 600 s for dense, or 180 s plus 5 s per image at the largest requested
+count. After readiness the limit resets to the measured idle duration plus
+90 s. SIGINT or SIGTERM interrupts the driver, which terminates the child,
+allows up to five seconds for shutdown, closes the tracker and removes the
+temporary session. Forced termination of the driver can bypass cleanup.
+
+## Tracker and verification
+
+`--announce` enables a private IPv4 loopback HTTP tracker for active cases.
+It returns no peers. Each info hash selects a stable 60–119 s interval;
+initial announces follow verification. One bounded handler serves requests
+serially. At 10,000 seeds expect roughly 116 regular announces per second
+on average, with bursts. The tracker shares host resources with the daemon.
+
+The tracker checks expected unique hashes, start and regular events, compact
+mode, zero bytes left and zero traffic. It rejects early repeats beyond 0.1 s
+and flags missed intervals after 5 s of grace, including the final outstanding
+interval. The harness checks aggregate daemon successes against requests
+observed around each metrics read, allowing 16 in-flight exchanges. It also
+checks zero failures and timeouts and per-seed success in snapshots.
+
+`before.tracker` reports cumulative starts and announces plus the number of
+requests and unique hashes observed during idle. Require `all_reannounced`
+for the 30-minute profile. A short pilot may only exercise initial starts.
+Shutdown announces are outside the measured interval.
+
+## Other profiles
+
+All cases use fresh temporary version-1 manifests and digest-named torrent
+copies written without per-entry sync. Startup excludes fixture generation
+and import durability. The default payload is a unique 32 KiB SHAKE-256 file
+with two 16 KiB pieces. Allow about 313 MiB of payload at 10,000 seeds.
+
+`--dense` divides each 32 KiB file into 1,024 small pieces. It exercises
+the image-sized hash table and quiet hash page eviction with much less
+verification work. `--many` creates paused metadata with 128 files per torrent,
+160-byte path components and no payload. It excludes tracker activity. The
+example counts bracket 32 MiB with the original 128-file preview. Deferred
+previews can make both snapshots succeed. A size-limit 503 records the error
+body size and triggers independent first and last ID file-page checks.
+
+## Reading the measurements
+
+- `listen_s` runs from launch to the daemon's control announcement.
+  `check_wait_s` continues until viewer metrics confirm readiness, logical
+  verification bytes, tracker health if enabled and zero peer activity.
+  `ready_s` includes both. Poll spacing is 50 ms, or one second above ten
+  images, plus request latency.
+- `before` measures `--idle` seconds (1–1,800) after metrics and before any
+  snapshots. An empty baseline always runs. Its idle and every `after`
+  follow-up are capped at five seconds. Above 60 s select exactly one
+  populated case. The driver takes no snapshots or metrics during idle.
+- `samples` show elapsed time, cumulative daemon CPU nanoseconds, proportional
+  set size, open file descriptors (including sockets) and optional cumulative
+  idle announces at start, every minute and end. `core_pct` uses the full
+  window's Linux task `schedstat` runtime delta as a percentage of one core.
+  It assumes a stable thread set. Short samples are noisy.
+- `pss_kib` comes from daemon `smaps_rollup`, including shared-page charges.
+  It excludes the driver, tracker, CLI and unmapped page cache. `increment_kib`
+  subtracts the empty endpoint for that phase; `mib_per_1000` normalizes this
+  difference. Inspect the time series for drift. Tiny cases amplify fixed
+  overhead and shared-page noise. Samples can miss transient peaks.
+- Two Unix socket snapshots follow the main window. Timing ends at HTTP
+  body receipt. Python then checks every ID in order, state, geometry,
+  verified counts, file count and zero traffic. Optional CLI timing includes
+  process startup and stdout capture after the follow-up window.

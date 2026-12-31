@@ -25,3 +25,28 @@ test "oldest page leaves before a concurrent download can exceed the pool" {
     assert pool.pages.len() == 2 && pool.bytes == 64
     assert !pool.pages.contains(0) && pool.pages.contains(1)
 }
+
+test "proof leaves follow payload promotion, eviction and generation invalidation" {
+    let source = std.bytes.Bytes.new()
+    source.push_str("d4:infod9:file treed1:xd0:d6:lengthi1e11:pieces root32:")
+    source.push_bytes(std.crypto.sha256("x"))
+    source.push_str("eee12:meta versioni2e4:name1:x12:piece lengthi65536ee12:piece layersdee")
+    let m = torrent.inspect(source)?
+    let pool = Pool {}
+    for generation in 1..=2 {
+        let hash = torrent.PieceDigest.for_cache()
+        let leaves: Option<torrent.PieceLeaves> = .None
+        hash.update(m, 0, "x")
+        assert hash.finish_cache(m, 0, mut leaves) && leaves.is_some()
+        let data = std.bytes.Bytes.new()
+        data.push_str("x")
+        insert_page(mut pool, generation << 32, move data, move leaves)
+    }
+    assert pool.leaves.len() == 2 && pool.bytes == 2
+    assert promote(mut pool, 1 << 32)
+    room(mut pool, POOL_LIMIT - 1)
+    assert pool.bytes == 1 && pool.pages.contains(1 << 32)
+    assert pool.leaves.len() == 1 && pool.leaves.contains(1 << 32)
+    forget(mut pool, 1)
+    assert pool.pages.len() == 0 && pool.leaves.capacity() == 0 && pool.bytes == 0
+}
