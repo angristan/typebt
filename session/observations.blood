@@ -109,6 +109,7 @@ priv struct Totals {
     read: u64 = 0
     metadata_read: u64 = 0
     seed_read: u64 = 0
+    reused: u64 = 0
     hits: u64 = 0
     misses: u64 = 0
     requests: u64 = 0
@@ -134,6 +135,7 @@ priv fn tally(mut t: Totals, j: Job) {
     t.read += j.read_bytes
     t.metadata_read += j.metadata_read_bytes
     t.seed_read += j.seed_read_bytes
+    t.reused += j.reused_total
     t.hits += j.cache_hits
     t.misses += j.cache_misses
     t.requests += j.requests
@@ -230,6 +232,7 @@ pub fn Engine.metrics(e: Engine) -> std.bytes.Bytes {
     metric(mut out, "uploaded_bytes_total", "counter", "Peer payload bytes accepted by the local transport.", totals.uploaded)
     metric(mut out, "downloaded_bytes_total", "counter", "Requested payload bytes received before hashing.", totals.downloaded)
     metric(mut out, "read_bytes_total", "counter", "Logical bytes checked or loaded including padding.", totals.read)
+    metric(mut out, "reused_bytes_total", "counter", "Seed bytes verified by trusted file-generation checkpoints.", totals.reused)
     metric(mut out, "seed_read_bytes_total", "counter", "Logical bytes loaded on upload cache misses including padding.", totals.seed_read)
     metric(mut out, "cache_hits_total", "counter", "Blocks served from resident pieces.", totals.hits)
     metric(mut out, "cache_misses_total", "counter", "Upload requests requiring a piece load.", totals.misses)

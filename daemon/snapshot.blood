@@ -26,6 +26,9 @@ priv fn row(mut out: std.bytes.Bytes, j: session.Job, a: session.Activity, port:
     out.push_str(",\"peers\":${a.peers.len()},\"interested\":${a.interested},\"unchoked\":${a.unchoked}")
     out.push_str(",\"pending\":${a.pending},\"outstanding\":${a.outstanding},\"connecting\":${a.connecting}")
     out.push_str(",\"read_bytes\":${j.read_bytes},\"seed_read_bytes\":${j.seed_read_bytes}")
+    if j.checkpoint_enabled() {
+        out.push_str(",\"reused_pieces\":${j.reused_pieces},\"reused_bytes\":${j.reused_bytes}")
+    }
     out.push_str(",\"cache_hits\":${j.cache_hits},\"cache_misses\":${j.cache_misses}")
     out.push_str(",\"requests\":${j.requests},\"canceled\":${j.canceled},\"hash_failures\":${j.hash_failures}")
     out.push_str(",\"private_torrent\":${j.meta.private_torrent},\"tracker_count\":${j.meta.tracker_count()}")

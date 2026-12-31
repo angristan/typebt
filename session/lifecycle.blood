@@ -37,6 +37,8 @@ pub fn Engine.recheck(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Po
     e.jobs[index].single_source = false
     e.jobs[index].verified_bytes = 0
     e.jobs[index].verified_pieces = 0
+    e.jobs[index].reused_bytes = 0
+    e.jobs[index].reused_pieces = 0
     e.jobs[index].state = .Checking
     if e.jobs[index].dht.bootstrap.is_some() {
         e.jobs[index].dht.phase = .Waiting

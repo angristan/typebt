@@ -1,6 +1,6 @@
 namespace typebtd
 
-priv const USAGE: str = "Usage: typebtd --state DIR --allow-root DIR [--http IP:PORT] [--listen IP:PORT] [--web INDEX.HTML] [--metrics] [--utp]\n"
+priv const USAGE: str = "Usage: typebtd --state DIR --allow-root DIR [--http IP:PORT] [--listen IP:PORT] [--web INDEX.HTML] [--metrics] [--utp] [--trust-stat]\n"
 
 priv struct Config {
     state: str = ""
@@ -9,6 +9,7 @@ priv struct Config {
     listen: std.sys.SocketAddr = std.sys.SocketAddr.localhost(0)
     web: str = ""
     metrics: bool = false
+    trust: storage.Trust = .Rehash
     protocol: session.PeerProtocol = .Tcp
 }
 
@@ -21,6 +22,11 @@ priv fn arguments(args: [str]) -> Config fails { Usage, std.sys.IoError } {
     while i < args.len() {
         if args[i] == "--utp" {
             config.protocol = .Utp
+            i += 1
+            continue
+        }
+        if args[i] == "--trust-stat" {
+            config.trust = .FileGeneration
             i += 1
             continue
         }
@@ -62,7 +68,7 @@ priv fn run(config: Config)
     defer {
         engine.close() catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("typebtd: poll cleanup failed") }
     }
-    let lib = Library { state: config.state.clone(), allowed: config.allowed.clone() }
+    let lib = Library { state: config.state.clone(), allowed: config.allowed.clone(), trust: config.trust }
     restore(mut lib, mut engine)?
     let server = open_server(mut engine, config.state, config.http, move keys, move web, config.metrics)?
     defer {

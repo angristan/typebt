@@ -74,3 +74,15 @@ test "checkpoint failure leaves prior durable generation intact on a full disk" 
         }
     }
 }
+
+test "large checkpoint tables do not multiply writes on tiny-file torrents" {
+    let wide: u64 = 65_536 * 32 + 8192 + 72
+    for blocks in 1..256 {
+        let n = 256 * blocks
+        assert !checkpoint_due(n, n * 1024, wide)
+    }
+    assert checkpoint_due(65_536, 64 * 1024 * 1024, wide)
+    assert !checkpoint_due(255, 255 * 16384, 1000)
+    assert checkpoint_due(256, 256 * 16384, 1000)
+    assert checkpoint_due(1, 64 * 1024 * 1024, 1000)
+}

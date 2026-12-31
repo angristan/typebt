@@ -1,0 +1,103 @@
+namespace storage
+
+/// Incremental verification of an existing seed. Downloads use DownloadCheck:
+/// no staging or publication check may inherit a saved good-piece bitmap.
+pub struct SeedCheck {
+    priv check: Check
+    priv path: str
+    priv data: Vec<u8> = []
+    priv restoring: bool = false
+    priv accounted: u64 = 0
+    pub reused_bytes: u64 = 0
+    priv saved_pieces: u64 = 0
+    priv saved_bytes: u64 = 0
+}
+
+@derive(Copy)
+pub enum SeedProgress { Pending, NeedHash(u64), Complete }
+
+/// A nonempty path opts in to file-generation trust. Its parent must be
+/// private and covered by the caller's exclusive session lock.
+pub fn SeedCheck.begin(m: torrent.Meta, move path: str) -> SeedCheck
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = SeedCheck { check: Check.begin(m), path: move path }
+    if s.path.is_empty() { return move s }
+    let bytes = load_record(m, s.path)?
+    if valid_record(m, bytes) {
+        let bitmap = HEADER + DIGEST * m.files.len()
+        s.check.bits = bytes.view_of()[bitmap..bytes.len() - DIGEST].to_vec()
+        s.data = bytes.into_vec()
+        s.restoring = true
+    } else {
+        s.data = Vec.filled(saved_size(m), 0)
+        s.data.copy_from_str(0, MAGIC, 0, MAGIC.len())
+        s.data.copy_from_slice(MAGIC.len(), m.layout_hash, 0, DIGEST)
+    }
+    move s
+}
+
+pub fn SeedCheck.report(s: SeedCheck) -> Report { s.check.report }
+
+// Update the generation table in place while collecting the snapshot.
+// Each file is fingerprinted once, even across thousands of durable saves.
+priv fn seed_stamps(mut s: SeedCheck, m: torrent.Meta, dir: std.os.DirFd)
+    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let first = s.check.stamps.len()
+    collect_batch(mut s.check, m, dir)?
+    if s.path.is_empty() { return }
+    for i in first..s.check.stamps.len() {
+        let st = s.check.stamps[i]
+        let current = generation(st)
+        let at = HEADER + i * DIGEST
+        if s.restoring && (!reliable(st) || !std.bytes.eq(current, s.data.view_of()[at..at + DIGEST])) {
+            invalidate_file(mut s.check.bits, m, i)
+        }
+        s.data.copy_from_slice(at, current, 0, DIGEST)
+    }
+}
+
+priv fn save_seed(mut s: SeedCheck, done: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let r = s.check.report
+    if s.path.is_empty() || r.failed > 0 || s.saved_pieces == r.verified { return }
+    if !done && (s.check.hashed != 0 ||
+        !checkpoint_due(r.verified - s.saved_pieces, r.bytes_read - s.saved_bytes, s.data.len())) { return }
+    let end = s.data.len() - DIGEST
+    let n = s.check.bits.len()
+    s.data.copy_from_slice(end - n, s.check.bits, 0, n)
+    let digest = std.crypto.sha256(s.data.view_of()[..end])
+    s.data.copy_from_slice(end, digest, 0, DIGEST)
+    write_record(s.path, s.data)?
+    s.saved_pieces = r.verified
+    s.saved_bytes = r.bytes_read
+}
+
+// A sparse restore can skip over any number of hash pages. Ask for the
+// actual next unchecked piece, never the number of pieces hashed so far.
+priv const REUSE_BATCH: u64 = 8192
+
+pub fn SeedCheck.advance(mut s: SeedCheck, m: torrent.Meta, dir: std.os.DirFd) -> SeedProgress
+    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    if s.check.stamps.len() < m.files.len() {
+        seed_stamps(mut s, m, dir)?
+        if s.check.stamps.len() < m.files.len() { return .Pending }
+    }
+    // No piece may count until every file sharing it has been checked.
+    if s.restoring {
+        let end = std.num.min(s.accounted + REUSE_BATCH, m.piece_count())
+        account_reuse(mut s.check, m, s.accounted, end)
+        s.accounted = end
+        s.reused_bytes = s.check.report.verified_bytes
+        if end < m.piece_count() { return .Pending }
+        s.restoring = false
+    }
+    if s.check.report.unchecked > 0 {
+        let end = std.num.min(s.check.cursor + REUSE_BATCH, m.piece_count())
+        while s.check.cursor < end && has_piece(s.check.bits, s.check.cursor) { s.check.cursor += 1 }
+        if s.check.cursor == m.piece_count() { fail std.sys.io(.Invalid, "verification cursor") }
+        if s.check.cursor == end { return .Pending }
+        if m.missing_page(s.check.cursor).is_some() { return .NeedHash(s.check.cursor) }
+    }
+    let complete = s.check.advance(m, dir)?
+    save_seed(mut s, complete)?
+    if complete { .Complete } else { .Pending }
+}

@@ -27,7 +27,7 @@ priv fn import_transfer(mut lib: Library, mut e: session.Engine, body: [u8]) -> 
     if e.find(id).is_some() { return problem(409, "This torrent is already in the session.") }
     let job = session.Job.new(move meta, args.root, kind, addr) catch { std.sys.IoError { .. } => return problem(400, "Cannot prepare transfer.") }
     let digest = std.enc.hex_str(std.crypto.sha256(bytes))
-    job.saved_copy("${lib.state}/$digest.torrent")
+    job.saved_copy("${lib.state}/$digest.torrent", lib.trust)
     if !args.dht.is_empty() {
         job.use_dht(args.dht, e.bind) catch {
             std.sys.IoError { .. } => return problem(400, "Use a different numeric loopback DHT node in the listener's address family.")
@@ -42,6 +42,10 @@ priv fn import_transfer(mut lib: Library, mut e: session.Engine, body: [u8]) -> 
     job.pex = args.pex
     if !e.can_add(job) { return problem(409, "Session metadata budget reached.") }
     if args.announce { job.tracker_status = "Waiting for verification" }
+    // Never inherit an orphan from an earlier import or a crashed removal.
+    discard_checkpoint(lib.state, digest) catch {
+        std.sys.IoError { .. } => return problem(503, "Cannot clear earlier verification state.")
+    }
     durable("${lib.state}/$digest.torrent", bytes) catch { std.sys.IoError { .. } => return problem(503, "Cannot save metadata.") }
     lib.manifest.transfers.push(Entry {
         id: move id, digest: move digest, root: args.root, mode: args.mode, connect: args.connect,
@@ -77,12 +81,18 @@ priv fn change(mut lib: Library, mut e: session.Engine, id: str, action: str) ->
         e.remove(index)
         // The metadata copy is daemon-owned. Never unlink the source file,
         // staged data or payload. Removal has already been committed.
-        if (try std.sys.Fs.remove("${lib.state}/${removed.digest}.torrent")).is_err() {
+        let checkpoint = try discard_checkpoint(lib.state, removed.digest)
+        let metadata = try std.sys.Fs.remove("${lib.state}/${removed.digest}.torrent")
+        if checkpoint.is_err() || metadata.is_err() {
             lib.revision += 1
-            return problem(500, "Entry removed. Its private metadata copy could not be cleaned up.")
+            return problem(500, "Entry removed. Some private session files could not be cleaned up.")
         }
     } else {
-        if action != "recheck" {
+        if action == "recheck" {
+            invalidate_checkpoint(lib.state, lib.manifest.transfers[index].digest) catch {
+                std.sys.IoError { .. } => return problem(503, "Could not discard prior verification. Recheck did not start.")
+            }
+        } else {
             let paused = action == "pause"
             if paused == prior && (e.jobs[index].state == .Paused) == paused && e.jobs[index].state != .Error {
                 return ack()

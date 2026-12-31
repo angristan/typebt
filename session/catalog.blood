@@ -2,10 +2,21 @@ namespace session
 
 /// Called only with the daemon-owned metadata path, after parsing and before
 /// the job enters the engine. Download checks still use a complete table.
-pub fn Job.saved_copy(mut j: Job, path: str) {
+pub fn Job.saved_copy(mut j: Job, path: str, trust: storage.Trust) {
+    j.trust = trust
     j.metadata_path = path.clone()
     if j.mode == .Seed { j.meta.index_hashes() }
     j.cost = j.meta.resident_cost() + path.len()
+}
+
+pub fn Job.checkpoint_enabled(j: Job) -> bool {
+    j.mode == .Seed && !j.recovering && j.trust == .FileGeneration && j.metadata_path.ends_with(".torrent")
+}
+
+priv fn seed_checkpoint(j: Job) -> str {
+    if !j.checkpoint_enabled() { return "" }
+    let stem = j.metadata_path[..j.metadata_path.len() - ".torrent".len()]
+    "$stem.tbv"
 }
 
 priv fn require_hash(mut j: Job, index: u64)

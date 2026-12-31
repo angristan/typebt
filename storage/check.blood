@@ -196,7 +196,7 @@ priv fn check_all(mut c: Check, m: torrent.Meta, dir: std.os.DirFd, options: Opt
     while c.report.unchecked > 0 && c.report.verified + c.report.failed < options.limit {
         c.step(m, dir)?
         since_save += 1
-        if !path.is_empty() && (since_save >= 256 || c.report.bytes_read - saved_bytes >= 64 * 1024 * 1024) {
+        if !path.is_empty() && checkpoint_due(since_save, c.report.bytes_read - saved_bytes, saved_size(m)) {
             save(c, m, path)?
             since_save = 0
             saved_bytes = c.report.bytes_read

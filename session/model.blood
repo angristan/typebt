@@ -77,7 +77,11 @@ pub struct Job {
     priv stage: Option<Box<storage.DownloadCheck>> = .None
     priv initialization: Option<storage.Initialization> = .None
     pub recovering: bool = false
-    priv checking: Option<Box<storage.Check>> = .None
+    priv checking: Option<Box<storage.SeedCheck>> = .None
+    priv trust: storage.Trust = .Rehash
+    pub reused_pieces: u64 = 0
+    pub reused_bytes: u64 = 0
+    priv reused_total: u64 = 0
     priv peer_id: [u8; 20]
     priv bitfield: Vec<u8> = []
     pub pex: bool = false
@@ -157,19 +161,23 @@ pub fn Job.step_verify(mut j: Job) needs { std.sys.Fs, std.os.Libc, storage.Publ
     let saved = std.mem.replace(mut j.checking, .None)
     let check = match move saved {
         .Some(previous) => previous.into_inner()
-        .None => storage.Check.begin(j.meta)
+        .None => storage.SeedCheck.begin(j.meta, seed_checkpoint(j))?
     }
-    let start = check.report.bytes_read
-    require_hash(mut j, check.report.verified)?
-    let complete = check.advance(j.meta, dir)?
-    j.read_bytes += check.report.bytes_read - start
-    j.verified_bytes = check.report.verified_bytes
-    j.verified_pieces = check.report.verified + check.report.reused
-    if check.report.first_failed is .Some(piece) {
+    let before = check.report().bytes_read
+    let progress = check.advance(j.meta, dir)?
+    let report = check.report()
+    j.read_bytes += report.bytes_read - before
+    j.verified_bytes = report.verified_bytes
+    j.verified_pieces = report.verified + report.reused
+    j.reused_total += check.reused_bytes - j.reused_bytes
+    j.reused_bytes = check.reused_bytes
+    j.reused_pieces = report.reused
+    if report.first_failed is .Some(piece) {
         stop_error(mut j, "Piece $piece failed verification")
         return
     }
-    if !complete {
+    if progress is .NeedHash(index) { require_hash(mut j, index)? }
+    if !(progress is .Complete) {
         j.checking = .Some(Box.new(move check))
         return
     }

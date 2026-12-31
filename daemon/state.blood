@@ -27,6 +27,7 @@ priv struct Manifest {
 priv struct Library {
     state: str
     allowed: str
+    trust: storage.Trust = .Rehash
     manifest: Manifest = Manifest { version: 1, transfers: [] }
     unconfirmed: bool = false
     revision: u64 = 0
@@ -73,6 +74,24 @@ priv fn durable(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoEr
         }
     }
     output.commit_durable(.Stable)?
+}
+
+// The session lock covers both the manifest and these optional records.
+// Import commits the directory after removing any orphan. A recheck has
+// no manifest change, so it must sync the deletion before acknowledging it.
+priv fn discard_checkpoint(state: str, digest: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$state/$digest.tbv"
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return
+        err => fail err
+    }
+    if st.kind != .File { fail std.sys.io(.Invalid, "unexpected checkpoint type") }
+    std.sys.Fs.remove(path)?
+}
+
+priv fn invalidate_checkpoint(state: str, digest: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    discard_checkpoint(state, digest)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(state))?
 }
 
 priv fn secret(path: str) -> str needs { std.sys.Fs, std.os.Libc, std.sys.Random }
@@ -179,7 +198,7 @@ priv fn restore(mut lib: Library, mut e: session.Engine)
             if kind == .Download { job.use_web_seed()? }
             else { job.meta.web_seeds = [] }
         }
-        job.saved_copy("${lib.state}/${entry.digest}.torrent")
+        job.saved_copy("${lib.state}/${entry.digest}.torrent", lib.trust)
         if entry.announce { job.tracker_status = "Waiting for verification" }
         e.add(move job)?
     }
