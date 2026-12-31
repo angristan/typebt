@@ -38,9 +38,9 @@ priv fn import_transfer(mut lib: Library, mut e: session.Engine, body: [u8]) -> 
             std.sys.IoError { .. } => return problem(400, "Web seeds require a public download with a usable loopback HTTP URL.")
         }
     }
-    if !e.can_add(job) { return problem(409, "Session metadata budget reached.") }
     job.tracking = args.announce
     job.pex = args.pex
+    if !e.can_add(job) { return problem(409, "Session metadata budget reached.") }
     if args.announce { job.tracker_status = "Waiting for verification" }
     durable("${lib.state}/$digest.torrent", bytes) catch { std.sys.IoError { .. } => return problem(503, "Cannot save metadata.") }
     lib.manifest.transfers.push(Entry {

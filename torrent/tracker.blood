@@ -104,6 +104,9 @@ pub fn tracker_reply(src: [u8]) -> TrackerReply fails { Error, TrackerRefusal } 
     }
     let interval = unsigned(tree, src, require_key(tree, src, 0, "interval")?)?
     if interval == 0 { fail invalid(0, "invalid tracker interval") }
+    if lookup(tree, src, 0, "min interval")? is .Some(i) {
+        interval = std.num.max(interval, unsigned(tree, src, i)?)
+    }
     let reply = TrackerReply { interval, peers: [] }
     let peers = lookup(tree, src, 0, "peers")?
     let peers6 = lookup(tree, src, 0, "peers6")?

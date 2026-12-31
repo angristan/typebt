@@ -199,8 +199,7 @@ priv fn tracker_tiers(tree: Index, src: [u8]) -> Vec<Vec<str>> fails { Error } {
             if !tier.is_empty() { tiers.push(move tier) }
             pos = stop
         }
-    }
-    if tiers.is_empty() {
+    } else {
         if lookup(tree, src, 0, "announce")? is .Some(index) {
             let url = tracker_url(tree, src, index)?
             if !url.is_empty() { tiers.push([move url]) }

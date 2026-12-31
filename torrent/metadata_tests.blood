@@ -55,3 +55,10 @@ test "multi-file layout offsets, virtual padding and private tier precedence" {
     assert m.total == 7 && m.piece_size(1) == 0 && m.relative_path(3) == "X/d/C"
     assert m.private_torrent && m.tracker_count() == 3 && m.tiers.len() == 2
 }
+
+test "an explicit empty announce-list suppresses the legacy tracker" {
+    for tiers in ["le", "llee", "ll0:ee"] {
+        let m = inspect("d8:announce1:z13:announce-list${tiers}4:info${example_info()}e")?
+        assert m.tiers.is_empty()
+    }
+}

@@ -1,0 +1,61 @@
+namespace session
+
+test "tracker shuffling is stable per job and never moves a URL into another tier" {
+    let original: Vec<Vec<str>> = [["a", "b", "c"], ["d"], ["e", "f"]]
+    let changed = false
+    for seed in 0..32 {
+        let tiers = original.clone()
+        shuffle_trackers(mut tiers, seed)
+        let again = original.clone()
+        shuffle_trackers(mut again, seed)
+        assert tiers == again
+        if tiers != original { changed = true }
+        for tier in mut tiers { tier.sort() }
+        assert tiers == original
+    }
+    assert changed
+}
+
+test "a successful tracker moves to the front of its own tier" {
+    let tiers: Vec<Vec<str>> = [["a", "b"], ["c", "d", "e"], ["f"]]
+    assert promote_tracker(mut tiers, 4) == 2
+    assert tiers == [["a", "b"], ["e", "c", "d"], ["f"]]
+    assert promote_tracker(mut tiers, 2) == 2
+    assert promote_tracker(mut tiers, 1) == 0
+    assert tiers == [["b", "a"], ["e", "c", "d"], ["f"]]
+}
+
+test "failed private backups try each other URL once in tier order" {
+    for count in 1..=16 {
+        for first in 0..count {
+            let order = TrackerOrder { first }
+            assert tracker_slot(order) == first
+            let more = advance_tracker(mut order, first, count)
+            for slot in 0..count {
+                if slot == first { continue }
+                assert more && tracker_slot(order) == slot
+                more = advance_tracker(mut order, slot, count)
+            }
+            assert !more && tracker_slot(order) == 0 && order.tried == 0
+        }
+    }
+}
+
+test "long tracker intervals survive lifecycle failures and saturate safely" {
+    let now = 800 * SECOND
+    assert tracker_deadline(now, 1) == now + 15 * SECOND
+    assert tracker_deadline(now, 91_000) == now + 91_000 * SECOND
+    assert tracker_deadline(now, std.u64.MAX) == std.u64.MAX
+    assert tracker_deadline(std.u64.MAX - 1, 15) == std.u64.MAX
+    let j = Job {
+        id: "local", cost: 0, root: "/", peer_id: [0; 20],
+        meta: torrent.inspect("d8:announce1:a4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:12345678901234567890ee")?,
+        mode: .Seed, state: .Seeding, rates: Rates { sampled: now }
+    }
+    tracker_success(mut j, 0, 0, 1800, now)
+    j.next_announce = std.u64.MAX
+    completion_failed(mut j, now + SECOND)
+    assert j.next_announce == now + 1800 * SECOND
+    completion_failed(mut j, now + 1800 * SECOND)
+    assert j.next_announce == now + 1860 * SECOND
+}

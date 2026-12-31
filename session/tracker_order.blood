@@ -1,0 +1,83 @@
+namespace session
+
+// Slots are positions in the concatenated tiers. Only a successful reply
+// changes their order; one job never has two live announce requests.
+priv fn shuffle_trackers(mut tiers: Vec<Vec<str>>, seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for tier in mut tiers {
+        let n = tier.len()
+        if n > 1 {
+            let urls = tier.slice_mut(0, n)
+            rng.shuffle(mut urls)
+        }
+    }
+}
+
+// BEP 12: bring the successful URL to the front of its own tier while
+// preserving the remaining order. Return the URL's new absolute slot for
+// completion and stop events, even when the winner was a fallback.
+priv fn promote_tracker(mut tiers: Vec<Vec<str>>, slot: u64) -> u64 {
+    let first: u64 = 0
+    for tier in mut tiers {
+        if slot < first + tier.len() {
+            let pos = slot - first
+            while pos > 0 {
+                tier.swap(pos, pos - 1)
+                pos -= 1
+            }
+            return first
+        }
+        first += tier.len()
+    }
+    slot
+}
+
+// Public reannounces restart at tier one. BEP 27 keeps a private job
+// with its working tracker until it fails. Then visit each remaining
+// slot in tier order, skipping the URL that already failed.
+@derive(Copy)
+priv struct TrackerOrder {
+    first: u64 = 0
+    tried: u64 = 0
+    regular_due: u64 = 0
+}
+
+priv fn tracker_slot(order: TrackerOrder) -> u64 {
+    if order.tried == 0 { return order.first }
+    if order.tried <= order.first { order.tried - 1 } else { order.tried }
+}
+
+priv fn advance_tracker(mut order: TrackerOrder, slot: u64, count: u64) -> bool {
+    if order.tried == 0 { order.first = slot }
+    order.tried += 1
+    if order.tried < count { return true }
+    order.first = 0
+    order.tried = 0
+    false
+}
+
+priv fn tracker_deadline(now: u64, interval: u64) -> u64 {
+    let delay = std.num.max(interval, 15)
+    if delay > (std.u64.MAX - now) / SECOND { return std.u64.MAX }
+    now + delay * SECOND
+}
+
+// A lifecycle event can interrupt the regular failover round. Start any
+// subsequent traversal at the actual event destination, and preserve the
+// last confirmed regular deadline if the event times out.
+priv fn completion_failed(mut j: Job, now: u64) {
+    j.tracker_status = "Tracker did not confirm the event"
+    j.next_announce = std.num.max(j.tracker_order.regular_due, tracker_deadline(now, 60))
+}
+
+priv fn tracker_success(mut j: Job, slot: u64, peers: u64, interval: u64, now: u64) {
+    let first = promote_tracker(mut j.meta.tiers, slot)
+    j.last_tracker = .Some(first)
+    j.next_announce = tracker_deadline(now, interval)
+    j.tracker_order = TrackerOrder {
+        first: if j.meta.private_torrent { first } else { 0 },
+        regular_due: j.next_announce
+    }
+    j.tracker_status = "Announced · $peers peers returned"
+    j.authorized = true
+}

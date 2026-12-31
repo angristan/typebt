@@ -97,7 +97,8 @@ pub fn Engine.can_add(engine: Engine, j: Job) -> bool {
     if j.dht.bootstrap is .Some(addr) && (j.meta.private_torrent || !dht_endpoint(addr, engine.bind)) {
         return false
     }
-    if j.pex && j.meta.private_torrent { return false }
+    if j.meta.private_torrent && (!j.tracking || j.pex || j.target.is_some()) { return false }
+    if j.tracking && j.meta.tiers.is_empty() && j.state != .Checking && j.state != .Paused { return false }
     if engine.protocol == .Utp && j.target is .Some(target) && target.family() != engine.bind.family() { return false }
     engine.jobs.len() < JOB_LIMIT && engine.next_generation <= std.u32.MAX.to_u64() &&
         j.cost <= METADATA_LIMIT - engine.metadata_bytes && available_id(engine, j.meta)
@@ -115,6 +116,7 @@ pub fn Engine.add(mut engine: Engine, move job: Job) fails { std.sys.IoError } {
     if job.dht.bootstrap.is_some() && job.state != .Paused {
         dht_enable(mut engine.discovery, engine.jobs.len())
     }
+    if job.tracking { shuffle_trackers(mut job.meta.tiers, std.bytes.load_u64_le(job.peer_id, 8)) }
     engine.jobs.push(move job)
 }
 

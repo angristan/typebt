@@ -117,3 +117,11 @@ test "BEP 15 validates datagram framing action transaction and family" {
     assert invalid_datagram(msg, 42, .V4, true)
     assert invalid_datagram(msg, 41, .V4, false)
 }
+
+test "HTTP tracker minimum intervals apply even when interval is smaller" {
+    let a = tracker_reply("d8:intervali15e12:min intervali120e5:peers0:e")?
+    assert a.interval == 120
+    let b = tracker_reply("d8:intervali200e12:min intervali120e5:peers0:e")?
+    assert b.interval == 200
+    assert invalid_announce("d8:intervali10e12:min intervali-1e5:peers0:e", false)
+}

@@ -88,11 +88,10 @@ pub struct Job {
     pub web: WebDownload = WebDownload {}
     pub tracking: bool = false
     priv next_announce: u64 = 0
-    priv tracker_attempts: u64 = 0
+    priv tracker_order: TrackerOrder = TrackerOrder {}
     priv last_tracker: Option<u64> = .None
     priv completion_pending: bool = false
     pub authorized: bool = false
-    priv tracker_index: u64 = 0
     priv next_dial: u64 = 0
     priv retry_seconds: u64 = 1
 }
@@ -141,6 +140,14 @@ priv fn stop_error(mut j: Job, reason: str) {
 
 pub fn Job.step_verify(mut j: Job) needs { std.sys.Fs, std.os.Libc, storage.PublishPosix } fails { std.sys.IoError } {
     if j.state != .Checking { return }
+    // Old manifests may have selected the legacy announce URL despite an
+    // empty announce-list. Keep that row removable and the rest of the
+    // library usable. Never reactivate its legacy discovery on resume.
+    if j.tracking && j.meta.tiers.is_empty() {
+        j.tracker_status = "No trackers listed"
+        stop_error(mut j, "The announce-list is empty. Remove the entry and import corrected metadata.")
+        return
+    }
     if j.mode == .Download {
         let _ = stage_step(mut j, .Resume)?
         return
