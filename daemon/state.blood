@@ -29,6 +29,7 @@ priv struct Library {
     allowed: str
     trust: storage.Trust = .Rehash
     manifest: Manifest = Manifest { version: 1, transfers: [] }
+    held: std.BitSet = std.BitSet.new()
     unconfirmed: bool = false
     revision: u64 = 0
 }
@@ -190,7 +191,22 @@ priv fn restore(mut lib: Library, mut e: session.Engine)
         if entry.paused { job.state = .Paused }
         job.tracking = entry.announce
         job.pex = entry.pex
-        if !entry.dht.is_empty() { job.use_dht(entry.dht, e.bind)? }
+        // Only listener-dependent conflicts are recoverable. Job.new already
+        // validated the peer (including privacy); validate the saved node
+        // even if the peer alone would keep this transfer offline.
+        if job.target is .Some(peer) && !e.accepts_target(peer) {
+            job.failure = "Saved peer is incompatible with µTP. Restart with TCP or a matching listener family, or remove this transfer."
+            job.target = .None
+        }
+        if !entry.dht.is_empty() {
+            let node = session.endpoint(entry.dht, false)?
+            if node.text() != entry.dht { fail std.sys.io(.Invalid, invalid) }
+            if node == e.bind || node.family() != e.bind.family() {
+                job.failure = "Saved DHT node conflicts with the listener. Restart with a distinct listener in the same address family, or remove this transfer."
+            }
+            if job.failure.is_empty() { job.use_dht(entry.dht, e.bind)? }
+            else { job.dht.phase = .Paused }
+        }
         if entry.web_seed {
             if entry.mode != "download" || job.meta.web_seeds.is_empty() {
                 fail std.sys.io(.Invalid, invalid)
@@ -200,6 +216,14 @@ priv fn restore(mut lib: Library, mut e: session.Engine)
         }
         job.saved_copy("${lib.state}/${entry.digest}.torrent", lib.trust)
         if entry.announce { job.tracker_status = "Waiting for verification" }
+        if !job.failure.is_empty() {
+            // Keep the manifest intact, including pause intent. No other
+            // source may run in place of the incompatible one.
+            let _ = lib.held.set(i)
+            job.state = .Error
+            job.tracking = false
+            if entry.announce { job.tracker_status = "Discovery paused" }
+        }
         e.add(move job)?
     }
 }

@@ -139,6 +139,18 @@ deadline across connections. Invalid, private, mismatched or refused
 metadata returns 400. A timeout or two occupied lookup slots returns 503.
 The 32 KiB request limit covers the entire encoded JSON body.
 
+### Restarting with a different listener
+
+A saved peer can become incompatible when switching from TCP to µTP.
+A DHT bootstrap can also conflict with a new listener address or port.
+The affected transfer stays in `error` with a reason, even if it was
+paused. The daemon keeps its saved settings and runs the rest of the
+library. Pause, resume and recheck return 409 while the conflict exists.
+Restart with compatible options to recover the prior pause state, or
+remove the entry and import it again with new endpoints. A malformed
+manifest, unsafe address or invalid private discovery policy still
+prevents startup.
+
 ### Interpret an observation
 
 A snapshot contains `sequence`, `observed_ms` (Unix milliseconds),

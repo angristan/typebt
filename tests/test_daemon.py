@@ -1062,6 +1062,91 @@ class Daemon(DaemonHarness):
         with self.server():
             self.assertFalse(self.request()["transfers"])
 
+    def test_restore_peer_after_transport_change(self):
+        other = Fixture(True)
+        path = other.write(self.data, "http://127.0.0.1:1/announce")
+        other_id = other.info_hash.hex()
+        peer = "[::1]:1"
+        with self.server():
+            self.add(connect=peer, pex=True)
+            self.action("pause")
+            self.add(metadata=str(path))
+        with self.server("--utp"):
+            self.transfer("seeding", other_id)
+            self.assertIn("peer", self.transfer("error")["reason"])
+            for action in ("resume", "recheck", "pause"):
+                self.action(action, status=409)
+            self.action("pause", other_id)
+        with self.server():
+            self.assertTrue(self.transfer("paused")["pex"])
+            self.action("resume")
+            self.transfer("seeding")
+        with self.server("--utp"):
+            self.transfer("error")
+            self.action("remove")
+            self.action("resume", other_id)
+            self.transfer("seeding", other_id)
+            self.assertEqual(len(self.request()["transfers"]), 1)
+        # Now move a held entry into the free slot, then reuse the slot.
+        with self.server():
+            self.add(connect=peer)
+        with self.server("--utp"):
+            self.transfer("error")
+            self.action("remove", other_id)
+            self.action("resume", status=409)
+            self.add(metadata=str(path))
+            self.transfer("seeding", other_id)
+            self.action("pause", other_id)
+            self.action("remove")
+            self.action("resume", other_id)
+            self.transfer("seeding", other_id)
+
+    def test_import_wrong_peer_family(self):
+        with self.server("--utp"):
+            error = self.add(connect="[::1]:1", status=400)["error"]
+            self.assertIn("family", error)
+            self.assertFalse(self.request()["transfers"])
+
+    def test_restore_dht_after_listener_change(self):
+        with socket.socket(type=socket.SOCK_DGRAM) as node, tracker() as (url, records):
+            node.bind((HOST, 0))
+            node.settimeout(4)
+            endpoint = f"{HOST}:{node.getsockname()[1]}"
+            self.f.write(self.data, url)
+            with self.server():
+                self.add(dht=endpoint, announce=True)
+                self.assertIn(self.f.info_hash, node.recv(1500))
+                until(lambda: records)
+            records.clear()
+            for bind in ("[::1]:0", endpoint):
+                with self.subTest(bind=bind), self.server("--listen", bind):
+                    row = self.transfer("error")
+                    self.assertIn("DHT", row["reason"])
+                    self.assertTrue(row["dht"])
+                    self.assertEqual(row["dht_queries"], 0)
+                    self.action("recheck", status=409)
+                    self.action("resume", status=409)
+                    self.assertFalse(select.select([node], [], [], 0.3)[0])
+                    self.assertEqual(self.transfer()["state"], "error")
+                self.assertFalse(records)
+            with self.server():
+                self.transfer("seeding")
+                self.assertIn(self.f.info_hash, node.recv(1500))
+                until(lambda: records)
+
+    def test_restore_rejects_unsafe_sources_even_with_incompatible_peer(self):
+        with self.server():
+            self.add(connect="[::1]:1")
+        manifest = self.state / "session.json"
+        data = json.loads(manifest.read_bytes())
+        for address in ("192.0.2.1:1", "[::1]:0", "[0:0:0:0:0:0:0:1]:1"):
+            with self.subTest(address=address):
+                data["transfers"][0]["dht"] = address
+                manifest.write_text(json.dumps(data))
+                result = subprocess.run([*self.args, "--utp"], capture_output=True, timeout=3)
+                self.assertEqual(result.returncode, 1)
+                self.assertFalse(result.stdout)
+
     def test_two_transfers_remove_keeps_second_peer_and_job(self):
         other = Fixture(True)
         path = other.write(self.data, "http://127.0.0.1:1/announce")

@@ -23,6 +23,9 @@ priv fn import_bytes(mut lib: Library, mut e: session.Engine, move args: control
     if meta.private_torrent && (!args.announce || addr.is_some() || args.pex || args.web_seed || !args.dht.is_empty()) {
         return problem(400, "Private transfers require tracker discovery only. Clear the peer and DHT node, and disable peer exchange and web seeds.")
     }
+    if addr is .Some(peer) && !e.accepts_target(peer) {
+        return problem(400, "Use a peer in the µTP listener's address family.")
+    }
     if args.announce && meta.tracker_count() == 0 { return problem(400, "No trackers are listed.") }
     if kind == .Download && (std.sys.Fs.exists(std.path.join(args.root, meta.name)) ?? true) {
         return problem(409, "The destination already exists. Use seed to verify existing files.")
@@ -83,6 +86,9 @@ priv fn change(mut lib: Library, mut e: session.Engine, id: str, action: str) ->
         }
         e.stop_tracking(index)
         e.remove(index)
+        // Keep runtime listener conflicts aligned with both swap-removals.
+        let _ = lib.held.clear(index)
+        if lib.held.clear(lib.manifest.transfers.len()) { let _ = lib.held.set(index) }
         // The metadata copy is daemon-owned. Never unlink the source file,
         // staged data or payload. Removal has already been committed.
         let checkpoint = try discard_checkpoint(lib.state, removed.digest)
@@ -92,6 +98,7 @@ priv fn change(mut lib: Library, mut e: session.Engine, id: str, action: str) ->
             return problem(500, "Entry removed. Some private session files could not be cleaned up.")
         }
     } else {
+        if lib.held.get(index) { return problem(409, e.jobs[index].failure) }
         if action == "recheck" {
             invalidate_checkpoint(lib.state, lib.manifest.transfers[index].digest) catch {
                 std.sys.IoError { .. } => return problem(503, "Could not discard prior verification. Recheck did not start.")
