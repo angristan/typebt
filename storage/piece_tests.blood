@@ -111,6 +111,71 @@ test "late invalid virtual padding cannot cause an earlier physical span to be w
     }
 }
 
+test "staged reads check every span and never expose rejected or pending writes" {
+    provide { std.sys.Host, std.os.Libc, PublishPosix } {
+        let tmp = fixture_dir()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let m = download_meta("ab\x00d", true)?
+        let _ = prepare_download(m, root)?
+        let assert .Some(pending) = PieceWrite.begin(m, 0, piece_bytes("ab\x00d"))
+        assert (try pending.into_cache()).is_err()
+        let assert .Some(bad) = PieceWrite.begin(m, 0, piece_bytes("ab\x00e"))
+        assert bad.advance(m, root)? == .Rejected
+        assert (try bad.into_cache()).is_err()
+        let absent = PieceRead.staged(m, 0)
+        assert (try absent.step(m, root)).is_err()
+        assert (try absent.into_cache()).is_err()
+        let assert .Some(w) = PieceWrite.begin(m, 0, piece_bytes("ab\x00d"))
+        assert w.advance(m, root)? == .Committed
+        let (bytes, leaves) = w.into_cache()?
+        assert std.bytes.eq(bytes, "ab\x00d") && leaves.is_none()
+        let r = PieceRead.staged(m, 0)
+        assert r.is_staged() && r.step(m, root)?
+        assert std.bytes.eq(r.into_bytes()?, "ab\x00d")
+        let path = "$root/${stage_name(m)}/X/A"
+        std.sys.Fs.rename(path, "$root/original")?
+        let replacement = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move replacement)
+        std.sys.set_file_mode(replacement, 0o600)?
+        std.sys.Fs.write_all(replacement, "ab")?
+        let changed = PieceRead.staged(m, 0)
+        assert (try changed.step(m, root)).is_err()
+        assert (try changed.into_cache()).is_err()
+    }
+}
+
+test "staged reads release their lock, accept other commits and reject marker replacement" {
+    provide { std.sys.Host, std.os.Libc, PublishPosix } {
+        let tmp = fixture_dir()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let first = std.text.repeat("x", CHUNK * 2)
+        let m = narrow_meta("${first}z", first.len())?
+        let _ = prepare_download(m, root)?
+        assert commit_piece(m, root, 0, first)?
+        let r = PieceRead.staged(m, 0)
+        assert !r.step(m, root)? && r.bytes_read() == CHUNK
+        assert commit_piece(m, root, 1, "z")?
+        assert r.step(m, root)?
+        assert std.bytes.eq(r.into_bytes()?, first)
+        let changed = PieceRead.staged(m, 0)
+        assert !changed.step(m, root)?
+        let path = "$root/${stage_name(m)}/${marker_name(m)}"
+        std.sys.Fs.rename(path, "$root/original")?
+        let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o600)?
+        std.sys.Fs.write_all(fd, std.sys.Fs.read("$root/original")?)?
+        assert (try changed.step(m, root)).is_err()
+        assert (try changed.into_bytes()).is_err()
+        let locked = PieceRead.staged(m, 0)
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        assert (try locked.step(m, root)).is_err()
+        assert (try locked.into_cache()).is_err()
+    }
+}
+
 test "writer refuses marker replacement between durable batches" {
     provide { std.sys.Host, std.os.Libc, PublishPosix } {
         let tmp = fixture_dir()?
@@ -276,6 +341,12 @@ test "pure v2 tiny files use one byte per piece even with maximum alignment" {
         let _ = prepare_download(m, root)?
         let assert .Some(w) = PieceWrite.begin(m, 0, piece_bytes("a"))
         assert w.advance(m, root)? == .Committed
+        let (committed, hashes) = w.into_cache()?
+        assert std.bytes.eq(committed, "a") && hashes.is_some()
+        let staged = PieceRead.staged(m, 0)
+        assert staged.step(m, root)?
+        let (page, leaves) = staged.into_cache()?
+        assert std.bytes.eq(page, "a") && leaves.is_some()
         assert commit_piece(m, root, 1, "b")?
         let publish = DownloadCheck.start(m, root, .Publish)?
         while !publish.step(m, root)? {}

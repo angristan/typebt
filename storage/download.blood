@@ -148,10 +148,15 @@ priv fn begin_write(m: torrent.Meta, marker: std.os.Fd, st: std.sys.Stat, genera
     write_all_at(marker, table_size(m), bytes)?
 }
 
-priv fn staged_file(m: torrent.Meta, stage: std.os.DirFd, marker: std.os.Fd, i: u64) -> std.os.Fd
+@derive(Copy, Eq)
+priv enum StageAccess { Read, Write }
+
+priv fn staged_file(m: torrent.Meta, stage: std.os.DirFd, marker: std.os.Fd, i: u64, access: StageAccess) -> std.os.Fd
     needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
     let path = m.relative_path(i)
-    let fd = open_beneath(stage, path.split("/"), std.sys.open_flags(.ReadWriteNoFollow) | std.os.O_NONBLOCK)?
+    let flags = if access == .Read { std.sys.open_flags(.ReadNonBlockNoFollow) }
+        else { std.sys.open_flags(.ReadWriteNoFollow) | std.os.O_NONBLOCK }
+    let fd = open_beneath(stage, path.split("/"), flags)?
     errdefer std.sys.Fs.close_quiet(move fd)
     require_owner(fd.fstat()?, path)?
     let st = checked_stat(fd, path, m.files[i].length)?
@@ -307,7 +312,7 @@ priv fn stage_batch(mut c: DownloadCheck, m: torrent.Meta, stage: std.os.DirFd, 
             records.push_bytes(identity(st))
             c.check.stamps.push(st)
         } else {
-            let fd = staged_file(m, stage, marker, i)?
+            let fd = staged_file(m, stage, marker, i, .Write)?
             defer std.sys.Fs.close_quiet(move fd)
             if c.mode == .Publish { std.sys.Fs.sync(fd, .Stable)? }
             c.check.stamps.push(std.sys.Fs.stat_fd(fd)?)
