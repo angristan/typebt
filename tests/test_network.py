@@ -300,6 +300,17 @@ class Fast(TransferFixture):
 
 
 class Network(TransferFixture):
+    def test_outbound_pex_omits_listener_on_another_address_family(self):
+        from reference_pex import handshake
+        with socket.create_server(("::1", 0), family=socket.AF_INET6) as listener:
+            listener.settimeout(4)
+            port = listener.getsockname()[1]
+            with process("seed", self.meta, self.root, "--pex", "--listen", "127.0.0.1:0",
+                         "--connect", f"[::1]:{port}"), listener.accept()[0] as peer:
+                _, remote, advertised = handshake(peer, self.f, port, typebt=True)
+                self.assertEqual(remote, 1)
+                self.assertIsNone(advertised)
+
     def test_fragmented_handshake_and_pipelined_cancel(self):
         with process("seed", self.meta, self.root) as (proc, port), connect(port) as sock:
             hello = PROTOCOL + b"\x01" * 8 + self.f.info_hash + LEECH_ID
@@ -310,7 +321,14 @@ class Network(TransferFixture):
             self.assertEqual(wire.receive(), b"\x05" + self.f.bitfield)
             wire.send(frame(b"\x02") + bytes(4) + request() + request(command=8) + request(3, 32768, 7))
             self.assertEqual(wire.receive(), b"\x01")
-            self.assertEqual(wire.receive(), b"\x07" + struct.pack("!II", 3, 32768) + self.f.data[-7:])
+            # TCP may have delivered the request before the cancel. A
+            # response already on the stream is legal; reject duplicates
+            # or an uncorrelated block either way.
+            reply = wire.receive()
+            if reply[:9] == b"\x07" + struct.pack("!II", 1, 32768):
+                self.assertEqual(reply[9:], self.f.data[98304:98304 + BLOCK])
+                reply = wire.receive()
+            self.assertEqual(reply, b"\x07" + struct.pack("!II", 3, 32768) + self.f.data[-7:])
             wire.send(request())
             reply = wire.receive()
             self.assertEqual(reply[9:], self.f.data[98304:98304 + BLOCK])

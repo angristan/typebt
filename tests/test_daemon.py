@@ -896,6 +896,119 @@ class Daemon(unittest.TestCase):
             with connect(self.peer) as sock:
                 Leecher(self.f).download(sock)
 
+    def test_peer_exchange_opt_in_persists_and_private_imports_fail_closed(self):
+        from reference_pex import compact, decode
+        from lab import PROTOCOL
+
+        def negotiate(sock, digest):
+            wire = Wire(sock, 6)
+            wire.send(PROTOCOL + bytes(5) + b"\x10\0\0" + digest + LEECH_ID)
+            return wire, wire.read(68)
+
+        with self.server("--metrics"):
+            self.add()
+            self.assertFalse(self.transfer("seeding")["pex"])
+            with connect(self.peer) as sock:
+                wire, hello = negotiate(sock, self.f.info_hash)
+                self.assertTrue(hello[25] & 16)  # metadata is independent of PEX
+                self.assertEqual(wire.receive(), b"\x05" + self.f.bitfield)
+                self.assertNotIn(b"ut_pex", decode(wire.receive()[2:])[b"m"])
+            self.action("remove")
+            self.cli("add", self.meta, self.data, "--pex")
+            self.assertTrue(self.transfer("seeding")["pex"])
+        with self.server("--metrics"), listen() as hidden, listen() as extra:
+            self.assertTrue(self.transfer("seeding")["pex"])
+            with connect(self.peer) as source:
+                wire, _ = negotiate(source, self.f.info_hash)
+                self.assertEqual(wire.receive(), b"\x05" + self.f.bitfield)
+                hello = decode(wire.receive()[2:])
+                self.assertEqual(hello[b"p"], self.peer)
+                self.assertEqual(hello[b"m"][b"ut_pex"], 1)
+                # Our listen port can legitimately come first. Limit a
+                # same-address list to one dial after policy filtering.
+                ports = [self.peer, hidden.getsockname()[1], extra.getsockname()[1]]
+                wire.message(b"\x14\0" + bencode({b"m": {b"ut_pex": 44}}))
+                wire.message(b"\x14\x01" + bencode({b"added": b"".join(map(compact, ports))}))
+                wire.message(b"\x14\x01" + bencode({b"added": compact(ports[-1])}))
+                with hidden.accept()[0] as peer:
+                    link = Wire(peer, 6)
+                    self.assertEqual(link.read(68)[28:48], self.f.info_hash)
+                    link.send(PROTOCOL + bytes(8) + self.f.info_hash + b"-PX0001-123456789012")
+                    self.assertEqual(link.receive(), b"\x05" + self.f.bitfield)
+                    response = wire.receive()
+                    self.assertEqual(response[:2], b"\x14\x2c")
+                    self.assertEqual(decode(response[2:]), {b"added": compact(ports[1]), b"added.f": b"\x10"})
+                    self.assertFalse(select.select([extra], [], [], 0.1)[0])
+                    row = self.transfer()
+                    self.assertEqual([row[k] for k in ("pex_received", "pex_sent", "pex_dials")], [1, 1, 1])
+                    self.action("remove")
+                    self.assertEqual(source.recv(1), b"")
+                    self.assertEqual(peer.recv(1), b"")
+            stats = self.request("/metrics")
+            for key in ("received", "sent", "dials"):
+                self.assertIn(f"typebt_pex_{key}_total 1\n".encode(), stats)
+            with tracker() as (url, records):
+                info = {**self.f.info, b"private": 1}
+                self.hash = hashlib.sha1(bencode(info)).hexdigest()
+                self.meta.write_bytes(bencode({b"announce": url.encode(), b"info": info}))
+                self.add(pex=True, announce=True, status=400)
+                self.assertFalse(records)
+                self.add(announce=True)
+                until(lambda: self.transfer("seeding")["tracker_success"] == 1)
+                with connect(self.peer) as sock:
+                    wire, hello = negotiate(sock, bytes.fromhex(self.hash))
+                    self.assertFalse(hello[25] & 16)
+                    self.assertEqual(wire.receive(), b"\x05" + self.f.bitfield)
+                    wire.message(b"\x14\0" + bencode({b"m": {b"ut_pex": 44}}))
+                    wire.message(b"\x14\x01" + bencode({b"added": compact(extra.getsockname()[1])}))
+                    wire.message(b"\x02")
+                    self.assertEqual(wire.receive(), b"\x01")
+                    self.assertFalse(select.select([extra], [], [], 1.2)[0])
+                self.action("remove")
+
+    def test_peer_exchange_only_advertises_live_contacts_for_the_same_torrent(self):
+        from reference_pex import compact, decode, handshake
+        other = Fixture(single=True)
+        other_meta = other.write(self.data, "http://127.0.0.1:1/announce")
+        with self.server(), listen() as unrelated, listen() as local, listen() as recipient:
+            self.add(pex=True)
+            self.add(pex=True, metadata=str(other_meta))
+            self.transfer("seeding")
+            self.transfer("seeding", other.info_hash.hex())
+            with connect(self.peer) as a, connect(self.peer) as b, connect(self.peer) as c:
+                handshake(a, other, unrelated.getsockname()[1], outgoing=True)
+                handshake(b, self.f, local.getsockname()[1], outgoing=True)
+                w, _, _ = handshake(c, self.f, recipient.getsockname()[1], outgoing=True)
+                msg = w.receive()
+                self.assertEqual(msg[:2], bytes([20, 73]))
+                self.assertEqual(decode(msg[2:])[b"added"], compact(local.getsockname()[1]))
+                self.assertEqual(self.transfer(hash_=other.info_hash.hex())["pex_sent"], 0)
+
+    def test_disabled_pex_clears_unsent_contacts_and_session_rejects_private_pex(self):
+        from reference_pex import compact, handshake
+        with self.server(), listen() as source, listen() as hidden:
+            self.add(pex=True)
+            self.transfer("seeding")
+            with connect(self.peer) as sock:
+                w, _, _ = handshake(sock, self.f, source.getsockname()[1], outgoing=True)
+                w.message(b"\x14\0" + bencode({b"m": {b"ut_pex": 0}}))
+                w.message(b"\x14\x01" + bencode({b"added": compact(hidden.getsockname()[1])}))
+                w.message(b"\x02")
+                self.assertEqual(w.receive(), b"\x01")
+                self.assertFalse(select.select([hidden], [], [], 1.2)[0])
+                self.assertEqual(self.transfer()["pex_received"], 0)
+            self.action("remove")
+            info = {**self.f.info, b"private": 1}
+            self.meta.write_bytes(bencode({b"announce": b"http://127.0.0.1:1/announce", b"info": info}))
+            self.add(announce=True)
+        manifest = self.state / "session.json"
+        data = json.loads(manifest.read_bytes())
+        data["transfers"][0]["pex"] = True
+        manifest.write_text(json.dumps(data))
+        result = subprocess.run(self.args, capture_output=True, timeout=4)
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(result.stdout)
+
     def test_no_discovery_until_opted_in_and_verified(self):
         with tracker() as (url, records), self.server("--metrics"):
             self.f.write(self.data, url)

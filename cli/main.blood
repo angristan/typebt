@@ -1,6 +1,6 @@
 namespace typebt
 
-priv const USAGE: str = "Usage: typebt inspect META [--json]\n       typebt magnet URI|- --connect IP:PORT  (loopback; use - for private input)\n       typebt verify META ROOT [--checkpoint DIR [--trust-stat]] [--limit-pieces N] [--json]\n       typebt seed|download META ROOT [--listen IP:PORT] [--connect IP:PORT] [--announce] [--utp]\n       typebt status|metrics --state DIR [--viewer] [--json]\n       typebt add META ROOT --state DIR [--download] [--connect IP:PORT] [--announce]\n       typebt pause|resume|recheck|remove HASH --state DIR\n"
+priv const USAGE: str = "Usage: typebt inspect META [--json]\n       typebt magnet URI|- --connect IP:PORT  (loopback; use - for private input)\n       typebt verify META ROOT [--checkpoint DIR [--trust-stat]] [--limit-pieces N] [--json]\n       typebt seed|download META ROOT [--listen IP:PORT] [--connect IP:PORT] [--announce] [--pex] [--utp]\n       typebt status|metrics --state DIR [--viewer] [--json]\n       typebt add META ROOT --state DIR [--download] [--connect IP:PORT] [--announce] [--pex]\n       typebt pause|resume|recheck|remove HASH --state DIR\n"
 
 @derive(Copy)
 priv struct Usage {}

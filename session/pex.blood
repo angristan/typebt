@@ -1,0 +1,158 @@
+namespace session
+
+priv const PEX_ID: u8 = 1
+priv const PEX_PERIOD: u64 = 60 * SECOND
+priv const PEX_PEERS: u64 = PEER_LIMIT / 4
+priv const PEX_DIALS: u64 = 4
+
+// The connection owns both lists. A dropped connection immediately
+// invalidates all its hints, including those waiting for a dial slot.
+priv struct PeerExchange {
+    known: Vec<std.sys.SocketAddr> = []
+    queued: Option<torrent.PexDelta> = .None
+    candidates: Vec<std.sys.SocketAddr> = []
+    receive_after: u64 = 0
+    send_after: u64 = 0
+}
+
+priv fn exchanging(j: Job) -> bool { j.pex && !j.meta.private_torrent }
+
+// A hint is never itself advertised. Only a completed handshake in this
+// transfer can make that endpoint eligible for the outgoing list.
+priv fn pex_receive(mut x: PeerExchange, body: [u8], now: u64) -> bool fails { std.sys.IoError } {
+    if now < x.receive_after { return false }
+    let delta = torrent.parse_pex_payload(body, PEX_ID, x.receive_after == 0) catch { _ => fail protocol_error() }
+    // Leave room for ordinary network jitter without granting another
+    // initial-sized message on a method disable / enable cycle.
+    x.receive_after = now + PEX_PERIOD - 5 * SECOND
+    x.candidates.retain { a => !delta.dropped.contains(a) }
+    for item in delta.added {
+        let address = item.address
+        if !allowed_peer(address) { continue }
+        // Several addresses can refer to us or to existing connections.
+        // Keep a bounded shortlist and deduplicate only after checking
+        // live endpoints. Some clients put the receiver's own port first.
+        if x.candidates.len() >= PEER_LIMIT { break }
+        if !x.candidates.contains(address) { x.candidates.push(address) }
+    }
+    true
+}
+
+priv fn pex_endpoint(p: Peer) -> Option<std.sys.SocketAddr> {
+    if p.direction == .Outbound { return .Some(p.addr) }
+    // Incoming TCP source ports are normally ephemeral. Only the peer's
+    // BEP 10 listen port can turn the observed IP into a contact.
+    let port = p.data.ext.remote.listen_port ?? 0
+    if port == 0 { .None } else { .Some(p.addr.with_port(port)) }
+}
+
+priv fn pex_live(e: Engine, recipient: u64, job: u64) -> Vec<torrent.PexPeer> {
+    let output: Vec<torrent.PexPeer> = []
+    let exclude = pex_endpoint(e.peers[recipient])
+    for p in e.peers {
+        if p.job != .Some(job) || p.phase != .Ready || p.token == e.peers[recipient].token { continue }
+        let .Some(addr) = pex_endpoint(p) else { continue }
+        if !allowed_peer(addr) || addr == e.bind || exclude == .Some(addr) { continue }
+        let duplicate = for contact in output {
+            if contact.address == addr { break true }
+        } else { false }
+        if duplicate { continue }
+        let flags: u8 = 0
+        if p.data.ext.remote.upload_only == .Some(true) { flags = flags | torrent.PEX_SEED }
+        if p.stream is .Utp { .. } { flags = flags | torrent.PEX_UTP }
+        if p.direction == .Outbound { flags = flags | torrent.PEX_OUTGOING }
+        output.push(torrent.PexPeer { address: addr, flags: .Some(flags) })
+    }
+    output
+}
+
+// Build a delta against the last list actually put on this stream.
+// Reconnects between messages are elided. Defer excess changes until the
+// next permitted send; never grow the history past the session peer cap.
+priv fn pex_delta(x: PeerExchange, live: [torrent.PexPeer]) -> torrent.PexDelta {
+    let limit = if x.send_after == 0 { torrent.PEX_INITIAL_LIMIT } else { torrent.PEX_LIMIT }
+    let delta = torrent.PexDelta {}
+    for previous in x.known {
+        if delta.dropped.len() == limit { break }
+        let present = for contact in live {
+            if contact.address == previous { break true }
+        } else { false }
+        if !present { delta.dropped.push(previous) }
+    }
+    let remaining = x.known.len() - delta.dropped.len()
+    for contact in live {
+        if delta.added.len() == limit || remaining + delta.added.len() == PEER_LIMIT { break }
+        if !x.known.contains(contact.address) { delta.added.push(contact) }
+    }
+    delta
+}
+
+priv fn pex_start(mut c: ChannelState, live: [torrent.PexPeer], now: u64) fails { std.sys.IoError } {
+    let id = c.ext.remote.ut_pex ?? 0
+    if id == 0 || !c.tx.is_empty() || now < c.ext.pex.send_after { return }
+    let delta = pex_delta(c.ext.pex, live)
+    if delta.added.is_empty() && delta.dropped.is_empty() { return }
+    let payload = torrent.pex_payload(id, delta, c.ext.pex.send_after == 0) catch { _ => fail protocol_error() }
+    start_extension(mut c, .Pex, payload)?
+    c.ext.pex.queued = .Some(move delta)
+}
+
+priv fn pex_started(mut x: PeerExchange, now: u64) {
+    let item = std.mem.replace(mut x.queued, .None)
+    let .Some(delta) = move item else { return }
+    x.known.retain { a => !delta.dropped.contains(a) }
+    for contact in delta.added { x.known.push(contact.address) }
+    x.send_after = now + PEX_PERIOD
+}
+
+priv fn offer_contacts(mut e: Engine, i: u64, job: u64, now: u64) fails { std.sys.IoError } {
+    if !exchanging(e.jobs[job]) || (e.peers[i].data.ext.remote.ut_pex ?? 0) == 0 ||
+        !e.peers[i].data.tx.is_empty() || now < e.peers[i].data.ext.pex.send_after { return }
+    let live = pex_live(e, i, job)
+    pex_start(mut e.peers[i].data, live, now)?
+}
+
+priv fn pex_candidate(e: Engine, job: u64, addr: std.sys.SocketAddr) -> bool {
+    if !allowed_peer(addr) || addr == e.bind || e.jobs[job].target == .Some(addr) { return false }
+    if e.udp.is_some() && e.bind.family() != addr.family() { return false }
+    for p in e.peers {
+        if p.job == .Some(job) && (addr == p.addr || pex_endpoint(p) == .Some(addr)) { return false }
+    }
+    true
+}
+
+// Rotate sources and reserve most connection slots for trackers, manual
+// dials and inbound peers. Even a failed dial spends its maintenance turn.
+priv fn dial_contacts(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let count = e.peers.len()
+    let active: u64 = 0
+    for p in e.peers { if p.via_pex { active += 1 } }
+    let start = e.pex_cursor
+    let budget = PEX_DIALS
+    for offset in 0..count {
+        if active >= PEX_PEERS || e.peers.len() == PEER_LIMIT || budget == 0 { return }
+        let i = (start + offset) % count
+        let .Some(job) = e.peers[i].job else { continue }
+        if e.peers[i].phase != .Ready || !e.jobs[job].active() || !exchanging(e.jobs[job]) ||
+            (e.peers[i].data.ext.remote.ut_pex ?? 0) == 0 { continue }
+        let hints = e.peers[i].data.ext.pex.candidates
+        if hints.is_empty() { continue }
+        let choice = for addr in hints {
+            if pex_candidate(e, job, addr) { break Option.Some(addr) }
+        } else { .None }
+        // Only one candidate per source message may trigger a dial.
+        // In particular, a list of ports for the same IP buys no more
+        // attempts than a single contact. Discard all others in this turn.
+        e.peers[i].data.ext.pex.candidates.clear()
+        let .Some(addr) = choice else { continue }
+        let before = e.peers.len()
+        e.pex_cursor = i + 1
+        e.jobs[job].pex_dials += 1
+        budget -= 1
+        if (try dial(mut e, job, addr, now)).is_err() { e.dropped += 1 }
+        if e.peers.len() > before {
+            e.peers[before].via_pex = true
+            active += 1
+        }
+    }
+}

@@ -1,0 +1,103 @@
+namespace session
+
+priv fn example_pex(port: u16) -> torrent.PexPeer {
+    torrent.PexPeer { address: std.sys.SocketAddr.localhost(port), flags: .Some(torrent.PEX_OUTGOING) }
+}
+
+test "PEX sends deltas no more than once per minute measured from the first accepted byte" {
+    let c = ChannelState { rates: Rates { sampled: 1 } }
+    let a = example_pex(4011)
+    let b = example_pex(4012)
+    let live: Vec<torrent.PexPeer> = [a, b]
+    apply_extension(mut c, torrent.ExtensionHandshake { ut_pex: .Some(72) })?
+    pex_start(mut c, live, 1)?
+    assert !extension_progress(mut c.ext, 0, 3 * SECOND)
+    assert c.ext.pex.known.is_empty() && c.ext.pex.send_after == 0
+    apply_extension(mut c, torrent.ExtensionHandshake { ut_pex: .Some(81) })?
+    let initial = torrent.parse_pex_payload(c.tx.view_range(5, c.tx.len()), 81, true)?
+    assert initial.added == live && initial.dropped.is_empty()
+    assert extension_progress(mut c.ext, 1, 4 * SECOND)
+    assert !extension_progress(mut c.ext, 12, 5 * SECOND)
+    c.tx.clear()
+    assert c.ext.pex.known.len() == 2
+    pex_start(mut c, [a], 64 * SECOND - 1)?
+    assert c.tx.is_empty()
+    pex_start(mut c, live, 64 * SECOND)?
+    assert c.tx.is_empty()
+    pex_start(mut c, [a], 65 * SECOND)?
+    let removed = torrent.parse_pex_payload(c.tx.view_range(5, c.tx.len()), 81, false)?
+    assert removed.dropped.len() == 1 && removed.dropped[0] == b.address && removed.added.is_empty()
+    assert extension_progress(mut c.ext, 1, 65 * SECOND)
+    assert c.ext.pex.known.len() == 1 && c.ext.pex.known[0] == a.address
+}
+
+test "PEX disable cancels pending contacts without inventing delivered history" {
+    let c = ChannelState { rates: Rates { sampled: 1 } }
+    let a = example_pex(4011)
+    apply_extension(mut c, torrent.ExtensionHandshake { ut_pex: .Some(20) })?
+    pex_start(mut c, [a], 12)?
+    c.ext.pex.candidates.push(a.address)
+    c.tx.push_bytes(wire.encode(.Unchoke))
+    apply_extension(mut c, torrent.ExtensionHandshake { ut_pex: .Some(0), ut_metadata: .Some(20) })?
+    assert c.ext.pex.queued.is_none() && c.ext.pex.candidates.is_empty()
+    assert c.ext.pex.known.is_empty() && c.ext.pex.send_after == 0
+    assert std.bytes.eq(c.tx, wire.encode(.Unchoke))
+    c.tx.clear()
+    pex_start(mut c, [a], 34)?
+    assert c.tx.is_empty()
+}
+
+test "PEX high churn converges with bounded batches and no duplicate adds" {
+    let x = PeerExchange {}
+    let live: Vec<torrent.PexPeer> = []
+    for i in 0..(PEER_LIMIT - 1) {
+        x.known.push(std.sys.SocketAddr.localhost((4001 + i).to_u16()))
+        live.push(example_pex((5001 + i).to_u16()))
+    }
+    x.send_after = 1
+    for i in 0..2 {
+        let d = pex_delta(x, live)
+        let expected = if i == 0 { 50 } else { PEER_LIMIT - 51 }
+        assert d.added.len() == expected && d.dropped.len() == expected
+        assert (try torrent.pex_payload(88, d, false)).is_ok()
+        x.queued = .Some(move d)
+        pex_started(mut x, i * PEX_PERIOD + 1)
+        assert x.known.len() == PEER_LIMIT - 1
+    }
+    let settled = pex_delta(x, live)
+    assert settled.added.is_empty() && settled.dropped.is_empty()
+}
+
+test "PEX filters out of policy addresses, floods and dropped candidates" {
+    let x = PeerExchange {}
+    let a = example_pex(3232)
+    let b = example_pex(3233)
+    let bad = torrent.PexPeer { address: std.sys.SocketAddr.parse("192.0.2.1:61000")? }
+    let v6 = torrent.PexPeer { address: std.sys.SocketAddr.localhost_v6(42) }
+    let bytes = torrent.pex_payload(PEX_ID, torrent.PexDelta { added: [bad, a, b, v6] }, true)?
+    assert pex_receive(mut x, bytes, 1)?
+    assert x.candidates.len() == 3 && x.candidates.contains(a.address) && x.candidates.contains(v6.address)
+    let drop = torrent.pex_payload(PEX_ID, torrent.PexDelta { dropped: [a.address] }, false)?
+    assert !pex_receive(mut x, drop, SECOND)?
+    assert x.candidates.len() == 3
+    assert pex_receive(mut x, drop, PEX_PERIOD)?
+    assert x.candidates.len() == 2 && !x.candidates.contains(a.address)
+}
+
+test "private jobs cannot offer or consume peer exchange even with inconsistent options" {
+    let src = "d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:xxxxxxxxxxxxxxxxxxxx7:privatei1eee"
+    let job = Job {
+        id: "local", generation: 1, cost: 0, root: "/", meta: torrent.inspect(src)?,
+        mode: .Seed, state: .Seeding, peer_id: [0; 20], rates: Rates { sampled: 1 },
+        tracking: true, authorized: true, pex: true, metadata_path: "m"
+    }
+    let c = ChannelState { rates: Rates { sampled: 1 } }
+    assert (peer_hello(job, job.meta.info_hash).view_of()[25] & 16) == 0
+    negotiate(mut c, job, 16)?
+    assert !c.ext.enabled && c.tx.is_empty()
+    c.ext.enabled = true
+    c.ext.remote.ut_pex = .Some(7)
+    let bytes = torrent.pex_payload(PEX_ID, torrent.PexDelta { added: [example_pex(11)] }, true)?
+    assert on_extension(mut c, mut job, bytes, 1)?
+    assert c.ext.pex.candidates.is_empty() && job.pex_received == 0
+}

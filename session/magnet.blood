@@ -184,7 +184,8 @@ priv fn magnet_next(fd: std.os.Fd, mut poll: std.sys.Poller, mut rx: std.bytes.B
             if phase == .Layers {
                 // Metadata is complete. A disable is now a valid mapping
                 // update, and other fields cannot change the pinned size.
-                if update.ut_metadata is .Some(id) { w.remote = id }
+                w.mapping.apply(update) catch { _ => fail magnet_error("conflicting peer extension IDs") }
+                w.remote = w.mapping.ut_metadata ?? 0
                 magnet_extra(mut budget)?
                 continue
             }

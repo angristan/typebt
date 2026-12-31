@@ -79,6 +79,10 @@ pub struct Job {
     priv checking: Option<Box<storage.Check>> = .None
     priv peer_id: [u8; 20]
     priv bitfield: Vec<u8> = []
+    pub pex: bool = false
+    pub pex_sent: u64 = 0
+    pub pex_received: u64 = 0
+    pub pex_dials: u64 = 0
     pub tracking: bool = false
     priv next_announce: u64 = 0
     priv tracker_attempts: u64 = 0

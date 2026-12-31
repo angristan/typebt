@@ -458,7 +458,10 @@ class MagnetV2(unittest.TestCase):
                         self.assertEqual(sent[28:48], hashlib.sha256(info).digest()[:20])
                         peer.sendall(sent[:48] + PEER)
                         local = int(re.search(rb"11:ut_metadatai(\d+)e", message(peer))[1])
-                        peer.sendall(hello(21, len(info)))
+                        if fault == "collision":
+                            peer.sendall(ext(0, b"d1:md11:ut_metadatai21e6:ut_pexi72ee13:metadata_sizei%dee" % len(info)))
+                        else:
+                            peer.sendall(hello(21, len(info)))
                         self.assertEqual(message(peer), b"\x14\x15d8:msg_typei0e5:piecei0ee")
                         peer.sendall(data(local, info, 0))
                         if fault in ("hash", "private", "wrong-v1", "not-hybrid"):
@@ -472,7 +475,8 @@ class MagnetV2(unittest.TestCase):
                                 answer = answer[:51] + bytes([answer[51] ^ 1]) + answer[52:]
                             if fault == "unmatched":
                                 answer = answer[:2] + bytes([answer[2] ^ 1]) + answer[3:]
-                            peer.sendall(bytes(4) + frame(b"\x05\xe0") + frame(answer))
+                            extra = ext(0, b"d1:md11:ut_metadatai72eee") if fault == "collision" else b""
+                            peer.sendall(bytes(4) + frame(b"\x05\xe0") + extra + frame(answer))
                         out, err = proc.communicate(timeout=5)
                         if fault:
                             self.assertNotEqual(proc.returncode, 0)
@@ -486,7 +490,7 @@ class MagnetV2(unittest.TestCase):
                         proc.wait()
 
     def test_hash_identity_and_proof_before_use(self):
-        for fault in (None, "hash", "private", "wrong-v1", "not-hybrid", "proof", "unmatched", "reject"):
+        for fault in (None, "hash", "private", "wrong-v1", "not-hybrid", "proof", "unmatched", "reject", "collision"):
             with self.subTest(fault=fault):
                 self.trial(fault)
 

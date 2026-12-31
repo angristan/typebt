@@ -104,6 +104,9 @@ priv struct Totals {
     hashes_failed: u64 = 0
     announces: u64 = 0
     tracker_errors: u64 = 0
+    pex_received: u64 = 0
+    pex_sent: u64 = 0
+    pex_dials: u64 = 0
 }
 
 priv fn tally(mut t: Totals, j: Job) {
@@ -119,6 +122,9 @@ priv fn tally(mut t: Totals, j: Job) {
     t.hashes_failed += j.hash_failures
     t.announces += j.tracker_success
     t.tracker_errors += j.tracker_failure
+    t.pex_received += j.pex_received
+    t.pex_sent += j.pex_sent
+    t.pex_dials += j.pex_dials
 }
 
 priv fn metric(mut out: std.bytes.Bytes, name: str, kind: str, help: str, value: u64) {
@@ -202,6 +208,9 @@ pub fn Engine.metrics(e: Engine) -> std.bytes.Bytes {
     metric(mut out, "corrupt_pieces_total", "counter", "Received pieces rejected by verification.", totals.hashes_failed)
     metric(mut out, "metadata_read_bytes_total", "counter", "Metainfo bytes read for authenticated hash pages and metadata exchange.", totals.metadata_read)
     metric(mut out, "metadata_budget_used_bytes", "gauge", "Estimated retained metadata charged to the session.", e.metadata_bytes)
+    metric(mut out, "pex_received_total", "counter", "Peer exchange messages accepted after negotiation and rate limiting.", totals.pex_received)
+    metric(mut out, "pex_sent_total", "counter", "Peer exchange updates started on a local transport.", totals.pex_sent)
+    metric(mut out, "pex_dials_total", "counter", "Connection attempts using peer exchange contacts.", totals.pex_dials)
     metric(mut out, "tracker_timeouts_total", "counter", "Tracker exchanges exceeding their deadline.", e.tracker_timeouts)
     metric(mut out, "tracker_success_total", "counter", "Successful tracker exchanges.", totals.announces)
     metric(mut out, "tracker_failures_total", "counter", "Failed or blocked tracker exchanges.", totals.tracker_errors)

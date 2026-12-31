@@ -2,6 +2,8 @@ namespace session
 
 priv struct Extensions {
     enabled: bool = false
+    listen_port: Option<u16> = .None
+    pex: PeerExchange = PeerExchange {}
     remote: torrent.ExtensionHandshake = torrent.ExtensionHandshake {}
     unsent: PendingExtension = .None
     queue: Vec<u64> = []
@@ -9,7 +11,7 @@ priv struct Extensions {
 }
 
 @derive(Copy, Eq)
-priv enum PendingExtension { None, Metadata }
+priv enum PendingExtension { None, Metadata, Pex }
 
 // Variable extension IDs apply to the next frame that has not started
 // transmission. These frames always start at tx[0]; a later control frame
@@ -23,7 +25,12 @@ priv fn start_extension(mut c: ChannelState, kind: PendingExtension, payload: [u
 priv fn apply_extension(mut c: ChannelState, delta: torrent.ExtensionHandshake) fails { std.sys.IoError } {
     c.ext.remote.apply(delta) catch { _ => fail protocol_error() }
     if c.ext.remote.ut_metadata == .Some(0) { c.ext.queue.clear() }
+    if delta.ut_pex == .Some(0) {
+        c.ext.pex.candidates.clear()
+        c.ext.pex.queued = .None
+    }
     let id = match c.ext.unsent {
+        .Pex => c.ext.remote.ut_pex ?? 0
         .None => return
         .Metadata => c.ext.remote.ut_metadata ?? 0
     }
@@ -36,12 +43,16 @@ priv fn apply_extension(mut c: ChannelState, delta: torrent.ExtensionHandshake) 
     }
 }
 
-priv fn extension_progress(mut e: Extensions, count: u64) {
-    if count > 0 { e.unsent = .None }
+priv fn extension_progress(mut e: Extensions, count: u64, now: u64) -> bool {
+    if count == 0 { return false }
+    let pex = e.unsent == .Pex
+    if pex { pex_started(mut e.pex, now) }
+    e.unsent = .None
+    pex
 }
 
 priv fn can_share(j: Job) -> bool {
-    j.state == .Seeding && !j.metadata_path.is_empty() && j.meta.metadata_block(0).is_some()
+    j.active() && !j.meta.private_torrent && !j.metadata_path.is_empty() && j.meta.metadata_block(0).is_some()
 }
 
 priv fn peer_hello(j: Job, key: [u8; 20]) -> std.bytes.Bytes {
@@ -51,7 +62,7 @@ priv fn peer_hello(j: Job, key: [u8; 20]) -> std.bytes.Bytes {
     if j.meta.format == .Hybrid && key == j.meta.info_hash {
         flags[0] = flags[0] | 16
     }
-    if can_share(j) {
+    if can_share(j) || exchanging(j) {
         let extensions = tx.slice_mut(25, 26)
         extensions[0] = 16
     }
@@ -59,10 +70,16 @@ priv fn peer_hello(j: Job, key: [u8; 20]) -> std.bytes.Bytes {
 }
 
 priv fn negotiate(mut c: ChannelState, j: Job, reserved: u8) fails { std.sys.IoError } {
-    if (reserved & 16) == 0 || !can_share(j) { return }
-    let local = torrent.ExtensionHandshake {
-        ut_metadata: .Some(MAGNET_ID), metadata_size: .Some(j.meta.info_end - j.meta.info_start),
-        reqq: .Some(32)
+    if (reserved & 16) == 0 || (!can_share(j) && !exchanging(j)) { return }
+    let local = torrent.ExtensionHandshake { reqq: .Some(32) }
+    if can_share(j) {
+        local.ut_metadata = .Some(MAGNET_ID)
+        local.metadata_size = .Some(j.meta.info_end - j.meta.info_start)
+    }
+    if exchanging(j) {
+        local.ut_pex = .Some(PEX_ID)
+        local.listen_port = c.ext.listen_port
+        local.upload_only = .Some(j.state == .Seeding)
     }
     let payload = torrent.extension_handshake(local) catch { _ => fail protocol_error() }
     extension_frame(mut c.tx, payload)
@@ -71,12 +88,18 @@ priv fn negotiate(mut c: ChannelState, j: Job, reserved: u8) fails { std.sys.IoE
 
 // BEP 10 updates are deltas. A disabled method drops unsent requests, and
 // a changed mapping applies to future replies, including those in the queue.
-priv fn on_extension(mut c: ChannelState, j: Job, body: [u8]) -> bool fails { std.sys.IoError } {
+priv fn on_extension(mut c: ChannelState, mut j: Job, body: [u8], now: u64) -> bool fails { std.sys.IoError } {
     if !c.ext.enabled { return true }
     if body.is_empty() { fail protocol_error() }
     if body[0] == 0 {
         let hello = torrent.parse_extension_handshake(body) catch { _ => fail protocol_error() }
         apply_extension(mut c, hello)?
+        return true
+    }
+    if body[0] == PEX_ID {
+        if exchanging(j) && (c.ext.remote.ut_pex ?? 0) != 0 && pex_receive(mut c.ext.pex, body, now)? {
+            j.pex_received += 1
+        }
         return true
     }
     if body[0] != MAGNET_ID { return true }

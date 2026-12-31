@@ -3,6 +3,7 @@ namespace typebt
 priv struct Options {
     listen_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(0)
     announce: bool = false
+    pex: bool = false
     protocol: session.PeerProtocol = .Tcp
     target: Option<std.sys.SocketAddr> = .None
 }
@@ -13,6 +14,7 @@ priv fn net_options(args: [str]) -> Options fails { Usage, std.sys.IoError } {
     while i < args.len() {
         match args[i] {
             "--announce" => opts.announce = true
+            "--pex" => opts.pex = true
             "--utp" => opts.protocol = .Utp
             "--listen" if i + 1 < args.len() => {
                 i += 1
@@ -38,12 +40,14 @@ priv fn transfer(args: [str]) -> u8
     if args.len() < 3 { fail Usage {} }
     let opts = net_options(args)?
     let meta = load(args[1])?
+    if meta.private_torrent && opts.pex { fail std.sys.io(.Denied, "peer exchange is disabled for private torrents") }
     if meta.private_torrent && !opts.announce { fail std.sys.io(.Denied, "private torrent requires tracker discovery") }
     if opts.announce && meta.tracker_count() == 0 { fail std.sys.io(.Invalid, "no trackers listed") }
     let mode = if args[0] == "download" { session.Mode.Download } else { session.Mode.Seed }
     let job = session.Job.new(move meta, args[2], mode, opts.target)?
     job.source(args[1])
     job.tracking = opts.announce
+    job.pex = opts.pex
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer {
         signals.close() catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("typebt: signal cleanup failed") }

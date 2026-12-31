@@ -56,7 +56,8 @@ function validFiles(files){
 function transfer(t){
   if(!/^[a-f0-9]+$/i.test(t.id)||typeof t.id!=='string'||!states.has(t.state)||
     !['name','reason','tracker_status'].every(k=>typeof t[k]==='string')||
-    typeof t.private_torrent!=='boolean'||
+    typeof t.private_torrent!=='boolean'||(t.pex!==undefined&&typeof t.pex!=='boolean')||
+    (t.pex&&(t.private_torrent||!integers(t,['pex_received','pex_sent','pex_dials'])))||
     !integers(t,['size','verified_bytes','verified_pieces','pieces','uploaded','downloaded',
       'up_rate','down_rate','peers','interested','pending','read_bytes','cache_hits',
       'cache_misses','listen_port','tracker_count','file_count','piece_length','requests','canceled',

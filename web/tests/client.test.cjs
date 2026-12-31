@@ -83,7 +83,8 @@ test('TypeBT local lab',async t=>{
     await $('#auth button.primary').click();
     await p.getByText('No transfers yet').waitFor();
     await $('#add').click();
-    const body={metadata:'/tmp/test.torrent',root:'/tmp/data',connect:'127.0.0.1:42',mode:'download',announce:false};
+    const body={metadata:'/tmp/test.torrent',root:'/tmp/data',connect:'127.0.0.1:42',mode:'download',announce:false,pex:false};
+    assert.equal(await $('[name=pex]').isChecked(),false);
     assert.equal(await $('[name=announce]').isChecked(),false);
     for(const field of ['metadata','root','connect'])await $(`[name=${field}]`).fill(body[field]);
     await $('select').selectOption(body.mode);
@@ -210,9 +211,18 @@ test('TypeBT local lab',async t=>{
     await $('[name=root]').fill('/tmp/root');
     await $('[name=connect]').fill('[::1]:65001');
     await $('[name=announce]').check();
+    await $('[name=pex]').check();
+    if(process.env.REVIEW)await $('#dialog').screenshot({path:'build/web-review/add.png'});
     await $('#import .primary').click();
     await $('#notice').waitFor();
     assert.equal(api.writes[0][1].announce,true);
+    assert.equal(api.writes[0][1].pex,true);
+    Object.assign(api.items[0],{private_torrent:false,pex:true,pex_received:4,pex_sent:3,pex_dials:2});
+    await $('#tab2').click();
+    await p.getByText('Peer exchange · On').waitFor();
+    assert.match(await $('.tracker').innerText(),/4 updates received · 3 sent/);
+    assert.match(await $('.tracker').innerText(),/2 connection attempts/);
+    if(process.env.REVIEW)await $('#inspector').screenshot({path:'build/web-review/pex.png'});
     assert.equal(api.writes[0][1].connect,'[::1]:65001');
     await $('#session').click();
     await $('#auth input').fill(viewer);

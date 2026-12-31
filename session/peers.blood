@@ -17,6 +17,7 @@ priv linear struct Peer {
     token: u64
     addr: std.sys.SocketAddr
     direction: Direction
+    via_pex: bool = false
     phase: Phase
     job: Option<u64>
     rx: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -103,7 +104,7 @@ priv fn accept_message(mut channel: ChannelState, mut job: Job, body: [u8], mut 
     let id = body[0]
     // Some peers negotiate BEP 10 before reporting availability, including
     // magnet peers that do not yet know the number of pieces.
-    if id == 20 { return on_extension(mut channel, job, body[1..])? }
+    if id == 20 { return on_extension(mut channel, mut job, body[1..], now)? }
     if id == 21 { return proof_request(mut channel, job, body)? }
     if channel.fast && !channel.seen_message && id != 5 && id != 14 && id != 15 {
         fail protocol_error()
@@ -229,14 +230,14 @@ priv fn credit(mut c: ChannelState, mut j: Job, n: u64) {
     j.rates.uploaded += n
 }
 
-priv fn flush(mut link: PeerStream, mut c: ChannelState, mut j: Job) -> u64
+priv fn flush(mut link: PeerStream, mut c: ChannelState, mut j: Job, now: u64) -> u64
     needs { std.sys.Net } fails { std.sys.IoError } {
     if c.sent == c.tx.len() { return 0 }
     let n = stream_write(mut link, c.tx, c.sent)?
     let start = std.num.max(c.sent, c.payload_start)
     let end = std.num.min(c.sent + n, c.payload_end)
     if end > start { credit(mut c, mut j, end - start) }
-    extension_progress(mut c.ext, n)
+    if extension_progress(mut c.ext, n, now) { j.pex_sent += 1 }
     c.sent += n
     if c.sent == c.tx.len() {
         c.tx.clear()
@@ -272,17 +273,17 @@ priv fn send_ready(mut p: Peer, mut job: Job, mut pool: Pool, now: u64)
         if flush_requests(mut p.stream, mut p.data.fetch)? > 0 { p.last_tx = now }
         if !p.data.fetch.tx.is_empty() { return }
     }
-    if flush(mut p.stream, mut p.data, mut job)? > 0 { p.last_tx = now }
+    if flush(mut p.stream, mut p.data, mut job, now)? > 0 { p.last_tx = now }
     if !p.data.tx.is_empty() { return }
     if flush_requests(mut p.stream, mut p.data.fetch)? > 0 { p.last_tx = now }
     if !p.data.fetch.tx.is_empty() { return }
     if !p.data.ext.queue.is_empty() {
         share_block(mut p.data, mut job)?
-        if flush(mut p.stream, mut p.data, mut job)? > 0 { p.last_tx = now }
+        if flush(mut p.stream, mut p.data, mut job, now)? > 0 { p.last_tx = now }
     }
     if p.data.tx.is_empty() && !p.data.proofs.is_empty() {
         serve_proof(mut p.data, mut job, mut pool)?
-        if flush(mut p.stream, mut p.data, mut job)? > 0 { p.last_tx = now }
+        if flush(mut p.stream, mut p.data, mut job, now)? > 0 { p.last_tx = now }
     }
     for _ in 0..WRITE_QUANTUM {
         if p.data.tx.len() != 0 || job.state != .Seeding { return }

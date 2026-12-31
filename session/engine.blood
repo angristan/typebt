@@ -15,6 +15,7 @@ pub linear struct Engine {
     priv next_tracker: u64 = 0
     priv tracker_cursor: u64 = 0
     priv pick_cursor: u64 = 0
+    priv pex_cursor: u64 = 0
     priv tracker_timeouts: u64 = 0
     priv shutting_down: bool = false
     priv events: Vec<std.sys.PollEvent> = []
@@ -84,6 +85,7 @@ priv fn index_job(mut ids: std.SecureMap<str, u64>, m: torrent.Meta, index: u64)
 }
 
 pub fn Engine.can_add(engine: Engine, j: Job) -> bool {
+    if j.pex && j.meta.private_torrent { return false }
     if engine.udp.is_some() && j.target is .Some(target) && target.family() != engine.bind.family() { return false }
     engine.jobs.len() < JOB_LIMIT && engine.next_generation <= std.u32.MAX.to_u64() &&
         j.cost <= METADATA_LIMIT - engine.metadata_bytes && available_id(engine, j.meta)
@@ -117,6 +119,7 @@ priv fn add_peer(mut e: Engine, move stream: PeerStream, addr: std.sys.SocketAdd
     let direction = if job.is_some() { Direction.Outbound } else { Direction.Inbound }
     let writing = direction == .Outbound
     let data = ChannelState { token, rates: Rates { sampled: now } }
+    if e.bind.family() == addr.family() { data.ext.listen_port = .Some(e.bind.port()) }
     if job is .Some(i) { data.tx = peer_hello(e.jobs[i], e.jobs[i].meta.info_hash) }
     e.peers.push_linear(Peer {
         stream: move stream, addr, token, direction, job, phase, data: move data, writing,
@@ -221,6 +224,10 @@ priv fn maintain(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll, std
                 release_fetch(mut e.peers[i].data.fetch, mut e.jobs[job], mut e.pool)
             }
             request_more(mut e.peers[i].data, e.jobs[job], now)
+            if (try offer_contacts(mut e, i, job, now)).is_err() {
+                disconnect(mut e, i)
+                continue
+            }
             if (try update_interest(mut e.poll, mut e.peers[i])).is_err() {
                 disconnect(mut e, i)
                 continue
@@ -241,6 +248,7 @@ priv fn maintain(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll, std
             e.jobs[index].retry_seconds = std.num.min(60, e.jobs[index].retry_seconds * 2)
         }
     }
+    dial_contacts(mut e, now)
 }
 
 priv fn dispatch(mut e: Engine, event: std.sys.PollEvent, now: u64)

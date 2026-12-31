@@ -190,7 +190,8 @@ function add(){
       <label>Mode<select name="mode"><option value="seed">Seed existing files</option><option value="download">Download to disk</option></select></label>
       <label>Local peer (optional)<input name="connect" placeholder="127.0.0.1:PORT or [::1]:PORT" spellcheck="false"></label>
       <label class="announce"><input name="announce" type="checkbox">Announce to loopback trackers</label>
-      <p class="hint">For private torrents, enable tracker discovery and leave the peer blank.</p>
+      <label class="announce"><input name="pex" type="checkbox">Exchange peers with connected clients</label>
+      <p class="hint">Private torrents require trackers only. Leave the local peer blank and peer exchange off.</p>
       <p role="alert"></p>
       <div class="modal-end"><button type="button" class="control" data-close>Cancel</button><button class="primary" data-write>Add torrent</button></div>
     </form>`);
@@ -199,6 +200,7 @@ function add(){
     e.preventDefault();
     const body=Object.fromEntries(new FormData(e.target));
     body.announce=e.target.elements.announce.checked;
+    body.pex=e.target.elements.pex.checked;
     const port=/^(?:127\.0\.0\.1|\[::1\]):([1-9]\d{0,4})$/.exec(body.connect);
     if(body.connect&&(!port||Number(port[1])>65535)){
       $('#import [role=alert]').textContent='Use 127.0.0.1 or [::1] and a port from 1 to 65535.';

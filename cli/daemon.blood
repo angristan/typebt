@@ -39,6 +39,7 @@ priv fn command(args: [str]) -> Command needs { std.sys.Fs } fails { Usage, std.
             }
             "--download" if add => opts.mode = "download"
             "--announce" if add => opts.announce = true
+            "--pex" if add => opts.pex = true
             "--connect" if add && i + 1 < args.len() && opts.connect.is_empty() => {
                 i += 1
                 opts.connect = args[i].clone()

@@ -24,7 +24,7 @@ test "an extension frame that started transmission always keeps its original ID"
         start_extension(mut c, .Metadata, b"\x09data")?
         let original = c.tx.clone()
         c.sent = sent
-        extension_progress(mut c.ext, sent)
+        assert !extension_progress(mut c.ext, sent, 15)
         apply_extension(mut c, torrent.ExtensionHandshake { ut_metadata: .Some(0) })?
         assert c.sent == sent && std.bytes.eq(c.tx, original)
     }

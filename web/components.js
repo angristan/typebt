@@ -217,7 +217,10 @@ function peersBody(t){
       <br>↑ ${rate(p.up_rate)} · ${bytes(p.uploaded)} uploaded</div>`).join('')}</div>`;
 }
 function trackersBody(t){
-  return `<div class="tracker"><div><h3>Tracker status</h3><p>${esc(t.tracker_status)||'No status reported.'}</p></div>
+  const pex=t.pex===undefined?'Not reported':t.pex?'On':'Off';
+  return `<div class="tracker"><div><h3>Tracker status</h3><p>${esc(t.tracker_status)||'No status reported.'}</p>
+    <h3 class="pex-heading">Peer exchange · ${pex}</h3>
+    ${t.pex?`<p>${count(t.pex_received)} updates received · ${count(t.pex_sent)} sent<br>${count(t.pex_dials)} connection attempts</p>`:''}</div>
     <dl><dt>Trackers</dt><dd>${t.tracker_count}</dd><dt>Private torrent</dt><dd>${t.private_torrent?'Yes':'No'}</dd>
     <dt>Successes / failures</dt><dd>${count(t.tracker_success)} / ${count(t.tracker_failure)}</dd><dt>Listen port</dt><dd>${t.listen_port||'—'}</dd><dt>Connected peers</dt><dd>${t.peers}</dd></dl></div>`;
 }

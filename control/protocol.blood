@@ -7,6 +7,7 @@ pub struct Import {
     pub mode: str
     pub connect: str = ""
     pub announce: bool = false
+    pub pex: bool = false
 }
 
 pub fn hex(s: str, length: u64) -> bool {

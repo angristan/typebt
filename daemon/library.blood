@@ -16,8 +16,8 @@ priv fn import_transfer(mut lib: Library, mut e: session.Engine, body: [u8]) -> 
     if !source_ok(lib, args.root, meta) { return problem(400, "The data path conflicts with daemon state.") }
     let dir = storage.open_root(args.root) catch { std.sys.IoError { .. } => return problem(400, "The data directory is unavailable.") }
     defer dir.close_quiet()
-    if meta.private_torrent && (!args.announce || addr.is_some()) {
-        return problem(400, "Private transfers require tracker discovery with no manual peer.")
+    if meta.private_torrent && (!args.announce || addr.is_some() || args.pex) {
+        return problem(400, "Private transfers require tracker discovery only. Clear the peer and disable peer exchange.")
     }
     if args.announce && meta.tracker_count() == 0 { return problem(400, "No trackers are listed.") }
     if kind == .Download && (std.sys.Fs.exists(std.path.join(args.root, meta.name)) ?? true) {
@@ -30,11 +30,12 @@ priv fn import_transfer(mut lib: Library, mut e: session.Engine, body: [u8]) -> 
     job.saved_copy("${lib.state}/$digest.torrent")
     if !e.can_add(job) { return problem(409, "Session metadata budget reached.") }
     job.tracking = args.announce
+    job.pex = args.pex
     if args.announce { job.tracker_status = "Waiting for verification" }
     durable("${lib.state}/$digest.torrent", bytes) catch { std.sys.IoError { .. } => return problem(503, "Cannot save metadata.") }
     lib.manifest.transfers.push(Entry {
         id: move id, digest: move digest, root: args.root, mode: args.mode, connect: args.connect,
-        announce: args.announce, paused: false, publishing: false
+        announce: args.announce, pex: args.pex, paused: false, publishing: false
     })
     save(mut lib) catch {
         std.sys.IoError { .. } => {

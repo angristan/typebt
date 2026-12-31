@@ -31,6 +31,10 @@ priv fn row(mut out: std.bytes.Bytes, j: session.Job, a: session.Activity, port:
     out.push_str(",\"private_torrent\":${j.meta.private_torrent},\"tracker_count\":${j.meta.tracker_count()}")
     out.push_str(",\"tracker_success\":${j.tracker_success},\"tracker_failure\":${j.tracker_failure},\"tracker_status\":")
     std.json.push_str(mut out, j.tracker_status)
+    out.push_str(",\"pex\":${j.pex}")
+    if j.pex {
+        out.push_str(",\"pex_received\":${j.pex_received},\"pex_sent\":${j.pex_sent},\"pex_dials\":${j.pex_dials}")
+    }
     out.push_str(",\"peer_list\":")
     out.push_str(std.json.encode(a.peers))
     out.push_byte(',')

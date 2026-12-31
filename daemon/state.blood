@@ -11,6 +11,7 @@ priv struct Entry {
     mode: str
     connect: str
     announce: bool
+    pex: bool = false
     paused: bool
     publishing: bool
 }
@@ -156,7 +157,7 @@ priv fn restore(mut lib: Library, mut e: session.Engine)
         if std.enc.hex_str(std.crypto.sha256(bytes)) != entry.digest { fail std.sys.io(.Invalid, invalid) }
         let meta = torrent.inspect(bytes) catch { _ => fail std.sys.io(.Invalid, invalid) }
         if !source_ok(lib, entry.root, meta) || meta.id() != entry.id ||
-            (meta.private_torrent && !entry.announce) { fail std.sys.io(.Invalid, invalid) }
+            (meta.private_torrent && (!entry.announce || entry.pex)) { fail std.sys.io(.Invalid, invalid) }
         let kind = mode(entry.mode)?
         // A crash between exclusive rename and the second manifest commit
         // leaves 'publishing' set. A visible result must pass a full seed check.
@@ -168,6 +169,7 @@ priv fn restore(mut lib: Library, mut e: session.Engine)
         job.saved_copy("${lib.state}/${entry.digest}.torrent")
         if entry.paused { job.state = .Paused }
         job.tracking = entry.announce
+        job.pex = entry.pex
         if entry.announce { job.tracker_status = "Waiting for verification" }
         e.add(move job)?
     }
