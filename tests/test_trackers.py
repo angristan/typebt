@@ -133,6 +133,29 @@ class TierTests(control.DaemonHarness):
             with exchange(backup, self.hash, b"stopped") as (sock, _):
                 reply(sock)
 
+    def test_resume_queued_behind_a_stop_restarts_on_both_outcomes(self):
+        with listen() as listener, self.server():
+            self.metadata([[url(listener, "announce")]])
+            self.add(announce=True)
+            with exchange(listener, self.hash) as (sock, _):
+                reply(sock, interval=3600)
+            control.until(lambda: self.transfer()["tracker_success"] == 1)
+            for outcome in (200, 503):
+                self.action("pause")
+                with exchange(listener, self.hash, b"stopped") as (old, _):
+                    self.action("resume")
+                    self.transfer("seeding")
+                    self.assertFalse(select.select([listener], [], [], 0.1)[0])
+                    reply(old, outcome)
+                with exchange(listener, self.hash) as (fresh, _):
+                    reply(fresh, interval=3600)
+                control.until(lambda: self.transfer()["tracker_status"].startswith("Announced"))
+            row = self.transfer()
+            self.assertEqual((row["tracker_success"], row["tracker_failure"]), (4, 1))
+            self.action("pause")
+            with exchange(listener, self.hash, b"stopped") as (sock, _):
+                reply(sock)
+
     def test_delayed_stop_is_not_credited_to_a_readded_hash(self):
         with listen() as server, self.server("--metrics"):
             self.metadata([[url(server, "announce")]])

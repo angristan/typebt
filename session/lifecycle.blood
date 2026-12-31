@@ -5,6 +5,7 @@ namespace session
 pub fn Engine.suspend(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Poll } {
     if index >= e.jobs.len() { return }
     work_cancel(mut e.work, index)
+    tracker_cancel(mut e.trackers, index)
     drop_job_peers(mut e, index)
     cancel_web(mut e, index)
     dht_stop(mut e.discovery, mut e.jobs[index].dht, index)
@@ -61,6 +62,7 @@ pub fn Engine.remove(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Pol
     if index < e.jobs.len() {
         index_job(mut e.by_id, e.jobs[index].meta, index)
         work_relocate(mut e.work, e.jobs.len(), index)
+        tracker_relocate(mut e.trackers, e.jobs.len(), index)
         web_relocate(mut e.web, e.jobs.len(), index)
         dht_relocate(mut e.discovery, e.jobs.len(), index)
     }

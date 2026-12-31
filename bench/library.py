@@ -314,7 +314,8 @@ def measure(proc, start, state, ids, many, options, tracker, seconds):
     signal.alarm(seconds + 90)
     result = dict(logical_bytes=0 if many else SIZE * len(ids),
                   listen_s=listening - start, check_wait_s=checked - listening,
-                  ready_s=checked - start, ready_pss_kib=pss(proc.pid),
+                  ready_s=checked - start, ready_cpu_s=cpu(proc.pid) / 1e9,
+                  ready_pss_kib=pss(proc.pid),
                   before=idle(proc, seconds, tracker))
     result["snapshots"] = [snapshot(proc.pid, state, ids, many, bool(tracker)) for _ in range(2)]
     result["after"] = idle(proc, min(seconds, 5), tracker)

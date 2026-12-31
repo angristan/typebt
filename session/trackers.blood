@@ -30,6 +30,37 @@ priv fn drop_job_peers(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.P
 priv const TRACKER_BASE: u64 = 1 << 62
 priv const TRACKER_LIMIT: u64 = 16
 
+// Verification, completion, failover and stop replies wake only their own
+// transfer. Collect regular deadlines on the existing one-second rate pass.
+// A bit per dense job index coalesces repeated wakeups while slots are full.
+priv struct TrackerQueue {
+    ready: std.BitSet = std.BitSet.new()
+    cursor: u64 = 0
+}
+
+priv fn tracker_wake(mut q: TrackerQueue, i: u64) { let _ = q.ready.set(i) }
+
+priv fn tracker_cancel(mut q: TrackerQueue, i: u64) { let _ = q.ready.clear(i) }
+
+priv fn tracker_relocate(mut q: TrackerQueue, from: u64, to: u64) {
+    if q.ready.clear(from) { tracker_wake(mut q, to) }
+}
+
+priv fn tracker_take(mut q: TrackerQueue) -> Option<u64> {
+    let next = q.ready.next_set(q.cursor)
+    if next.is_none() && q.cursor != 0 { next = q.ready.first_set() }
+    let .Some(i) = next else { return .None }
+    tracker_cancel(mut q, i)
+    q.cursor = i + 1
+    .Some(i)
+}
+
+priv fn tracker_ready(j: Job, now: u64) -> bool {
+    if !j.tracking || j.next_announce > now { return false }
+    if j.completion_pending && j.last_tracker.is_some() { return true }
+    (j.state == .Downloading || j.state == .Seeding) && !j.ready_to_publish()
+}
+
 priv fn launch(mut e: Engine, index: u64, slot: u64, event: torrent.Event, now: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
     let tracker = tracker_at(e.jobs[index].meta, slot)?
@@ -51,7 +82,7 @@ priv fn tracker_failed(mut e: Engine, i: u64, slot: u64, event: torrent.Event, n
     needs { std.sys.Net, std.sys.Poll } {
     e.jobs[i].tracker_failure += 1
     if event == .Stopped {
-        e.next_tracker = 0
+        tracker_wake(mut e.trackers, i)
         return
     }
     if event == .Started || refused { e.jobs[i].completion_pending = false }
@@ -76,7 +107,7 @@ priv fn tracker_failed(mut e: Engine, i: u64, slot: u64, event: torrent.Event, n
             else { "Tracker unavailable or blocked; retry in 60 seconds" }
     } else {
         e.jobs[i].next_announce = now
-        e.next_tracker = 0
+        tracker_wake(mut e.trackers, i)
         e.jobs[i].tracker_status = "Trying the next tracker"
     }
 }
@@ -100,13 +131,13 @@ priv fn tracker_result(mut e: Engine, pos: u64, move result: Option<torrent.Trac
     }
     e.jobs[i].tracker_success += 1
     if event == .Stopped {
-        e.next_tracker = 0
+        tracker_wake(mut e.trackers, i)
         return
     }
     tracker_success(mut e.jobs[i], x.slot, reply.peers.len(), reply.interval, now)
     if e.jobs[i].completion_pending {
         e.jobs[i].next_announce = 0
-        e.next_tracker = 0
+        tracker_wake(mut e.trackers, i)
     }
     if !e.shutting_down && event != .Completed && e.jobs[i].active() {
         for addr in reply.peers {
@@ -151,6 +182,7 @@ priv fn cancel_tracker(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.P
 pub fn Engine.stop_tracking(mut e: Engine, i: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     if i >= e.jobs.len() || !e.jobs[i].tracking { return }
+    tracker_cancel(mut e.trackers, i)
     cancel_tracker(mut e, i)
     e.jobs[i].authorized = false
     e.jobs[i].completion_pending = false
@@ -178,18 +210,21 @@ pub fn Engine.completed(mut e: Engine, i: u64) needs { std.sys.Net, std.sys.Poll
                 return
             }
         }
+        // A recovered stage becomes a seed without a completed event.
+        if e.jobs[i].state == .Seeding { tracker_wake(mut e.trackers, i) }
         return
     }
     cancel_tracker(mut e, i)
     e.jobs[i].completion_pending = true
     e.jobs[i].next_announce = 0
-    e.next_tracker = 0
+    tracker_wake(mut e.trackers, i)
 }
 
-pub fn Engine.wake_sources(mut e: Engine) {
-    e.discovery.due = 0
-    e.next_tracker = 0
-    e.web.due = 0
+pub fn Engine.wake_sources(mut e: Engine, i: u64) {
+    if i >= e.jobs.len() { return }
+    if e.jobs[i].dht.bootstrap.is_some() { e.discovery.due = 0 }
+    if e.jobs[i].tracking { tracker_wake(mut e.trackers, i) }
+    if e.jobs[i].web.phase != .Off { e.web.due = 0 }
 }
 
 priv fn schedule_trackers(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
@@ -201,16 +236,14 @@ priv fn schedule_trackers(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.
             tracker_result(mut e, end, .None, now)
         }
     }
-    if now < e.next_tracker || e.shutting_down || e.exchanges.len() >= TRACKER_LIMIT { return }
-    e.next_tracker = now + SECOND
-    let budget: u64 = 8
-    for _ in 0..e.jobs.len() {
-        let i = e.tracker_cursor % e.jobs.len()
-        e.tracker_cursor = i + 1
-        if !e.jobs[i].tracking || e.jobs[i].next_announce > now { continue }
+    if e.shutting_down || e.exchanges.len() >= TRACKER_LIMIT || e.trackers.ready.is_empty() { return }
+    // A failed launch can immediately enqueue the next URL. Spend at most
+    // eight turns, rotating past other jobs before retrying the same entry.
+    let turns = std.num.min(8, e.trackers.ready.count_ones())
+    for _ in 0..turns {
+        let .Some(i) = tracker_take(mut e.trackers) else { return }
+        if !tracker_ready(e.jobs[i], now) { continue }
         let completed = e.jobs[i].completion_pending && e.jobs[i].last_tracker.is_some()
-        if !completed && (!(e.jobs[i].state == .Downloading || e.jobs[i].state == .Seeding) ||
-            e.jobs[i].ready_to_publish()) { continue }
         // A quick pause/resume must not let a late stop erase the new start.
         let stopping = for x in e.exchanges {
             if x.generation == e.jobs[i].generation && x.announce.event == .Stopped { break true }
@@ -225,11 +258,7 @@ priv fn schedule_trackers(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.
             e.jobs[i].tracker_order.tried = 0
         }
         if (try launch(mut e, i, slot, event, now)).is_err() { tracker_failed(mut e, i, slot, event, now, false) }
-        budget -= 1
-        if budget == 0 || e.exchanges.len() == TRACKER_LIMIT {
-            e.next_tracker = 0
-            return
-        }
+        if e.exchanges.len() == TRACKER_LIMIT { return }
     }
 }
 

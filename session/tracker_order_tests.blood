@@ -59,3 +59,50 @@ test "long tracker intervals survive lifecycle failures and saturate safely" {
     completion_failed(mut j, now + 1800 * SECOND)
     assert j.next_announce == now + 1860 * SECOND
 }
+
+test "tracker wakeups coalesce and rotate across a full library" {
+    let q = TrackerQueue {}
+    for i in 0..JOB_LIMIT {
+        tracker_wake(mut q, i)
+        tracker_wake(mut q, i)
+    }
+    assert q.ready.count_ones() == JOB_LIMIT
+    for i in 0..JOB_LIMIT {
+        assert tracker_take(mut q) == .Some(i)
+        // Immediate launch failures cannot repeatedly take the first slot.
+        if i == 0 { tracker_wake(mut q, i) }
+    }
+    assert tracker_take(mut q) == .Some(0) && tracker_take(mut q).is_none()
+    tracker_wake(mut q, 9999)
+    tracker_wake(mut q, 4000)
+    tracker_cancel(mut q, 4000)
+    tracker_relocate(mut q, 9999, 4000)
+    assert tracker_take(mut q) == .Some(4000) && tracker_take(mut q).is_none()
+    tracker_wake(mut q, 123)
+    tracker_cancel(mut q, 123)
+    tracker_relocate(mut q, 9999, 123)
+    assert tracker_take(mut q).is_none()
+}
+
+test "tracker deadlines include private starts and completed CLI downloads" {
+    let j = Job {
+        id: "local", cost: 0, root: "/", peer_id: [0; 20],
+        meta: torrent.inspect("d8:announce1:a4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:123456789012345678907:privatei1eee")?,
+        mode: .Seed, state: .Seeding, rates: Rates { sampled: 1 }, tracking: true
+    }
+    assert !j.active() && tracker_ready(j, 1)
+    j.next_announce = 30 * SECOND
+    assert !tracker_ready(j, 30 * SECOND - 1) && tracker_ready(j, 30 * SECOND)
+    j.state = .Paused
+    assert !tracker_ready(j, 31 * SECOND)
+    j.state = .Downloading
+    j.verified_pieces = 1
+    assert !tracker_ready(j, 31 * SECOND)
+    j.state = .Complete
+    j.completion_pending = true
+    assert !tracker_ready(j, 31 * SECOND)
+    j.last_tracker = .Some(0)
+    assert tracker_ready(j, 31 * SECOND)
+    j.next_announce = std.u64.MAX
+    assert !tracker_ready(j, 31 * SECOND)
+}

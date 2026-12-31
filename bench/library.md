@@ -95,7 +95,9 @@ body size and triggers independent first and last ID file-page checks.
 - `listen_s` runs from launch to the daemon's control announcement.
   `check_wait_s` continues until viewer metrics confirm readiness, logical
   verification bytes, tracker health if enabled and zero peer activity.
-  `ready_s` includes both. Poll spacing is 50 ms, or one second above ten
+  `ready_s` includes both. `ready_cpu_s` reports cumulative daemon CPU at
+  readiness, including restore, verification, tracker and metrics work.
+  Poll spacing is 50 ms, or one second above ten
   images, plus request latency.
 - `before` measures `--idle` seconds (1–1,800) after metrics and before any
   snapshots. An empty baseline always runs. Its idle and every `after`

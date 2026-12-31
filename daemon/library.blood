@@ -142,7 +142,7 @@ priv fn advance(mut lib: Library, mut e: session.Engine) -> bool
             save(mut lib)?
             e.compact_seed(i)
         }
-        e.wake_sources()
+        e.wake_sources(i)
         if e.jobs[i].state != .Error && lib.manifest.transfers[i].paused { e.suspend(i) }
     } else if e.jobs[i].ready_to_publish() {
         if !lib.manifest.transfers[i].publishing {
