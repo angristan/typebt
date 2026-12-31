@@ -1,0 +1,164 @@
+namespace ribbon
+
+@derive(std.Json)
+priv struct Peer {
+    address: str
+    direction: str
+    transport: str = ""
+    protocol: str = ""
+    unchoked: Option<bool> = .None
+    pending: Option<u64> = .None
+    utp_rtt_us: Option<u64> = .None
+    utp_window: Option<u64> = .None
+    retransmissions: Option<u64> = .None
+    interested: bool
+    up_rate: u64
+    down_rate: u64
+    uploaded: u64
+    downloaded: u64
+}
+
+@derive(std.Json)
+priv struct Entry {
+    path: str
+    length: u64
+    offset: u64
+    padding: bool
+}
+
+@derive(std.Json)
+priv struct Transfer {
+    id: str
+    name: str
+    state: str
+    reason: str
+    size: u64
+    verified_bytes: u64
+    pieces: u64
+    verified_pieces: u64
+    uploaded: u64
+    downloaded: u64
+    up_rate: u64
+    down_rate: u64
+    peers: u64
+    interested: u64
+    outstanding: u64 = 0
+    connecting: u64 = 0
+    pending: u64
+    read_bytes: u64
+    cache_hits: u64
+    cache_misses: u64
+    listen_port: u64
+    tracker_count: u64
+    tracker_status: str
+    private_torrent: bool
+    pex: Option<bool> = .None
+    pex_received: u64 = 0
+    pex_sent: u64 = 0
+    pex_dials: u64 = 0
+    peer_list: Vec<Peer>
+    file_count: u64
+    files_deferred: bool = false
+    files: Vec<Entry>
+}
+
+@derive(std.Json)
+priv struct Snapshot {
+    sequence: u64
+    observed_ms: u64
+    read_only: bool
+    transfers: Vec<Transfer>
+}
+
+priv fn title(state: str) -> str {
+    match state {
+        "all" => "All transfers"
+        "downloading" => "Downloading"
+        "seeding" => "Seeding"
+        "checking" => "Verifying"
+        "paused" => "Paused"
+        "complete" => "Complete"
+        "queued" => "Queued"
+        "error" => "Error"
+        _ => ""
+    }
+}
+
+@derive(std.Json)
+priv struct FilePage {
+    offset: u64
+    file_count: u64
+    files: Vec<Entry>
+}
+
+priv fn hex(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(c >= 48 && c <= 57 || c >= 65 && c <= 70 || c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+priv fn decode(body: str) -> Option<Snapshot> {
+    let snap = std.json.decode<Snapshot>(body) catch { std.json.Bad {} => return .None }
+    let ids = Set.new<str>()
+    for t in snap.transfers {
+        if t.files_deferred && !t.files.is_empty() { return .None }
+        if t.files.len() > t.file_count || (t.id.len() != 40 && t.id.len() != 64) || !hex(t.id) || !ids.insert(t.id.clone()) || t.verified_bytes > t.size ||
+            t.verified_pieces > t.pieces || title(t.state).is_empty() || t.state == "all" { return .None }
+        for p in t.peer_list {
+            if p.direction != "inbound" && p.direction != "outbound" { return .None }
+        }
+    }
+    .Some(move snap)
+}
+
+priv fn bytes(n: u64) -> str {
+    let units: [str; 7] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
+    let i: u64 = 0
+    let x = n.to_f64()
+    while x >= 1024.0 && i < 6 {
+        x /= 1024.0
+        i += 1
+    }
+    let decimals: u64 = if i == 0 || x >= 100.0 { 0 } else { 1 }
+    "${std.text.fmt_f64_fixed(x, decimals)} ${units[i]}"
+}
+
+priv fn rate(n: u64) -> str { "${bytes(n)}/s" }
+
+priv fn ratio(t: Transfer) -> str {
+    if t.downloaded == 0 { return "—" }
+    std.text.fmt_f64_fixed(t.uploaded.to_f64() / t.downloaded.to_f64(), 2)
+}
+
+priv fn progress(t: Transfer) -> str {
+    if t.size == 0 { return "—" }
+    let n = (t.verified_bytes.to_f64() * 1000.0 / t.size.to_f64()).to_u64()
+    if n % 10 == 0 { "${n / 10}%" } else { "${n / 10}.${n % 10}%" }
+}
+
+priv fn diagnosis(t: Transfer) -> str {
+    match t.state {
+        "error" => "Transfer error"
+        "paused" => "Transfer paused"
+        "checking" => "Verifying files"
+        "queued" => "Transfer queued"
+        "complete" => "Transfer complete"
+        "downloading" => {
+            if t.down_rate > 0 { return "Receiving data" }
+            if t.outstanding > 0 { return "Awaiting data" }
+            if t.connecting > 0 && t.peers == 0 { return "Connecting" }
+            "Waiting to download"
+        }
+        _ => {
+            if t.peers == 0 { return "No connected peers" }
+            if t.down_rate > 0 { return "Receiving data" }
+            if t.up_rate > 0 { return "Sending data" }
+            if t.pending > 0 { return "Requests pending" }
+            if t.interested == 0 { return "No interested peers" }
+            "No traffic"
+        }
+    }
+}

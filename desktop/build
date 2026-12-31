@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Run with Blood 0.0.28 and its populated package cache.
+set -euo pipefail
+cd "$(dirname "$0")"
+export BLOOD_OFFLINE=1
+case "$(blood --version)" in
+  'blood 0.0.28 '*) ;;
+  *) echo 'TypeBT Desktop requires Blood 0.0.28' >&2; exit 1 ;;
+esac
+
+# On isolated Nix Linux builders the compiler, libc and UI development
+# headers live in separate store outputs. Blood checks external C includes
+# against the compiler's prefix, so assemble one Clang SDK for this build.
+if [[ -n ${TYPEBT_UI_HEADERS:-} ]]; then
+  sdk=$(mktemp -d)
+  trap 'chmod -R u+w "$sdk"; rm -rf "$sdk"' EXIT
+  mkdir -p "$sdk/bin" "$sdk/include"
+  cp -rL "$TYPEBT_UI_HEADERS"/. "$sdk/include/"
+  cp -rL "$(clang -print-resource-dir)/include" "$sdk/include/builtin"
+  cp -rL "${TYPEBT_LIBC_HEADERS:?set the glibc include directory}" "$sdk/include/libc"
+  cp nix-clang "$sdk/bin/clang"
+  export BLOOD_CC="$sdk/bin/clang" BLOOD_DIRECT_LD=0
+fi
+
+blood --frozen check
+blood --frozen lint
+blood --frozen test --engine native
+mkdir -p .tools
+blood --frozen build --release ribbon.main -o .tools/typebt-desktop
+
+if [[ ${1:-} == --live ]]; then
+  shift
+  python3 -I -B tests/live.py --native-actions "$@"
+fi

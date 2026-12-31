@@ -1,0 +1,275 @@
+namespace ribbon
+
+priv struct Palette {
+    dark: bool = false
+    canvas: u32 = 0xffffff
+    rail: u32 = 0xf6f7f9
+    well: u32 = 0xf9fafb
+    ink: u32 = 0x191c22
+    muted: u32 = 0x626976
+    line: u32 = 0xe4e6ea
+    split: u32 = 0xd9dce1
+    hover: u32 = 0xeef0f4
+    selected: u32 = 0xe9f1fb
+    active: u32 = 0xe4e8ef
+    brand: u32 = 0xc51d3e
+    pressed: u32 = 0xad1433
+    up: u32 = 0x08725b
+    down: u32 = 0x235da9
+    check: u32 = 0x744a99
+    alert: u32 = 0xa5490e
+    rest: u32 = 0xdde2e8
+    track: u32 = 0x8999b0
+    want: u32 = 0x5579ae
+}
+
+priv fn dark_palette() -> Palette {
+    Palette {
+        dark: true, canvas: 0x181a1f, rail: 0x121419, well: 0x1c1e24
+        ink: 0xf2f4f8, muted: 0xa8afbc, line: 0x2b2f36, split: 0x373c45
+        hover: 0x262a32, selected: 0x23354c, active: 0x262a32
+        brand: 0xce2245, pressed: 0xdb264c, up: 0x56d4ad, down: 0x8ab9ff
+        check: 0xd1a3ff, alert: 0xffb777, rest: 0x393e49, track: 0x8493aa, want: 0x749ee5
+    }
+}
+
+priv fn rate_color(colors: Palette, n: u64, upload: bool) -> u32 {
+    if n == 0 { colors.muted } else if upload { colors.up } else { colors.down }
+}
+
+priv fn rgb(n: u32) -> ui.Color { ui.Color.from_rgb(n, 1.0) }
+
+priv fn tint(s: State, state: str) -> u32 {
+    match state {
+        "seeding" | "complete" => s.colors.up
+        "downloading" => s.colors.down
+        "checking" => s.colors.check
+        "error" => s.colors.alert
+        _ => s.colors.muted
+    }
+}
+
+priv fn fill(mut v: ui.View<Msg>, color: u32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(color)) })
+}
+
+priv fn font(size: f32, bold: bool) -> ui.Font {
+    ui.Font.sized(size, if bold { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+}
+
+priv fn label(mut v: ui.View<Msg>, text: str, size: f32, color: u32, bold: bool = false) {
+    v.label_styled(text, v.style(ui.Style { color: .Some(rgb(color)), font: font(size, bold) }))
+}
+
+priv fn cell(mut v: ui.View<Msg>, key: str, text: str, width: f32, color: u32, size: f32 = 13.0, bold: bool = false) {
+    let ft = font(size, bold)
+    let w: ui.Sizing = if width > 0.0 { .fixed(width) } else { .Fill }
+    let st = v.style(ui.Style { color: .Some(rgb(color)), font: ft, clip_children: true })
+    v.text_box(key, text, w, .fixed(size + 6.0), st)
+}
+
+priv fn button(s: State, mut v: ui.View<Msg>, key: str, text: str, move msg: Msg, primary: bool = false) {
+    let st = v.style(ui.Style {
+        color: .Some(rgb(if primary { 0xffffff } else { s.colors.ink }))
+        bg: .Some(rgb(if primary { s.colors.brand } else { s.colors.canvas }))
+        hover_bg: .Some(rgb(if primary { s.colors.pressed } else { s.colors.hover }))
+        border: .Some(rgb(if primary { s.colors.brand } else { s.colors.split }))
+        border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(12.0, 9.0)
+        font: font(13.0, primary)
+    })
+    v.button_box(key, text, .Hug, .fixed(34.0), st, move msg)
+}
+
+priv fn field(s: State, mut v: ui.View<Msg>, key: str, hint: str, value: str, width: ui.Sizing, send: |move str| -> Msg) {
+    let st = v.style(ui.Style {
+        color: .Some(rgb(s.colors.ink)), bg: .Some(rgb(s.colors.canvas)), border: .Some(rgb(s.colors.split))
+        border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(10.0, 0.0), font: font(14.0, false)
+    })
+    v.field(key, hint, value, ui.FieldSpec { w: width, style: st }, send)
+}
+
+priv fn rule(s: State, mut v: ui.View<Msg>, key: str) {
+    v.rect(key, ui.Box { h: .fixed(1.0), style: fill(mut v, s.colors.line) })
+}
+
+priv fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
+
+// web/ribbon.svg in eighth-scale coordinates. Sample the cubic shoulders
+// and circular base separately so the silhouette stays smooth at 2×.
+priv fn shoulder(t: f32) -> ui.canvas.Pt {
+    let u = 1.0 - t
+    pt(16.0 * u * u * u + 39.0 * u * u * t + 4.5 * (3.0 * u + t) * t * t,
+        u * u * u + 19.125 * u * u * t + 38.25 * u * t * t + 19.5 * t * t * t)
+}
+
+priv fn mark(mut v: ui.View<Msg>) {
+    v.canvas("ribbon", ui.Size { w: 32.0, h: 32.0 }) { mut c, _time =>
+        let center = pt(16.0, 19.5)
+        let red = rgb(0xff3044)
+        for i in 0..12 {
+            let a = shoulder(i.to_f32() / 12.0)
+            let b = shoulder((i + 1).to_f32() / 12.0)
+            c.tri(center, a, b, red, rgb(0xff923f), rgb(0xff923f), 0)
+            c.tri(center, pt(32.0 - b.x, b.y), pt(32.0 - a.x, a.y),
+                red, rgb(0xff543e), rgb(0xff543e), 0)
+        }
+        let base = rgb(0xc00845)
+        for i in 0..24 {
+            let a = i.to_f32() * 0.1308997
+            let b = (i + 1).to_f32() * 0.1308997
+            c.tri(center, pt(16.0 + 11.5 * std.f32.cos(a), 19.5 + 11.5 * std.f32.sin(a)),
+                pt(16.0 + 11.5 * std.f32.cos(b), 19.5 + 11.5 * std.f32.sin(b)), red, base, base, 0)
+        }
+        let white = rgb(0xffffff)
+        let light = rgb(0xffe4dd)
+        c.tri(pt(10.0, 22.25), pt(18.0, 10.875), pt(22.0, 13.375), rgb(0xff8296), light, rgb(0xff9388), 0)
+        c.tri(pt(10.0, 22.25), pt(14.0, 24.75), pt(22.0, 13.375), rgb(0xff8296), light, rgb(0xff9388), 0)
+        c.tri_solid(pt(14.0, 8.125), pt(7.0, 16.625), pt(14.0, 16.625), white, 0)
+        c.tri_solid(pt(14.0, 24.75), pt(10.0, 22.25), pt(10.0, 16.625), white, 0)
+        c.tri_solid(pt(14.0, 24.75), pt(10.0, 16.625), pt(14.0, 16.625), white, 0)
+        c.tri_solid(pt(18.0, 27.5), pt(25.0, 19.0), pt(18.0, 19.0), white, 0)
+        c.tri_solid(pt(18.0, 10.875), pt(22.0, 13.375), pt(22.0, 19.0), white, 0)
+        c.tri_solid(pt(18.0, 10.875), pt(22.0, 19.0), pt(18.0, 19.0), white, 0)
+    }
+}
+
+priv fn rail(s: State, mut v: ui.View<Msg>) {
+    v.col("rail", ui.Box { w: .fixed(210.0), h: .Fill, pad: ui.Insets.xy(12.0, 0.0), gap: 2.0, style: fill(mut v, s.colors.rail) }) { mut v =>
+        v.row("brand", ui.Box { h: .fixed(70.0), gap: 7.0, align: .Center, pad: ui.Insets.xy(7.0, 0.0) }) { mut v =>
+            mark(mut v)
+            label(mut v, "TypeBT", 20.0, s.colors.ink, true)
+        }
+        let filters: [str; 8] = ["all", "downloading", "seeding", "checking", "queued", "paused", "complete", "error"]
+        let icons: [str; 8] = ["≡", "↓", "↑", "↻", "◷", "Ⅱ", "✓", "!"]
+        for i in 0..8 {
+            let f = filters[i]
+            let active = s.filter == f
+            let count: u64 = 0
+            for t in s.data.transfers { if f == "all" || f == t.state { count += 1 } }
+            let st = v.style(ui.Style { bg: .Some(rgb(if active { s.colors.active } else { s.colors.rail })), hover_bg: .Some(rgb(s.colors.hover)), radius: 6.0 })
+            v.row(f, ui.Box { h: .fixed(36.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), gap: 8.0, style: st }) { mut v =>
+                v.on_click(.Filter(f.clone()))
+                cell(mut v, "glyph", icons[i], 18.0, tint(s, f), 16.0, true)
+                cell(mut v, "name", title(f), 0.0, s.colors.ink, 13.0, active)
+                label(mut v, "$count", 13.0, s.colors.muted)
+            }
+        }
+        v.rect("space", ui.Box { h: .Fill })
+        let down: u64 = 0
+        let up: u64 = 0
+        for t in s.data.transfers {
+            down += std.num.min(std.u64.MAX - down, t.down_rate)
+            up += std.num.min(std.u64.MAX - up, t.up_rate)
+        }
+        v.col("session", ui.Box { gap: 12.0, pad: ui.Insets.xy(10.0, 20.0) }) { mut v =>
+            label(mut v, "↓   ${rate(down)}", 14.0, rate_color(s.colors, down, false), true)
+            label(mut v, "↑   ${rate(up)}", 14.0, rate_color(s.colors, up, true), true)
+            rule(s, mut v, "split")
+            button(s, mut v, "theme", if s.colors.dark { "☀  Light mode" } else { "☾  Dark mode" }, .Theme)
+            label(mut v, if s.data.read_only { "Local · Read only" } else { "Local daemon" }, 13.0, s.colors.muted)
+        }
+    }
+}
+
+priv fn heading(s: State, mut v: ui.View<Msg>, key: str, name: str, width: f32) {
+    let active = s.sort_key == key
+    let hint = if active { if s.descending { " ↓" } else { " ↑" } }
+        else if key == "name" || key == "up" || key == "down" { " ↕" } else { "" }
+    let st = v.style(ui.Style { hover_bg: .Some(rgb(s.colors.hover)), radius: 4.0 })
+    let w: ui.Sizing = if width > 0.0 { .fixed(width) } else { .Fill }
+    v.row(key, ui.Box { w, h: .Fill, align: .Center, style: st }) { mut v =>
+        v.on_click(.Sort(key.clone()))
+        cell(mut v, "caption", "$name$hint", 0.0, if active { s.colors.ink } else { s.colors.muted })
+    }
+}
+
+priv fn columns(s: State, mut v: ui.View<Msg>, wide: bool, t: Option<view Transfer>) {
+    if t is .Some(item) {
+        cell(mut v, "name", item.name, 0.0, s.colors.ink, 14.0)
+        if wide { cell(mut v, "size", bytes(item.size), 88.0, s.colors.muted) }
+        v.row("progress", ui.Box { w: .fixed(146.0), align: .Center, gap: 8.0 }) { mut v =>
+            v.row("track", ui.Box { w: .fixed(76.0), h: .fixed(5.0), style: fill(mut v, s.colors.rest) }) { mut v =>
+                if item.size > 0 && item.verified_bytes > 0 {
+                    let bar = 76.0 * item.verified_bytes.to_f32() / item.size.to_f32()
+                    v.rect("bar", ui.Box { w: .fixed(bar), h: .Fill, style: fill(mut v, tint(s, item.state)) })
+                }
+            }
+            label(mut v, progress(item), 12.0, s.colors.ink)
+        }
+        cell(mut v, "state", title(item.state), 112.0, tint(s, item.state))
+        cell(mut v, "peers", "${item.peers}", 58.0, s.colors.ink)
+        cell(mut v, "down", rate(item.down_rate), 100.0, rate_color(s.colors, item.down_rate, false))
+        cell(mut v, "up", rate(item.up_rate), 100.0, rate_color(s.colors, item.up_rate, true))
+        if wide { cell(mut v, "ratio", ratio(item), 50.0, s.colors.ink) }
+    } else {
+        heading(s, mut v, "name", "Name", 0.0)
+        if wide { heading(s, mut v, "size", "Size", 88.0) }
+        heading(s, mut v, "progress", "Progress", 146.0)
+        heading(s, mut v, "state", "Status", 112.0)
+        heading(s, mut v, "peers", "Peers", 58.0)
+        heading(s, mut v, "down", "Down", 100.0)
+        heading(s, mut v, "up", "Up", 100.0)
+        if wide { heading(s, mut v, "ratio", "Ratio", 50.0) }
+    }
+}
+
+priv fn library(s: State, mut v: ui.View<Msg>) {
+    let wide = v.width() >= 1140.0
+    let count: u64 = 0
+    for t in s.data.transfers { if matches(s, t) { count += 1 } }
+    v.row("toolbar", ui.Box { h: .fixed(70.0), pad: ui.Insets.xy(24.0, 0.0), gap: 12.0, align: .Center }) { mut v =>
+        label(mut v, title(s.filter), 22.0, s.colors.ink, true)
+        label(mut v, "$count", 14.0, s.colors.muted)
+        v.rect("space", ui.Box {})
+        field(s, mut v, "query", "Search transfers", s.search, .fixed(220.0), { move q => Msg.Search(move q) })
+        if writable(s) && !(s.panel is .AddForm) { button(s, mut v, "add", "+  Add torrent", .Open(.AddForm), true) }
+    }
+    let row = ui.Box { align: .Center, pad: ui.Insets.xy(24.0, 0.0), gap: 8.0 }
+    v.row("headers", ui.Box { h: .fixed(36.0), style: fill(mut v, s.colors.well), ..row }) { mut v =>
+        columns(s, mut v, wide, .None)
+    }
+    rule(s, mut v, "header-line")
+    v.scroll("transfers", ui.Box { h: .Fill }) { mut v =>
+        if count == 0 {
+            let empty = if !s.online { "Waiting for a live snapshot" }
+                else if s.data.transfers.is_empty() { "No transfers yet" } else { "No matching transfers" }
+            v.row("empty", ui.Box { h: .fixed(120.0), align: .Center, justify: .Center }) { mut v =>
+                label(mut v, empty, 16.0, s.colors.muted)
+            }
+        }
+        for i in 0..s.data.transfers.len() {
+            let t = s.data.transfers[i]
+            if !matches(s, t) { continue }
+            let st = v.style(ui.Style { bg: .Some(rgb(if s.selected == t.id { s.colors.selected } else { s.colors.canvas })), hover_bg: .Some(rgb(s.colors.hover)) })
+            v.row(t.id, ui.Box { h: .fixed(41.0), style: st, ..row }) { mut v =>
+                v.on_click(.Select(t.id.clone()))
+                columns(s, mut v, wide, s.data.transfers.get_view(i))
+            }
+            rule(s, mut v, "line-$i")
+        }
+    }
+}
+
+priv fn draw(s: State, mut v: ui.View<Msg>) {
+    v.key(.Escape, ui.Mods {}, .Cancel)
+    if !(s.panel is .AddForm) {
+        v.key(.Char { ch: 102 }, ui.Mods { cmd: true }, .Find)
+        v.key(.Char { ch: 102 }, ui.Mods { ctrl: true }, .Find)
+        v.key(.Down, ui.Mods {}, .Step(true))
+        v.key(.Up, ui.Mods {}, .Step(false))
+    }
+    v.row("root", ui.Box { h: .Fill, style: fill(mut v, s.colors.canvas) }) { mut v =>
+        rail(s, mut v)
+        v.rect("divider", ui.Box { w: .fixed(1.0), h: .Fill, style: fill(mut v, s.colors.line) })
+        v.col("main", ui.Box { h: .Fill }) { mut v =>
+            if !s.connection.is_empty() || !s.notice.is_empty() {
+                v.row("notice", ui.Box { h: .fixed(40.0), align: .Center, pad: ui.Insets.xy(24.0, 0.0), style: fill(mut v, s.colors.rail) }) { mut v =>
+                    cell(mut v, "message", "${s.connection} ${s.notice}", 0.0, s.colors.ink)
+                    if !s.notice.is_empty() && !s.writing { button(s, mut v, "close", "Dismiss", .Dismiss) }
+                }
+            }
+            library(s, mut v)
+            inspector(s, mut v)
+        }
+    }
+}

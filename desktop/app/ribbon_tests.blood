@@ -1,0 +1,490 @@
+namespace ribbon
+
+priv fn example() -> str {
+    r#"{"sequence":7,"observed_ms":12345,"read_only":false,"transfers":[{"name":"Sample.iso","id":"0123456789abcdef0123456789abcdef01234567","state":"downloading","reason":"Receiving blocks","size":300,"verified_bytes":100,"pieces":3,"verified_pieces":1,"uploaded":50,"downloaded":100,"peers":1,"interested":0,"pending":0,"up_rate":0,"down_rate":2345,"read_bytes":100,"cache_hits":1,"cache_misses":2,"listen_port":1234,"tracker_count":1,"tracker_status":"Idle","private_torrent":false,"peer_list":[{"address":"127.0.0.1:4123","direction":"inbound","up_rate":0,"down_rate":2345,"uploaded":50,"downloaded":100,"interested":false}],"file_count":1,"files":[{"path":"sample","length":300,"offset":0,"padding":false}]}]}"#
+}
+
+priv fn fixture() -> State {
+    let .Some(snap) = decode(example()) else { assert false; return State {} }
+    let s = State {}
+    accept(mut s, move snap, 10)
+    s
+}
+
+test "snapshot, diagnosis, units and selection follow verified data" {
+    let s = fixture()
+    let t = s.data.transfers[0].clone()
+    assert s.selected == t.id && s.online
+    assert diagnosis(t) == "Receiving data"
+    assert bytes(1024) == "1.0 KiB" && ratio(t) == "0.50" && progress(t) == "33.3%"
+    assert decode(example().replace("downloading", "broken")).is_none()
+    assert decode(example().replace("012345", "../123")).is_none()
+    assert decode(example().replace("300", "10")).is_none()
+    let second = t.clone()
+    second.id = "ab"
+    second.state = "paused"
+    s.data.transfers.push(move second)
+    update(mut s, .Step(true))
+    assert s.selected == "ab"
+    update(mut s, .Filter("downloading"))
+    assert s.selected == t.id
+    update(mut s, .Search("SAMPLE"))
+    assert !s.selected.is_empty()
+    update(mut s, .Search("zzz"))
+    assert s.selected.is_empty()
+}
+
+test "read only and stale snapshots disable writes; removal is bound to the displayed hash" {
+    let s = fixture()
+    let id = s.selected.clone()
+    update(mut s, .Change(id.clone(), "remove"))
+    assert s.queued.is_none()
+    update(mut s, .Open(.Confirm("ab")))
+    update(mut s, .Change(id.clone(), "remove"))
+    assert s.queued.is_none()
+    update(mut s, .Open(.Confirm(id.clone())))
+    update(mut s, .Change(id.clone(), "remove"))
+    assert s.queued is .Some(req) && req.path == "transfers/$id/remove" && req.body.is_empty()
+    let snapshot = s.data.clone()
+    snapshot.read_only = true
+    accept(mut s, move snapshot, 20)
+    update(mut s, .Change(id.clone(), "pause"))
+    assert !writable(s) && s.queued.is_none() && s.panel is .Activity
+    let stale = s.data.clone()
+    stale.read_only = false
+    accept(mut s, move stale, 5_000_000_011)
+    assert !s.online && !writable(s)
+}
+
+test "loopback only, authenticated framing, explicit acknowledgement and redaction" {
+    assert endpoint("http://127.0.0.1:0").is_none()
+    assert endpoint("http://127.0.0.1:80/").is_none()
+    assert endpoint("http://localhost:80").is_none()
+    assert endpoint("http://192.0.2.1:80").is_none()
+    let .Some(addr) = endpoint("http://127.0.0.1:9000") else { assert false; return }
+    let bytes = wire(addr.text(), "fixture", Request { path: "transfers/ab/pause" })
+    let request = bytes.to_str() ?? ""
+    assert request.starts_with("POST /v1/transfers/ab/pause HTTP/1.1\r\nHost: 127.0.0.1:9000\r\n")
+    assert request.contains("Authorization: Bearer fixture\r\n") && request.ends_with("Content-Length: 0\r\n\r\n")
+    assert interpret("200", "{}", "fixture", false) is .Failed
+    assert interpret("200", r#"{"ok":true}"#, "fixture", false) is .Accepted
+    assert interpret("400", r#"{"error":"bad fixture"}"#, "fixture", false) is .Failed(message) && message == "bad [redacted]"
+}
+
+test "add body is encoded once and action requests cannot overlap" {
+    let s = fixture()
+    update(mut s, .Open(.AddForm))
+    update(mut s, .Submit)
+    assert s.queued.is_none()
+    update(mut s, .Root("/files"))
+    update(mut s, .Metadata("/files/\"example\".torrent"))
+    update(mut s, .Mode(false))
+    update(mut s, .Submit)
+    assert s.panel is .AddForm
+    let .Some(req) = s.queued else { assert false; return }
+    assert req.path == "transfers"
+    let .Ok(add) = try std.json.decode<Add>(req.body) else { assert false; return }
+    assert !add.pex && add.mode == "download" && add.connect.is_empty() && add.metadata == s.metadata && add.root == "/files"
+}
+
+test "empty preview and file pages respect selection and total file count" {
+    let s = fixture()
+    s.data.transfers[0].file_count = 129
+    s.data.transfers[0].files.clear()
+    update(mut s, .Open(.Files))
+    assert need_page(s)
+    update(mut s, .Page(128))
+    let page = FilePage { offset: 128, file_count: 129, files: [Entry { path: "last", length: 1, offset: 299, padding: false }] }
+    s.fetching = .Some(PageRequest { id: "ab", offset: s.offset, generation: s.generation })
+    receive(mut s, .Files(page.clone()), 11)
+    assert s.page.is_none()
+    s.fetching = .Some(requested_page(s))
+    receive(mut s, .Files(move page), 12)
+    assert !need_page(s) && s.page is .Some(p) && p.files[0].path == "last"
+}
+
+test "headless Ribbon renders and routes actual toolbar and filter clicks" {
+    let s = fixture()
+    let scene = ui.Scene.open<Msg>(256, 1320.0, 840.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert scene.node_count() > 60
+    let main = ui.key("root").child("main")
+    assert scene.rect_of(main.child("inspector")) is .Some(rect) && rect.h == 306.0
+    scene.input_with(mut s, .Down { x: 65.0, y: 167.0 }, draw, on)
+    scene.input_with(mut s, .Up { x: 65.0, y: 167.0 }, draw, on)
+    assert s.filter == "seeding" && s.selected.is_empty()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let .Some(add) = scene.rect_of(main.child("toolbar").child("add")) else { assert false; return }
+    let x = add.x + 8.0
+    let y = add.y + 8.0
+    scene.input_with(mut s, .Down { x, y }, draw, on)
+    scene.input_with(mut s, .Up { x, y }, draw, on)
+    assert s.panel is .AddForm
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert scene.rect_of(main.child("inspector").child("paths").child("torrent").child("metadata")).is_some()
+}
+
+test "keyboard navigation and inspector actions use the displayed transfer" {
+    let s = fixture()
+    let second = s.data.transfers[0].clone()
+    second.id = "abcd12340123456789abcdef0123456789abcdef"
+    second.state = "paused"
+    let id = second.id.clone()
+    s.data.transfers.push(move second)
+    let scene = ui.Scene.open<Msg>(256, 960.0, 640.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Key { key: .Down }, draw, on)
+    assert s.selected == id
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let inspector = ui.key("root").child("main").child("inspector")
+    let .Some(toggle) = scene.rect_of(inspector.child("title").child("toggle")) else { assert false; return }
+    let x = toggle.x + 5.0
+    let y = toggle.y + 5.0
+    scene.input_with(mut s, .Down { x, y }, draw, on)
+    scene.input_with(mut s, .Up { x, y }, draw, on)
+    assert s.queued is .Some(req) && req.path == "transfers/$id/resume"
+    s.queued = .None
+    update(mut s, .Change(id.clone(), "recheck"))
+    assert s.queued is .Some(req) && req.path == "transfers/$id/recheck"
+    s.queued = .None
+    update(mut s, .Step(false))
+    let selected = s.selected.clone()
+    update(mut s, .Change(selected.clone(), "pause"))
+    assert s.queued is .Some(req) && req.path == "transfers/$selected/pause"
+}
+
+test "viewer launch stays read-only and rejects mismatched deferred pages" {
+    let s = State { viewer: true }
+    let .Some(snap) = decode(example()) else { assert false; return }
+    accept(mut s, move snap, 10)
+    assert !writable(s) && s.data.read_only
+    s.data.transfers[0].files_deferred = true
+    s.data.transfers[0].files.clear()
+    update(mut s, .Open(.Files))
+    assert need_page(s) && s.offset == 0
+    s.fetching = .Some(requested_page(s))
+    receive(mut s, .Files(FilePage { offset: 0, file_count: 2, files: [] }), 11)
+    assert s.page.is_none() && !s.page_error.is_empty()
+}
+
+test "browsing during an action does not queue a second write" {
+    let s = fixture()
+    let id = s.selected.clone()
+    s.writing = true
+    update(mut s, .Open(.Peers))
+    update(mut s, .Change(move id, "pause"))
+    assert s.queued.is_none() && s.panel is .Peers
+    receive(mut s, .Accepted, 11)
+    assert !s.writing && s.panel is .Peers
+}
+
+test "sort preserves identity and navigation follows filtered live order" {
+    let s = fixture()
+    let original = s.selected.clone()
+    let other = s.data.transfers[0].clone()
+    other.id = "abcd12340123456789abcdef0123456789abcdef"
+    other.name = "atlas"
+    other.size = 50
+    other.verified_bytes = 40
+    other.peers = 8
+    other.up_rate = 1234
+    other.down_rate = 12
+    other.downloaded = 0
+    let id = other.id.clone()
+    s.data.transfers.push(move other)
+    assert name_order("Atlas", "atlas") is .Equal
+    assert name_order("Map", "Maps") is .Less
+    for key in ["name", "peers", "progress", "up"] {
+        update(mut s, .Sort(key.clone()))
+        assert s.data.transfers[0].id == id && s.selected == original
+        update(mut s, .Sort(key.clone()))
+        assert s.data.transfers[0].id == original
+    }
+    for key in ["size", "down", "ratio"] {
+        update(mut s, .Sort(key.clone()))
+        assert s.data.transfers[0].id == original
+    }
+    update(mut s, .Sort("ratio"))
+    assert s.data.transfers[0].id == original
+    update(mut s, .Sort("up"))
+    update(mut s, .Step(false))
+    assert s.selected == id
+    let next = s.data.clone()
+    next.transfers[1].up_rate = 2000
+    accept(mut s, move next, 20)
+    assert s.selected == id && s.data.transfers[0].id == original
+    update(mut s, .Search("sam"))
+    update(mut s, .Step(true))
+    assert s.selected == original
+    update(mut s, .Search(""))
+    update(mut s, .Step(true))
+    assert s.selected == id
+}
+
+test "viewer can sort and change theme without enabling commands" {
+    let s = fixture()
+    s.data.read_only = true
+    let scene = ui.Scene.open<Msg>(256, 960.0, 640.0)
+    let shell = ui.FakeShell {}
+    let root = ui.key("root")
+    for key in [root.child("main").child("headers").child("up"), root.child("rail").child("session").child("theme")] {
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+        let .Some(box) = scene.rect_of(key) else { assert false; return }
+        let x = box.x + 5.0
+        let y = box.y + 5.0
+        scene.input_with(mut s, .Down { x, y }, draw, on)
+        scene.input_with(mut s, .Up { x, y }, draw, on)
+    }
+    assert s.sort_key == "up" && s.descending && !writable(s)
+    assert s.colors.dark && s.colors.canvas == 0x181a1f
+    for _i in 0..2 {
+        assert rate_color(s.colors, 0, true) == s.colors.muted
+        assert rate_color(s.colors, 0, false) == s.colors.muted
+        assert rate_color(s.colors, 1, true) == s.colors.up
+        assert rate_color(s.colors, 1, false) == s.colors.down
+        update(mut s, .Theme)
+    }
+    update(mut s, .Theme)
+    assert !s.colors.dark && s.colors.canvas == 0xffffff && !writable(s)
+}
+
+test "cancel before dispatch drops removal even when a snapshot arrives" {
+    let s = fixture()
+    let id = s.selected.clone()
+    let requests = std.sync.Channel.new<Request>(1)
+    defer requests.release()
+    let sink = requests.sink()
+    defer sink.release()
+    let replies = std.sync.Channel.new<Reply>(1)
+    defer replies.release()
+    s.next = 100
+    s.reading = true
+    update(mut s, .Open(.Confirm(id.clone())))
+    update(mut s, .Change(id.clone(), "remove"))
+    assert s.queued.is_some()
+    update(mut s, .Cancel)
+    assert s.queued.is_none() && s.panel is .Activity
+    assert replies.try_send(.Data(s.data.clone())).is_ok()
+    let _ = pump(mut s, sink, replies, 20)
+    assert !s.writing && requests.try_recv().is_err()
+    update(mut s, .Open(.Confirm(id.clone())))
+    update(mut s, .Change(id.clone(), "remove"))
+    let _ = pump(mut s, sink, replies, 21)
+    assert s.writing && requests.try_recv() is .Ok(req) && req.path == "transfers/$id/remove"
+    update(mut s, .Cancel)
+    assert s.panel is .Confirm && s.writing && s.notice == "Working…"
+    receive(mut s, .Accepted, 22)
+    assert s.panel is .Activity && !s.writing
+}
+
+test "previous file requests cannot overwrite a reopened inspector" {
+    let s = fixture()
+    s.data.transfers[0].file_count = 129
+    s.data.transfers[0].files.clear()
+    update(mut s, .Open(.Files))
+    update(mut s, .Page(128))
+    s.fetching = .Some(requested_page(s))
+    update(mut s, .Open(.Peers))
+    update(mut s, .Open(.Files))
+    let page = FilePage { offset: 128, file_count: 129, files: [Entry { path: "old", length: 1, offset: 299, padding: false }] }
+    receive(mut s, .Files(page.clone()), 11)
+    assert s.offset == 0 && need_page(s) && s.page_error.is_empty()
+    update(mut s, .Page(128))
+    s.fetching = .Some(requested_page(s))
+    update(mut s, .Open(.Activity))
+    update(mut s, .Open(.Files))
+    update(mut s, .Page(128))
+    receive(mut s, .Files(move page), 12)
+    assert s.page.is_none() && s.page_error.is_empty() && need_page(s)
+}
+
+test "download diagnosis follows incoming blocks and preserves the daemon reason" {
+    let s = fixture()
+    let t = s.data.transfers[0].clone()
+    t.down_rate = 0
+    t.up_rate = 1024
+    t.interested = 0
+    t.pending = 2
+    t.reason = "Waiting for a peer with a missing piece to unchoke us."
+    assert diagnosis(t) == "Waiting to download"
+    s.data.transfers[0] = t.clone()
+    let scene = ui.Scene.open<Msg>(256, 960.0, 640.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let details = ui.key("root").child("main").child("inspector").child("details-${t.id}-0")
+    assert scene.rect_of(details.child("activity").child("diagnosis").child("reason")).is_some()
+    t.outstanding = 3
+    assert diagnosis(t) == "Awaiting data"
+    t.peers = 0
+    t.outstanding = 0
+    t.connecting = 1
+    assert diagnosis(t) == "Connecting"
+}
+
+test "discovery is explicit, loopback only, and cancelled imports reset it" {
+    let s = fixture()
+    update(mut s, .Open(.AddForm))
+    update(mut s, .Metadata("/files/test.torrent"))
+    update(mut s, .Root("/files"))
+    assert !s.announce && s.connect.is_empty()
+    for addr in ["localhost:1", "127.0.0.2:1", "127.0.0.1:0", "[::1]:65536", "127.0.0.1:01"] {
+        update(mut s, .Connect(addr.clone()))
+        update(mut s, .Submit)
+        assert s.queued.is_none()
+    }
+    update(mut s, .Connect("[::1]:65535"))
+    update(mut s, .Announce)
+    update(mut s, .Pex)
+    update(mut s, .Submit)
+    let .Some(req) = s.queued else { assert false; return }
+    let .Ok(add) = try std.json.decode<Add>(req.body) else { assert false; return }
+    assert add.announce && add.pex && add.connect == "[::1]:65535"
+    update(mut s, .Cancel)
+    assert !s.pex && !s.announce && s.connect.is_empty() && s.queued.is_none()
+}
+
+test "discovery controls fit the minimum window and announce requires a click" {
+    let s = fixture()
+    update(mut s, .Open(.AddForm))
+    let scene = ui.Scene.open<Msg>(256, 960.0, 640.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let form = ui.key("root").child("main").child("inspector")
+    let discovery = form.child("discovery")
+    let .Some(peer) = scene.rect_of(discovery.child("manual").child("peer")) else { assert false; return }
+    let options = discovery.child("tracker").child("options")
+    let .Some(pex) = scene.rect_of(options.child("pex")) else { assert false; return }
+    let .Some(toggle) = scene.rect_of(options.child("announce")) else { assert false; return }
+    let .Some(submit) = scene.rect_of(form.child("submit").child("submit")) else { assert false; return }
+    assert peer.x + peer.w <= toggle.x && toggle.x + toggle.w <= pex.x && pex.x + pex.w <= 960.0
+    assert toggle.y + toggle.h <= submit.y && submit.y + submit.h <= 640.0
+    let x = toggle.x + 5.0
+    let y = toggle.y + 5.0
+    scene.input_with(mut s, .Down { x, y }, draw, on)
+    scene.input_with(mut s, .Up { x, y }, draw, on)
+    assert s.announce && !s.pex
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let .Some(current) = scene.rect_of(options.child("pex")) else { assert false; return }
+    scene.input_with(mut s, .Down { x: current.x + 5.0, y }, draw, on)
+    scene.input_with(mut s, .Up { x: current.x + 5.0, y }, draw, on)
+    assert s.announce && s.pex
+}
+
+test "peer signals preserve missing values, measured zeroes and transport scope" {
+    let old = fixture()
+    let p = old.data.transfers[0].peer_list[0].clone()
+    assert peer_link(p) == "—" && peer_signal(p).is_empty()
+    assert peer_slot(p) == "Slot —" && peer_queue(p) == "Pending —"
+    p.protocol = "v3"
+    p.transport = "unknown"
+    assert peer_link(p) == "—"
+    p.transport = "utp"
+    assert peer_link(p) == "µTP" && peer_signal(p) == "RTT —   ·   cwnd —   ·   Retries —"
+    let extra = r#""transport":"utp","protocol":"v2","unchoked":true,"pending":3,"utp_rtt_us":12500,"utp_window":32768,"retransmissions":0,"direction":"inbound""#
+    let .Some(data) = decode(example().replace(r#""direction":"inbound""#, extra)) else { assert false; return }
+    let peer = data.transfers[0].peer_list[0].clone()
+    assert peer_link(peer) == "µTP · v2" && peer_slot(peer) == "Upload open" && peer_queue(peer) == "3 pending"
+    assert peer_signal(peer) == "RTT 12.5 ms   ·   cwnd 32.0 KiB   ·   Retries 0"
+    peer.utp_rtt_us = .Some(0)
+    peer.retransmissions = .Some(4)
+    assert peer_signal(peer) == "RTT —   ·   cwnd 32.0 KiB   ·   Retries 4"
+    peer.utp_rtt_us = .Some(350)
+    assert peer_signal(peer).starts_with("RTT 350 µs")
+    peer.transport = "tcp"
+    peer.protocol = "v1"
+    peer.unchoked = .Some(false)
+    peer.pending = .Some(0)
+    assert peer_link(peer) == "TCP · v1" && peer_signal(peer).is_empty()
+    assert peer_slot(peer) == "Choked" && peer_queue(peer) == "0 pending"
+}
+
+test "mixed peer rows fit both densities and arrow keys still select transfers" {
+    let s = fixture()
+    let p = s.data.transfers[0].peer_list[0].clone()
+    p.transport = "utp"
+    p.protocol = "v2"
+    p.address = "[::1]:65535"
+    p.utp_rtt_us = .Some(38500)
+    p.retransmissions = .Some(2)
+    p.utp_window = .Some(16384)
+    s.data.transfers[0].peer_list.push(move p)
+    s.data.transfers[0].peers = 2
+    let second = s.data.transfers[0].clone()
+    second.id = "abcd12340123456789abcdef0123456789abcdef"
+    let id = second.id.clone()
+    s.data.transfers.push(move second)
+    update(mut s, .Open(.Peers))
+    for width in [960.0f32, 1140.0, 1320.0] {
+        let scene = ui.Scene.open<Msg>(256, width, 640.0)
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+        let inspector = ui.key("root").child("main").child("inspector")
+        let peer = inspector.child("peers-${s.selected}").child("peer-1")
+        let .Some(address) = scene.rect_of(peer.child("link").child("address")) else { assert false; return }
+        let .Some(up) = scene.rect_of(peer.child("link").child("up")) else { assert false; return }
+        let .Some(signal) = scene.rect_of(peer.child("metrics").child("signal")) else { assert false; return }
+        assert signal.y + signal.h <= 640.0
+        assert address.w >= 125.0 && up.x + up.w <= width && signal.w >= 290.0
+        assert scene.rect_of(peer.child("demand")).is_some() == (width < 1140.0)
+    }
+    update(mut s, .Step(true))
+    assert s.selected == id && s.panel is .Activity
+}
+
+test "PEX is opt-in per import and read-only snapshots revoke it" {
+    let s = fixture()
+    update(mut s, .Open(.AddForm))
+    update(mut s, .Root("/files"))
+    update(mut s, .Metadata("/files/archive.torrent"))
+    assert !s.pex
+    update(mut s, .Pex)
+    update(mut s, .Submit)
+    let .Some(req) = std.mem.replace(mut s.queued, .None) else { assert false; return }
+    let .Ok(add) = try std.json.decode<Add>(req.body) else { assert false; return }
+    assert add.pex && !add.announce && add.connect.is_empty()
+    s.writing = true
+    receive(mut s, .Accepted, 11)
+    assert !s.pex && s.panel is .Activity
+    let snapshot = s.data.clone()
+    accept(mut s, snapshot.clone(), 12)
+    update(mut s, .Open(.AddForm))
+    assert !s.pex
+    update(mut s, .Pex)
+    snapshot.read_only = true
+    accept(mut s, move snapshot, 13)
+    update(mut s, .Open(.AddForm))
+    update(mut s, .Pex)
+    update(mut s, .Submit)
+    assert !s.pex && s.queued.is_none() && s.panel is .Activity
+}
+
+test "tracker inspector distinguishes legacy, disabled, active and private PEX" {
+    let s = fixture()
+    assert pex_status(s.data.transfers[0]) == "Not reported by daemon"
+    let prefix = r#""private_torrent":false"#
+    let .Some(off) = decode(example().replace(prefix, r#""private_torrent":false,"pex":false"#)) else { assert false; return }
+    let disabled = off.transfers[0]
+    assert pex_status(disabled) == "Off"
+    assert disabled.pex_sent == 0 && disabled.pex_received == 0 && disabled.pex_dials == 0
+    let fields = r#""private_torrent":false,"pex":true,"pex_received":12,"pex_sent":8,"pex_dials":3"#
+    let .Some(data) = decode(example().replace(prefix, fields)) else { assert false; return }
+    accept(mut s, move data, 11)
+    let t = s.data.transfers[0].clone()
+    assert pex_status(t) == "Enabled" && t.pex_received == 12 && t.pex_sent == 8 && t.pex_dials == 3
+    t.private_torrent = true
+    assert pex_status(t) == "Private torrent · trackers only"
+    s.data.read_only = true
+    update(mut s, .Open(.Trackers))
+    let scene = ui.Scene.open<Msg>(256, 960.0, 640.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let panel = ui.key("root").child("main").child("inspector").child("trackers-${s.selected}").child("discovery")
+    let .Some(left) = scene.rect_of(panel.child("trackers")) else { assert false; return }
+    let counts = panel.child("pex").child("counts")
+    let .Some(first) = scene.rect_of(counts.child("Received")) else { assert false; return }
+    let .Some(last) = scene.rect_of(counts.child("Dials")) else { assert false; return }
+    assert left.x + left.w <= first.x && first.x + first.w <= last.x
+    assert last.x + last.w <= 960.0 && last.y + last.h <= 640.0
+}

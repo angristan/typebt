@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+inc=$(dirname "$0")/../include
+IFS=: read -ra dirs <<< "${TYPEBT_UI_LIBS:?set the colon-separated desktop library directories}"
+flags=()
+for dir in "${dirs[@]}"; do
+  [[ $dir = /* && -d $dir ]] || exit 1
+  flags+=("-L$dir" "-Wl,-rpath,$dir")
+done
+exec clang -nobuiltininc -isystem "$inc/builtin" -isystem "$inc/libc" \
+  -isystem "$inc" -isystem "$inc/freetype2" -isystem "$inc/harfbuzz" \
+  -DUI_LINUX_HAS_SHELL=1 -DUI_LINUX_HAS_TEXT=1 -DUI_LINUX_HAS_WGPU=1 \
+  -Qunused-arguments "${flags[@]}" "$@"

@@ -1,0 +1,75 @@
+namespace ribbon
+
+// Loaded only in the temporary workspace assembled by tests/live.py.
+test "disposable Unix daemon accepts desktop commands and preserves the payload" {
+    provide { std.sys.Host, std.os.Libc } {
+        let .Some(dir) = std.sys.Env.var("TYPEBT_TEST_DIR") else { assert false; return }
+        let target = Endpoint.Local("$dir/state")
+        let path = "$dir/state/token"
+        let viewer = "$dir/state/viewer-token"
+        let input = std.sync.Channel.new<Request>(1)
+        defer input.release()
+
+        let alias = Endpoint.Local("$dir/state-alias")
+        assert (try exchange(alias, path, Request {}, input)).is_err()
+        let .Ok(.Data(initial)) = try exchange(target, path, Request {}, input) else { assert false; return }
+        assert initial.transfers.is_empty() && !initial.read_only
+        let state = State {}
+        accept(mut state, move initial, 1)
+        update(mut state, .Open(.AddForm))
+        update(mut state, .Metadata("$dir/data/Operator controls.bin.torrent"))
+        update(mut state, .Root("$dir/data"))
+        update(mut state, .Submit)
+        let .Some(add) = state.queued else { assert false; return }
+        assert (try exchange(target, path, add, input)) is .Ok(.Accepted)
+
+        let .Ok(.Data(read)) = try exchange(target, viewer, Request {}, input) else { assert false; return }
+        assert read.read_only && read.transfers.len() == 1
+        let supports_pex = read.transfers[0].pex.is_some()
+        assert read.transfers[0].pex != .Some(true)
+        let id = read.transfers[0].id.clone()
+        accept(mut state, move read, 2)
+        update(mut state, .Change(id.clone(), "pause"))
+        assert state.queued.is_none()
+        let .Ok(.Files(page)) = try exchange(target, viewer,
+            Request { page: true, path: "transfers/$id/files?offset=0" }, input) else { assert false; return }
+        assert page.file_count == 1 && page.files.len() == 1
+
+        for action in ["pause", "resume", "recheck", "remove"] {
+            let .Ok(.Data(data)) = try exchange(target, path, Request {}, input) else { assert false; return }
+            accept(mut state, move data, 3)
+            if action == "remove" { update(mut state, .Open(.Confirm(id.clone()))) }
+            update(mut state, .Change(id.clone(), action.clone()))
+            let .Some(req) = std.mem.replace(mut state.queued, .None) else { assert false; return }
+            assert (try exchange(target, path, req, input)) is .Ok(.Accepted)
+        }
+        let .Ok(.Data(after)) = try exchange(target, path, Request {}, input) else { assert false; return }
+        assert after.transfers.is_empty()
+        assert std.sys.Fs.exists("$dir/data/Operator controls.bin") ?? false
+
+        let .Some(peer) = std.sys.Env.var("TYPEBT_TEST_PEER") else { assert false; return }
+        accept(mut state, move after, 4)
+        for name in ["Manual.bin", "Tracked.bin"] {
+            update(mut state, .Open(.AddForm))
+            update(mut state, .Metadata("$dir/data/$name.torrent"))
+            update(mut state, .Root("$dir/data"))
+            update(mut state, .Mode(false))
+            if name == "Manual.bin" {
+                update(mut state, .Connect(peer.clone()))
+                if supports_pex { update(mut state, .Pex) }
+            }
+            else { update(mut state, .Announce) }
+            update(mut state, .Submit)
+            let .Some(req) = std.mem.replace(mut state.queued, .None) else { assert false; return }
+            let .Ok(.Accepted) = try exchange(target, path, req, input) else { assert false; return }
+            state.writing = true
+            receive(mut state, .Accepted, 5)
+            assert !state.pex
+            let .Ok(.Data(live)) = try exchange(target, path, Request {}, input) else { assert false; return }
+            if supports_pex {
+                for t in live.transfers { assert t.pex == .Some(t.name == "Manual.bin") }
+            }
+            accept(mut state, move live, 6)
+        }
+    }
+}

@@ -1,0 +1,316 @@
+namespace ribbon
+
+priv fn add_form(s: State, mut v: ui.View<Msg>) {
+    v.row("mode", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        label(mut v, "Add torrent", 20.0, s.colors.ink, true)
+        v.rect("space", ui.Box {})
+        button(s, mut v, "seed", if s.seed { "✓  Seed existing files" } else { "Seed existing files" }, .Mode(true))
+        button(s, mut v, "download", if !s.seed { "✓  Download to disk" } else { "Download to disk" }, .Mode(false))
+    }
+    v.row("paths", ui.Box { gap: 16.0 }) { mut v =>
+        v.col("torrent", ui.Box { gap: 6.0 }) { mut v =>
+            label(mut v, "Torrent file", 13.0, s.colors.muted)
+            field(s, mut v, "metadata", "/path/to/file.torrent", s.metadata, .Fill, { move p => Msg.Metadata(move p) })
+        }
+        v.col("destination", ui.Box { gap: 6.0 }) { mut v =>
+            label(mut v, "Data root", 13.0, s.colors.muted)
+            field(s, mut v, "data", "/path/to/directory", s.root, .Fill, { move p => Msg.Root(move p) })
+        }
+    }
+    v.row("discovery", ui.Box { gap: 16.0, align: .End }) { mut v =>
+        v.col("manual", ui.Box { gap: 6.0 }) { mut v =>
+            label(mut v, "Local peer (optional)", 13.0, s.colors.muted)
+            field(s, mut v, "peer", "127.0.0.1:PORT or [::1]:PORT", s.connect, .Fill, { move p => Msg.Connect(move p) })
+        }
+        v.col("tracker", ui.Box { gap: 6.0 }) { mut v =>
+            label(mut v, "Loopback discovery", 13.0, s.colors.muted)
+            v.row("options", ui.Box { gap: 8.0 }) { mut v =>
+                discovery_toggle(s, mut v, "announce", "Trackers", s.announce, .Announce)
+                discovery_toggle(s, mut v, "pex", "Peer exchange", s.pex, .Pex)
+            }
+        }
+    }
+    label(mut v, "Private torrents: enable trackers only. Leave the peer blank and peer exchange (PEX) off.", 13.0, s.colors.muted)
+    v.row("submit", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        cell(mut v, "hint", "Use absolute paths under the allowed root.", 0.0, s.colors.muted)
+        if !s.writing { button(s, mut v, "cancel", "Cancel", .Cancel) }
+        if writable(s) { button(s, mut v, "submit", if s.seed { "Add seed" } else { "Start download" }, .Submit, true) }
+    }
+}
+
+priv fn discovery_toggle(s: State, mut v: ui.View<Msg>, key: str, name: str, enabled: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        color: .Some(rgb(if enabled { s.colors.down } else { s.colors.ink }))
+        bg: .Some(rgb(if enabled { s.colors.selected } else { s.colors.canvas }))
+        hover_bg: .Some(rgb(s.colors.hover)), border: .Some(rgb(if enabled { s.colors.down } else { s.colors.split }))
+        border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(10.0, 9.0), font: font(13.0, enabled)
+    })
+    let text = if enabled { "✓ $name" } else { "$name: off" }
+    v.button_box(key, text, .Hug, .fixed(34.0), st, move msg)
+}
+
+priv fn pex_status(t: Transfer) -> str {
+    if t.private_torrent { return "Private torrent · trackers only" }
+    let .Some(enabled) = t.pex else { return "Not reported by daemon" }
+    if enabled { "Enabled" } else { "Off" }
+}
+
+priv fn discovery_details(s: State, t: Transfer, mut v: ui.View<Msg>) {
+    v.row("discovery", ui.Box { gap: 24.0 }) { mut v =>
+        v.col("trackers", ui.Box { gap: 8.0 }) { mut v =>
+            label(mut v, "Trackers", 16.0, s.colors.ink, true)
+            label(mut v, if t.tracker_status.is_empty() { "Status unavailable" } else { t.tracker_status.clone() }, 14.0, s.colors.ink)
+            let count = if t.tracker_count == 1 { "1 tracker" } else { "${t.tracker_count} trackers" }
+            label(mut v, "$count listed   ·   Listen port ${t.listen_port}", 13.0, s.colors.muted)
+            label(mut v, if t.private_torrent { "Private torrent" } else { "Public torrent" }, 13.0, s.colors.muted)
+        }
+        v.col("pex", ui.Box { gap: 8.0 }) { mut v =>
+            label(mut v, "Peer exchange (PEX)", 16.0, s.colors.ink, true)
+            let active = t.pex == .Some(true) && !t.private_torrent
+            label(mut v, pex_status(t), 14.0, if active { s.colors.up } else { s.colors.muted }, active)
+            if t.pex.is_some() && !t.private_torrent {
+                v.row("counts", ui.Box { gap: 12.0 }) { mut v =>
+                    let labels = ["Received", "Sent", "Dials"]
+                    let counts = [t.pex_received, t.pex_sent, t.pex_dials]
+                    for i in 0..3 {
+                        v.col(labels[i], ui.Box { gap: 4.0 }) { mut v =>
+                            label(mut v, labels[i], 13.0, s.colors.muted)
+                            label(mut v, "${counts[i]}", 14.0, s.colors.ink, true)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn value(p: Point, lane: u64) -> u64 {
+    match lane {
+        0 => p.peers
+        1 => p.interested
+        2 => p.down
+        _ => p.up
+    }
+}
+
+priv fn chart(s: State, t: Transfer, mut v: ui.View<Msg>) {
+    let labels: [str; 4] = ["Peers", "Interested", "Down", "Up"]
+    let colors: [u32; 4] = [s.colors.track, s.colors.want, s.colors.down, s.colors.up]
+    let readings: [u64; 4] = [t.peers, t.interested, t.down_rate, t.up_rate]
+    let width = std.f32.max(90.0, v.width() - 838.0)
+    v.col("history", ui.Box { gap: 7.0 }) { mut v =>
+        for i in 0..4 {
+            let peak: u64 = 1
+            for p in s.history { peak = std.num.max(peak, value(p, i)) }
+            v.row(labels[i], ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                cell(mut v, "label", labels[i], 78.0, s.colors.muted)
+                v.canvas("plot", ui.Size { w: width, h: 24.0 }) { mut c, _time =>
+                    let line = ui.canvas.StrokeStyle { width: 1.0, ink: rgb(s.colors.line) }
+                    c.line(pt(0.0, 23.0), pt(width, 23.0), line)
+                    let dx = width / 60.0
+                    for p in s.history {
+                        let age = s.data.observed_ms / 1000 - p.at / 1000
+                        if age >= 60 || value(p, i) == 0 { continue }
+                        let x = width - (age.to_f32() + 0.5) * dx
+                        let h = 21.0 * value(p, i).to_f32() / peak.to_f32()
+                        c.line(pt(x, 23.0), pt(x, 22.0 - h), ui.canvas.StrokeStyle { width: dx * 0.8, ink: rgb(colors[i]) })
+                    }
+                }
+                label(mut v, if i < 2 { "${readings[i]}" } else { rate(readings[i]) }, 13.0, if i >= 2 && readings[i] == 0 { s.colors.muted } else { s.colors.ink }, true)
+            }
+        }
+        v.row("time", ui.Box { pad: ui.Insets.xy(88.0, 0.0), justify: .SpaceBetween }) { mut v =>
+            label(mut v, "60s ago", 12.0, s.colors.muted)
+            label(mut v, "Latest", 12.0, s.colors.muted)
+        }
+    }
+}
+
+priv fn activity(s: State, t: Transfer, mut v: ui.View<Msg>) {
+    v.row("activity", ui.Box { gap: 30.0 }) { mut v =>
+        v.col("diagnosis", ui.Box { w: .fixed(336.0), gap: 8.0 }) { mut v =>
+            label(mut v, diagnosis(t), 20.0, s.colors.ink, true)
+            if !t.reason.is_empty() {
+                let reason = v.style(ui.Style { color: .Some(rgb(s.colors.muted)), font: font(13.0, false) })
+                v.text_box("reason", t.reason, .Fill, .Hug, reason)
+            }
+            label(mut v, "${t.verified_pieces} of ${t.pieces} pieces verified · ${progress(t)}", 13.0, s.colors.muted)
+            if t.state == "downloading" {
+                label(mut v, "${t.peers} connected, ${t.outstanding} blocks requested", 13.0, s.colors.muted)
+            } else {
+                label(mut v, "${t.peers} connected, ${t.interested} interested, ${t.pending} pending", 13.0, s.colors.muted)
+            }
+            label(mut v, "Received ${bytes(t.downloaded)} · Sent ${bytes(t.uploaded)}", 13.0, s.colors.muted)
+            label(mut v, "Cache: ${t.cache_hits} hits · ${t.cache_misses} misses", 13.0, s.colors.muted)
+        }
+        chart(s, t, mut v)
+    }
+}
+
+priv fn tab(s: State, mut v: ui.View<Msg>, name: str, active: bool, move panel: Panel) {
+    v.col(name, ui.Box { w: .Hug, gap: 7.0 }) { mut v =>
+        v.on_click(.Open(move panel))
+        label(mut v, name, 13.0, if active { s.colors.ink } else { s.colors.muted }, active)
+        v.rect("underline", ui.Box { h: .fixed(2.0), style: fill(mut v, if active { s.colors.brand } else { s.colors.canvas }) })
+    }
+}
+
+priv fn detail(s: State, t: Transfer, mut v: ui.View<Msg>) {
+    v.row("title", ui.Box { gap: 9.0, align: .Center }) { mut v =>
+        cell(mut v, "title", t.name, 0.0, s.colors.ink, 16.0, true)
+        if writable(s) && !(s.panel is .Confirm) {
+            let paused = t.state == "paused"
+            button(s, mut v, "toggle", if paused { "Resume" } else { "Pause" },
+                .Change(t.id.clone(), if paused { "resume" } else { "pause" }))
+            button(s, mut v, "recheck", "Recheck", .Change(t.id.clone(), "recheck"))
+            button(s, mut v, "remove", "Remove…", .Open(.Confirm(t.id.clone())))
+        }
+    }
+    if s.panel is .Confirm(id) {
+        label(mut v, "Remove this session entry?", 20.0, s.colors.ink, true)
+        cell(mut v, "hash", id, 0.0, s.colors.muted)
+        label(mut v, "Files on disk will be kept.", 14.0, s.colors.ink)
+        v.row("confirm", ui.Box { gap: 10.0 }) { mut v =>
+            if !s.writing { button(s, mut v, "cancel", "Cancel", .Cancel) }
+            if writable(s) && t.id == id { button(s, mut v, "remove", "Remove entry", .Change(id.clone(), "remove"), true) }
+        }
+        return
+    }
+    v.row("tabs", ui.Box { gap: 24.0 }) { mut v =>
+        tab(s, mut v, "Activity", s.panel is .Activity, .Activity)
+        tab(s, mut v, "Peers", s.panel is .Peers, .Peers)
+        tab(s, mut v, "Trackers", s.panel is .Trackers, .Trackers)
+        tab(s, mut v, "Files", s.panel is .Files, .Files)
+    }
+    if s.panel is .Files { file_header(s, t, mut v) }
+    let gap: f32 = if s.panel is .Files { if writable(s) { 7.0 } else { 11.0 } } else { 8.0 }
+    // File and peer lists scroll independently, even on the first page.
+    let scroll = if s.panel is .Peers { "peers-${t.id}" }
+        else if s.panel is .Trackers { "trackers-${t.id}" }
+        else { "details-${t.id}-${s.offset}" }
+    v.scroll(scroll, ui.Box { h: .Fill, gap }) { mut v =>
+        match s.panel {
+            .Activity => activity(s, t, mut v)
+            .Peers => peer_rows(s, t, mut v)
+            .Trackers => discovery_details(s, t, mut v)
+            .Files => files(s, t, mut v)
+            .AddForm | .Confirm => ()
+        }
+    }
+}
+
+priv fn inspector(s: State, mut v: ui.View<Msg>) {
+    if s.selected.is_empty() && !(s.panel is .AddForm) { return }
+    rule(s, mut v, "split")
+    v.col("inspector", ui.Box { h: .fixed(306.0), pad: ui.Insets.xy(24.0, 18.0), gap: if s.panel is .AddForm { 12.0 } else { 16.0 } }) { mut v =>
+        if s.panel is .AddForm { add_form(s, mut v) }
+        else {
+            for t in s.data.transfers { if t.id == s.selected { detail(s, t, mut v) } }
+        }
+    }
+}
+
+priv fn file_header(s: State, t: Transfer, mut v: ui.View<Msg>) {
+    v.row("pages", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        label(mut v, "${t.file_count} files · ${bytes(t.size)} · ${bytes(t.read_bytes)} read", 14.0, s.colors.ink, true)
+        v.rect("space", ui.Box {})
+        if s.offset >= 128 { button(s, mut v, "prev", "Previous", .Page(s.offset - 128)) }
+        if t.file_count > 128 {
+            label(mut v, "Page ${s.offset / 128 + 1}", 13.0, s.colors.muted)
+            if s.offset < t.file_count && t.file_count - s.offset > 128 { button(s, mut v, "next", "Next", .Page(s.offset + 128)) }
+        }
+    }
+}
+
+priv fn files(s: State, t: Transfer, mut v: ui.View<Msg>) {
+    if s.page is .Some(page) { file_rows(s, page.files, mut v) }
+    else if s.offset == 0 && !t.files.is_empty() { file_rows(s, t.files, mut v) }
+    else if !s.page_error.is_empty() { button(s, mut v, "retry", "${s.page_error} Retry", .Page(s.offset)) }
+    else if t.file_count > 0 { label(mut v, "Loading files…", 14.0, s.colors.muted) }
+}
+
+priv fn file_rows(s: State, entries: [Entry], mut v: ui.View<Msg>) {
+    for i in 0..entries.len() {
+        let f = entries[i]
+        v.row("file-$i", ui.Box { align: .Center }) { mut v =>
+            cell(mut v, "path", f.path, 0.0, s.colors.ink)
+            if f.padding { label(mut v, "Padding   ", 13.0, s.colors.muted) }
+            label(mut v, bytes(f.length), 13.0, s.colors.muted)
+        }
+    }
+}
+
+priv fn peer_link(p: Peer) -> str {
+    let transport = match p.transport {
+        "tcp" => "TCP"
+        "utp" => "µTP"
+        _ => ""
+    }
+    let version = if p.protocol == "v1" || p.protocol == "v2" { p.protocol.clone() } else { "" }
+    if transport.is_empty() { return if version.is_empty() { "—" } else { version } }
+    if version.is_empty() { return transport }
+    "$transport · $version"
+}
+
+priv fn peer_slot(p: Peer) -> str {
+    let .Some(open) = p.unchoked else { return "Slot —" }
+    if open { "Upload open" } else { "Choked" }
+}
+
+priv fn peer_queue(p: Peer) -> str {
+    let .Some(n) = p.pending else { return "Pending —" }
+    "$n pending"
+}
+
+// Zero RTT is the transport's initial value before its first measurement.
+// TCP snapshots also carry zeroes in these fields; omit them entirely.
+priv fn peer_signal(p: Peer) -> str {
+    if p.transport != "utp" { return "" }
+    let rtt = "—"
+    if p.utp_rtt_us is .Some(us) && us > 0 {
+        rtt = if us < 1000 { "$us µs" } else { "${std.text.fmt_f64_fixed(us.to_f64() / 1000.0, 1)} ms" }
+    }
+    let window = if p.utp_window is .Some(n) { bytes(n) } else { "—" }
+    let retries = if p.retransmissions is .Some(count) { "$count" } else { "—" }
+    "RTT $rtt   ·   cwnd $window   ·   Retries $retries"
+}
+
+priv fn peer_rows(s: State, t: Transfer, mut v: ui.View<Msg>) {
+    if t.peer_list.is_empty() {
+        label(mut v, if t.peers == 0 { "No connected peers" } else { "Peer details unavailable" }, 14.0, s.colors.muted)
+        return
+    }
+    let narrow = v.width() < 1140.0
+    for i in 0..t.peer_list.len() {
+        let p = t.peer_list[i]
+        if i > 0 { rule(s, mut v, "separator-$i") }
+        v.col("peer-$i", ui.Box { gap: 4.0 }) { mut v =>
+            v.row("link", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                cell(mut v, "address", p.address, 0.0, s.colors.ink, 14.0, true)
+                cell(mut v, "transport", peer_link(p), 84.0, s.colors.ink)
+                cell(mut v, "direction", if p.direction == "inbound" { "Inbound" } else { "Outbound" }, 78.0, s.colors.muted)
+                if !narrow { peer_demand(s, p, mut v) }
+                cell(mut v, "down", "↓ ${rate(p.down_rate)}", 108.0, rate_color(s.colors, p.down_rate, false))
+                cell(mut v, "up", "↑ ${rate(p.up_rate)}", 108.0, rate_color(s.colors, p.up_rate, true))
+            }
+            if narrow {
+                v.row("demand", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                    peer_demand(s, p, mut v)
+                }
+            }
+            v.row("metrics", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+                let totals = "Sent ${bytes(p.uploaded)}   ·   Received ${bytes(p.downloaded)}"
+                cell(mut v, "totals", totals, 268.0, s.colors.muted, 12.0)
+                if p.transport == "utp" {
+                    cell(mut v, "signal", peer_signal(p), 0.0, s.colors.muted, 12.0)
+                }
+            }
+        }
+    }
+}
+
+priv fn peer_demand(s: State, p: Peer, mut v: ui.View<Msg>) {
+    cell(mut v, "interest", if p.interested { "Interested" } else { "Not interested" }, 108.0, s.colors.muted)
+    cell(mut v, "slot", peer_slot(p), 94.0, s.colors.muted)
+    cell(mut v, "pending", peer_queue(p), 86.0, s.colors.muted)
+}

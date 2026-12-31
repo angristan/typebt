@@ -1,0 +1,117 @@
+# TypeBT Desktop
+
+Run the native Blood window against a daemon owned by your account. From
+the repository root, use one of:
+
+```sh
+desktop/.tools/typebt-desktop --state /absolute/path/to/state
+desktop/.tools/typebt-desktop --viewer /absolute/path/to/state
+```
+
+Both commands use `control.sock` inside the daemon's private state directory
+(0700). The path must be absolute and canonical. The client checks the Unix
+peer's UID before sending the bearer from `token` or `viewer-token` (0600).
+Viewer mode and `read_only` snapshots each disable writes.
+
+For a TCP-only daemon, pass `http://127.0.0.1:PORT /absolute/path/to/token`
+instead. Use this only with a trusted listener: TCP cannot verify the peer's
+account. Never pass the bearer itself on the command line.
+
+Use **Ctrl/Cmd+F** to search and **↑/↓** to change selection.
+Select a column heading to sort, then select it again to reverse the order.
+Use the sidebar to switch themes for this session. The inspector
+shows the daemon's reason, peer and tracker details, and files in pages of
+128. Activity keeps up to 60 seconds of observations for the selection.
+Blank time before the first sample means there is no history. **Add torrent**
+takes absolute metadata and data paths inside the daemon's allowed root.
+For direct discovery, enter `127.0.0.1:PORT` or `[::1]:PORT` (1–65535).
+Tracker announcements are off by default. Private torrents require loopback
+tracker discovery and a blank peer field. **Remove** keeps the payload.
+Cancel withdraws a queued request until the client dispatches it.
+
+**Peers** shows transport and BitTorrent version for each connection.
+Interest, upload slots and pending requests describe what this peer wants
+from us. For µTP, RTT is the round-trip time, cwnd is the congestion
+window in bytes and retries count retransmitted datagrams. A dash means
+the daemon has no measurement or omitted the field.
+
+## Reproduce the offline Linux check
+
+Build the release daemon first (`scripts/check` from the repository root).
+For x86-64 NixOS with the `dogrun` launcher, set three paths to existing,
+trusted inputs before invoking `desktop/tests/offline`:
+
+```sh
+export TYPEBT_OFFLINE_TOOLCHAIN=/path/to/blood-0.0.28/libexec/blood
+export TYPEBT_OFFLINE_CACHE=/path/to/blood-package-cache
+export TYPEBT_OFFLINE_HEADERS=/path/to/desktop-sdk/include
+desktop/tests/offline --review
+```
+
+The toolchain directory contains `blood`, `std-store` and `share`. The helper
+defaults to `.tools` in the repository root. Supply a package cache matching
+`desktop/package.lock` with its hidden provenance receipts intact. The SDK
+include directory contains XCB, WebGPU, xkbcommon, Wayland, Fontconfig,
+FreeType and HarfBuzz headers. Stage these inputs in a disposable checkout
+that contains no credentials.
+
+The UI package is locked at `c3b7430d145ebedb7248e0b92a86780d14c8c211`
+with BLAKE3 `7cda25d0f2e611193ac7998adc1b53ac2fc0fe71621ee56f2705c575b18e3605`.
+The helper stages copies of the inputs in an ignored temporary directory,
+removes them on exit, and runs all builds and tests inside offline Dogrun.
+It uses Clang 21, wgpu-native 29, Mesa's software Vulkan driver, FreeType,
+HarfBuzz, Fontconfig and DejaVu Sans. No desktop session or hardware GPU is
+required for the check. Dogrun needs its private loopback interface enabled.
+
+`desktop/build` checks and lints the nested workspace, runs native Blood
+tests and builds `desktop/.tools/typebt-desktop` in release mode. On Nix the
+helper supplies `TYPEBT_UI_HEADERS`, `TYPEBT_LIBC_HEADERS` and a colon-separated
+`TYPEBT_UI_LIBS` to assemble a temporary Clang prefix for Blood's C header
+checks. A compiler-only build on another host can use `desktop/build` with
+a populated matching package cache, Clang and the Blood desktop UI system
+dependencies. On macOS this requires the Apple SDK. Only Linux headless
+execution has been verified.
+
+## What the live test checks
+
+`desktop/tests/live.py` uses Python's standard library. The helper runs it with
+`--native-actions`, which compiles `tests/commands.blood` alongside a
+temporary copy of the desktop sources. That test drives the desktop reducer
+and transport through add, pause, resume, recheck, remove and a viewer read.
+It also rejects a symlinked state directory. A second disposable daemon
+seeds two generated downloads. One uses a direct peer and one discovers
+the seed through a local HTTP tracker. The harness verifies both published
+files byte for byte.
+
+The Python harness starts a fresh daemon, generates torrents and payloads,
+checks viewer write denial and removal safety, and connects a local peer
+that requests and verifies blocks. Ten real session rows include uploads,
+waiting downloads, a paused transfer and a deliberately damaged seed. The
+first row has 129 files. The harness checks deferred files, both pages and
+the switch to session-wide deferral at 65 transfers. It stops the daemon
+and removes the fixture directory on exit.
+
+With `--review`, these 2640×1680 PNGs remain under `desktop/.tools/review/`:
+
+- `activity.png`: operator controls and a live upload.
+- `dark.png`: dark theme sorted by upload speed.
+- `files.png`: read-only file inspector after fetching offset 0.
+- `viewer.png`: read-only activity after the peer disconnects.
+
+For a daemon with µTP support, add `--utp-peers` to the offline command.
+For example, `desktop/tests/offline --review --utp-peers --daemon /workspace/build/typebtd-utp`
+uses the specified binary inside Dogrun. A TCP reader and a second µTP
+seed connect to the same transfer. The harness saves `peers.png` at
+1320×840 and `compact-peers.png` at 960×640, both at 2× scale.
+
+The harness also renders the add form and discards that image.
+The test waits for live observations or the requested file page. Rates,
+timings and progress at pause can vary. Omit `--review` to discard new
+captures. Keep the binary and PNGs out of Git.
+
+To repeat only the live rendering with an existing build inside an
+equivalent Linux sandbox, configure the same Vulkan driver and font paths
+as `tests/offline` and run `python3 -I -B desktop/tests/live.py --review`.
+This skips recompiling the native command test. The default daemon is
+`build/typebtd`. Pass `--daemon /absolute/path/to/typebtd` to check a
+different trusted release build.

@@ -1,0 +1,289 @@
+namespace ribbon
+
+priv enum Panel { Activity, Peers, Trackers, Files, AddForm, Confirm(str) }
+
+priv enum Msg {
+    Sort(str)
+    Theme
+    Filter(str)
+    Search(str)
+    Find
+    Select(str)
+    Step(bool)
+    Open(Panel)
+    Metadata(str)
+    Root(str)
+    Connect(str)
+    Announce
+    Pex
+    Mode(bool)
+    Page(u64)
+    Submit
+    Change(str, str)
+    Cancel
+    Dismiss
+}
+
+@derive(Copy)
+priv struct Point {
+    at: u64
+    peers: u64
+    interested: u64
+    down: u64
+    up: u64
+}
+
+priv struct State {
+    data: Snapshot = Snapshot { sequence: 0, observed_ms: 0, read_only: true, transfers: [] }
+    colors: Palette = Palette {}
+    sort_key: str = ""
+    descending: bool = false
+    filter: str = "all"
+    search: str = ""
+    selected: str = ""
+    reveal: bool = false
+    history: Vec<Point> = []
+    panel: Panel = .Activity
+    metadata: str = ""
+    root: str = ""
+    connect: str = ""
+    announce: bool = false
+    pex: bool = false
+    seed: bool = true
+    viewer: bool = false
+    online: bool = false
+    connection: str = "Connecting…"
+    notice: str = ""
+    last_change: u64 = 0
+    next: u64 = 0
+    reading: bool = false
+    writing: bool = false
+    offset: u64 = 0
+    page: Option<FilePage> = .None
+    generation: u64 = 0
+    fetching: Option<PageRequest> = .None
+    page_error: str = ""
+    queued: Option<Request> = .None
+}
+
+// Sort once per snapshot or header press. The table, keyboard navigation and
+// selection fallback all walk this same order. Undefined fractions stay last.
+priv fn fraction_order(a: u64, b: u64, c: u64, d: u64, descending: bool) -> std.Ordering {
+    if b == 0 { return if d == 0 { .Equal } else { .Greater } }
+    if d == 0 { return .Less }
+    let x = a.to_f64() / b.to_f64()
+    let y = c.to_f64() / d.to_f64()
+    if x == y { .Equal } else if (x < y) == descending { .Greater } else { .Less }
+}
+
+// Compare without allocating two lowercase names for each comparison.
+priv fn name_order(a: str, b: str) -> std.Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let x = std.text.ascii_lower(a.byte(i))
+        let y = std.text.ascii_lower(b.byte(i))
+        if x != y { return x.cmp(y) }
+    }
+    a.len().cmp(b.len())
+}
+
+priv fn compare(a: Transfer, b: Transfer, key: str, descending: bool) -> std.Ordering {
+    let order = match key {
+        "name" => name_order(a.name, b.name)
+        "state" => std.text.cmp(title(a.state), title(b.state))
+        "size" => a.size.cmp(b.size)
+        "peers" => a.peers.cmp(b.peers)
+        "down" => a.down_rate.cmp(b.down_rate)
+        "up" => a.up_rate.cmp(b.up_rate)
+        "progress" => return fraction_order(a.verified_bytes, a.size, b.verified_bytes, b.size, descending)
+        "ratio" => return fraction_order(a.uploaded, a.downloaded, b.uploaded, b.downloaded, descending)
+        _ => return .Equal
+    }
+    if descending { order.reverse() } else { order }
+}
+
+priv fn reorder(mut s: State) {
+    if s.sort_key.is_empty() { return }
+    let key = s.sort_key.clone()
+    let descending = s.descending
+    s.data.transfers.sort_by({ a, b => compare(a, b, key, descending) })
+}
+
+priv fn matches(s: State, t: Transfer) -> bool {
+    (s.filter == "all" || s.filter == t.state) &&
+        (s.search.is_empty() || std.text.ascii_lower_str(t.name).contains(std.text.ascii_lower_str(s.search.trim())))
+}
+
+priv fn choose(mut s: State, id: str) {
+    if s.selected != id {
+        s.selected = id.clone()
+        s.reveal = true
+        s.history.clear()
+        reset_page(mut s, 0)
+        if !(s.panel is .AddForm) { s.panel = .Activity }
+    }
+}
+
+priv fn reconcile(mut s: State) {
+    let first = ""
+    for t in s.data.transfers {
+        if matches(s, t) {
+            if s.selected == t.id { return }
+            if first.is_empty() { first = t.id.clone() }
+        }
+    }
+    choose(mut s, first)
+}
+
+priv fn step(mut s: State, forward: bool) {
+    let previous = ""
+    let pick = ""
+    for t in s.data.transfers {
+        if !matches(s, t) { continue }
+        if forward && previous == s.selected { pick = t.id.clone(); break }
+        if !forward && t.id == s.selected { pick = previous.clone(); break }
+        previous = t.id.clone()
+    }
+    if !pick.is_empty() { choose(mut s, pick) }
+}
+
+priv fn accept(mut s: State, move snap: Snapshot, now: u64) {
+    let at = snap.observed_ms
+    if at < s.data.observed_ms || snap.sequence < s.data.sequence { s.history.clear() }
+    if at != s.data.observed_ms || s.last_change == 0 { s.last_change = now }
+    if s.viewer { snap.read_only = true }
+    if snap.read_only {
+        s.queued = .None
+        clear_discovery(mut s)
+        if s.panel is .AddForm || s.panel is .Confirm { s.panel = .Activity }
+    }
+    s.data = move snap
+    reorder(mut s)
+    reconcile(mut s)
+    if s.queued is .Some(req) && req.path != "transfers" && !req.path.starts_with("transfers/${s.selected}/") {
+        s.queued = .None
+        s.notice = "Selection changed. Action cancelled."
+    }
+    s.online = now - s.last_change < 5_000_000_000
+    s.connection = if s.online { "" } else { "Snapshot unchanged. Retrying…" }
+    let history: Vec<Point> = []
+    for p in s.history {
+        if p.at < at && at - p.at < 60000 && at / 1000 != p.at / 1000 { history.push(p) }
+    }
+    for t in s.data.transfers {
+        if t.id == s.selected {
+            history.push(Point { at, peers: t.peers, interested: t.interested, down: t.down_rate, up: t.up_rate })
+        }
+    }
+    s.history = move history
+}
+
+priv fn valid_peer(value: str) -> bool {
+    if value.is_empty() { return true }
+    let addr = std.sys.SocketAddr.parse(value) catch { std.Malformed {} => return false }
+    let port = addr.port()
+    port != 0 && (value == "127.0.0.1:$port" || value == "[::1]:$port")
+}
+
+priv fn clear_discovery(mut s: State) {
+    s.connect = ""
+    s.announce = false
+    s.pex = false
+}
+
+priv struct PageRequest {
+    id: str
+    offset: u64
+    generation: u64
+}
+
+priv fn requested_page(s: State) -> PageRequest {
+    PageRequest { id: s.selected.clone(), offset: s.offset, generation: s.generation }
+}
+
+priv fn reset_page(mut s: State, offset: u64) {
+    s.generation += 1
+    s.offset = offset
+    s.page = .None
+    s.page_error = ""
+}
+
+priv fn need_page(s: State) -> bool {
+    if !s.online || !(s.panel is .Files) || s.page.is_some() || !s.page_error.is_empty() { return false }
+    for t in s.data.transfers {
+        if t.id == s.selected { return s.offset < t.file_count && (s.offset > 0 || t.files_deferred || t.files.is_empty()) }
+    }
+    false
+}
+
+priv fn writable(s: State) -> bool { !s.data.read_only && s.online && !s.writing && s.queued.is_none() }
+
+priv fn update(mut s: State, move msg: Msg) {
+    // A submitted form stays fixed until its acknowledgement. Navigation and
+    // search remain usable during other mutations; writable() serializes them.
+    if msg is .Cancel {
+        if s.writing { return }
+        s.queued = .None
+        if s.panel is .AddForm { clear_discovery(mut s) }
+    } else if (s.queued.is_some() || s.writing) && s.panel is .AddForm { return }
+    match move msg {
+        .Theme => s.colors = if s.colors.dark { Palette {} } else { dark_palette() }
+        .Sort(key) => {
+            s.descending = if key == s.sort_key { !s.descending } else { key != "name" && key != "state" }
+            s.sort_key = move key
+            reorder(mut s)
+            s.reveal = true
+        }
+        .Find => ()
+        .Page(offset) => if s.panel is .Files { reset_page(mut s, offset) }
+        .Dismiss => s.notice = ""
+        .Search(q) => { s.search = move q; reconcile(mut s); s.reveal = true }
+        .Filter(f) => { s.filter = move f; reconcile(mut s); s.reveal = true }
+        .Select(id) => { choose(mut s, id); reconcile(mut s); s.reveal = true }
+        .Step(forward) => step(mut s, forward)
+        .Cancel => {
+            if s.panel is .Activity { s.search = ""; reconcile(mut s); s.reveal = true }
+            s.panel = .Activity
+            s.notice = ""
+        }
+        .Open(p) => {
+            if (p is .AddForm || p is .Confirm) && !writable(s) { return }
+            if p is .Files { reset_page(mut s, 0) }
+            s.panel = move p
+            s.notice = ""
+        }
+        .Metadata(path) => s.metadata = move path
+        .Root(path) => s.root = move path
+        .Connect(value) => s.connect = move value
+        .Announce => if s.panel is .AddForm && writable(s) { s.announce = !s.announce }
+        .Pex => if s.panel is .AddForm && writable(s) { s.pex = !s.pex }
+        .Mode(seed) => s.seed = seed
+        .Submit => {
+            if !writable(s) || !(s.panel is .AddForm) { return }
+            if !s.metadata.starts_with("/") || !s.root.starts_with("/") {
+                s.notice = "Use absolute paths for both the torrent file and the data root."
+                return
+            }
+            if !valid_peer(s.connect.trim()) {
+                s.notice = "Use 127.0.0.1 or [::1] with a port from 1 to 65535."
+                return
+            }
+            let body = std.json.encode(Add {
+                connect: s.connect.trim().clone(), announce: s.announce, pex: s.pex
+                metadata: s.metadata.clone(), root: s.root.clone(), mode: if s.seed { "seed" } else { "download" }
+            })
+            s.queued = .Some(Request { path: "transfers", body: move body })
+        }
+        .Change(id, action) => {
+            if !writable(s) || s.selected != id { return }
+            if action == "remove" {
+                let .Confirm(target) = s.panel else { return }
+                if target != id { return }
+            } else if action != "pause" && action != "resume" && action != "recheck" { return }
+            for t in s.data.transfers {
+                if t.id != id || !matches(s, t) { continue }
+                if action == "resume" && t.state != "paused" || action == "pause" && t.state == "paused" { return }
+                s.queued = .Some(Request { path: "transfers/$id/$action" })
+            }
+        }
+    }
+}

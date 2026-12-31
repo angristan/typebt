@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Stage existing, read-only Nix inputs in the shared worktree. All execution
+# of the compiler, client and disposable daemon stays in offline Dogrun.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+cache=${TYPEBT_OFFLINE_CACHE:?supply the reviewed Blood package cache}
+headers=${TYPEBT_OFFLINE_HEADERS:?supply the directory with desktop development headers}
+toolchain=${TYPEBT_OFFLINE_TOOLCHAIN:-"$PWD/.tools"}
+[[ -x $toolchain/blood && -d $toolchain/std-store && -d $cache && -d $headers ]] || {
+  echo 'Missing offline toolchain, package cache or desktop headers' >&2
+  exit 1
+}
+mkdir -p desktop/.tools
+stage=$(mktemp -d desktop/.tools/inputs.XXXXXXXX)
+trap 'chmod -R u+w "$stage"; rm -rf "$stage"' EXIT
+mkdir "$stage/toolchain"
+cp -r "$toolchain"/{blood,std-store,share} "$stage/toolchain/"
+cp -r "$cache" "$stage/cache"
+mkdir "$stage/include"
+cp -rL "$headers"/{xcb,webgpu,xkbcommon,wayland*,fontconfig,freetype*,ft2build.h,harfbuzz} "$stage/include/"
+packages=llvmPackages.clang,llvmPackages.lld,python3,git,wgpu-native,libxcb,libxkbcommon,wayland,harfbuzz,freetype,fontconfig,mesa,vulkan-loader,dejavu_fonts
+dogrun --no-cache --packages "$packages" -- bash -euo pipefail -c '
+  export BLOOD_TOOLCHAIN=local BLOOD_OFFLINE=1 BLOOD_JOBS=6
+  export PATH="/workspace/$1/toolchain:$PATH" BLOOD_DB=/tmp/db BLOOD_PKG_CACHE=/tmp/pkgs
+  cp -r "$1/cache" "$BLOOD_PKG_CACHE"
+  export TYPEBT_UI_HEADERS="/workspace/$1/include"
+  export TYPEBT_LIBC_HEADERS=$(echo /nix/store/*-glibc-*-dev/include)
+  libs=(/nix/store/*-{wgpu-native,libxcb,libxkbcommon,wayland,harfbuzz,freetype,fontconfig,vulkan-loader}-[0-9]*/lib)
+  export TYPEBT_UI_LIBS=$(IFS=:; echo "${libs[*]}")
+  export LD_LIBRARY_PATH="$TYPEBT_UI_LIBS"
+  export VK_DRIVER_FILES=$(echo /nix/store/*mesa-*/share/vulkan/icd.d/lvp_icd*.json)
+  export XDG_RUNTIME_DIR=/tmp FONTCONFIG_FILE=/tmp/fonts.conf
+  echo "<fontconfig><alias><family>sans-serif</family><prefer><family>DejaVu Sans</family></prefer></alias><dir>$(echo /nix/store/*-dejavu-fonts-2.*/share/fonts)</dir><cachedir>/tmp/fonts</cachedir></fontconfig>" >"$FONTCONFIG_FILE"
+  shift
+  cd desktop
+  ./build --live "$@"
+' -- "$stage" "$@"
