@@ -43,7 +43,7 @@ function fixture(root){
 }
 async function start(root,hooks){
   const child=spawn(process.env.TYPEBTD||'build/typebtd',['--state',`${root}/state`,'--allow-root',root,
-    '--web','build/index.html','--metrics'],{stdio:['ignore','pipe','ignore']});
+    '--web','build/index.html','--metrics','--trust-stat'],{stdio:['ignore','pipe','ignore']});
   const stopped=new Promise(resolve=>child.once('close',resolve));
   hooks.push(async()=>{
     if(child.exitCode!==null||child.signalCode!==null)return;
@@ -153,10 +153,22 @@ test('real daemon: operator lifecycle, file pagination, viewer and preserved sou
   await $('#act').click();
   await confirmed('Resume accepted');
   await $('#rows .status.seed').waitFor();
+  await $('#tab3').click();
+  await page.getByText('Reused 9 pieces (130 KiB) from checkpoint.').waitFor();
+  await capture('checkpoint-resume');
+  await page.setViewportSize({width:320,height:640});
+  await $('.record').first().click();
+  await $('#tab3').click();
+  await page.getByText('Reused 9 pieces (130 KiB) from checkpoint.').waitFor();
+  assert.ok(await $('#panel').evaluate(el=>el.clientWidth>0&&el.scrollWidth===el.clientWidth));
+  await capture('checkpoint-narrow');
+  await page.setViewportSize({width:1280,height:800});
   await $('#more').click();
   await $('#recheck').click();
   await confirmed('Recheck accepted');
   await $('#rows .status.seed').waitFor();
+  await page.getByText('Reused 0 pieces (0 B) from checkpoint.').waitFor();
+  await $('#tab0').click();
   await capture('operator-light');
   await $('#session').click();
   await connect('viewer-token');

@@ -191,6 +191,7 @@ th[aria-sort]{color:var(--ink)}
 .piece-meta{display:flex;gap:9px;align-items:center;font-size:var(--sm)}
 .piece-meta{justify-content:space-between;color:var(--muted)}
 .files p{font-size:var(--sm);margin-top:12px}
+.files .checkpoint{margin:0 0 12px;color:var(--muted)}
 .tracker dl,.shortcuts{display:grid;grid-template-columns:max-content 1fr;gap:10px 22px;font-size:var(--sm)}
 .tracker h3:not(:first-child){margin-top:18px}
 .tracker dl{margin-top:13px}

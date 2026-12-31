@@ -259,7 +259,17 @@ priv fn file_header(s: State, t: Transfer, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn checkpoint_summary(t: Transfer) -> str {
+    let .Some(count) = t.reused_pieces else { return "" }
+    let .Some(size) = t.reused_bytes else { return "" }
+    let unit = if count == 1 { "piece" } else { "pieces" }
+    "Reused $count $unit (${bytes(size)}) from checkpoint."
+}
+
 priv fn files(s: State, t: Transfer, mut v: ui.View<Msg>) {
+    if t.reused_pieces.is_some() {
+        label(mut v, checkpoint_summary(t), 13.0, s.colors.muted)
+    }
     if s.page is .Some(page) { file_rows(s, page.files, mut v) }
     else if s.offset == 0 && !t.files.is_empty() { file_rows(s, t.files, mut v) }
     else if !s.page_error.is_empty() { button(s, mut v, "retry", "${s.page_error} Retry", .Page(s.offset)) }

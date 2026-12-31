@@ -68,6 +68,9 @@ function transfer(t){
       'up_rate','down_rate','peers','interested','pending','read_bytes','cache_hits',
       'cache_misses','listen_port','tracker_count','file_count','piece_length','requests','canceled',
       'seed_read_bytes','hash_failures','tracker_success','tracker_failure','connecting','unchoked','outstanding'])||
+    ((t.reused_pieces!==undefined||t.reused_bytes!==undefined)&&
+      (!integers(t,['reused_pieces','reused_bytes'])||t.reused_pieces>t.verified_pieces||
+       t.reused_bytes>t.verified_bytes||(!t.reused_pieces)!==(!t.reused_bytes)))||
     t.verified_bytes>t.size||t.verified_pieces>t.pieces||
     !t.peer_list.every(p=>typeof p.address==='string'&&['inbound','outbound'].includes(p.direction)&&
       (p.source===undefined||['direct','tracker','dht','pex','inbound'].includes(p.source))&&

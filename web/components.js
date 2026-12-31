@@ -173,6 +173,7 @@ function filesBody(t){
     <div class="piece-meta"><b>${count(t.verified_pieces)} of ${count(t.pieces)} pieces verified</b>
       <span>${bytes(t.verified_bytes)} of ${bytes(t.size)} · ${progress(t)}</span></div>
     ${meter(t)}
+    ${t.reused_pieces===undefined?'':`<p class="checkpoint">Reused ${count(t.reused_pieces)} ${t.reused_pieces===1?'piece':'pieces'} (${bytes(t.reused_bytes)}) from checkpoint.</p>`}
     ${t.file_count>size?`<div class="file-nav"><span role="status">Files ${count(offset+1)}–${count(end)} of ${count(t.file_count)}</span>
       ${step('Previous',Math.max(0,offset-size),!offset)}
       ${step('Next',end,end>=t.file_count)}</div>`:''}

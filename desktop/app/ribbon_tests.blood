@@ -657,3 +657,19 @@ test "private discovery policy wraps beside Dismiss without hiding import action
     scene.input_with(mut s, .Up { x: close.x + 5.0, y: close.y + 5.0 }, draw, on)
     assert s.notice.is_empty() && s.panel is .AddForm
 }
+
+test "the file inspector distinguishes unavailable checkpoint observations from zero reuse" {
+    let s = fixture()
+    assert checkpoint_summary(s.data.transfers[0]).is_empty()
+    let prefix = r#""verified_pieces":1"#
+    let json = example().replace(prefix, r#""verified_pieces":1,"reused_bytes":100,"reused_pieces":1"#)
+    let assert .Some(active) = decode(json)
+    assert checkpoint_summary(active.transfers[0]) == "Reused 1 piece (100 B) from checkpoint."
+    let empty = example().replace(prefix, r#""verified_pieces":1,"reused_bytes":0,"reused_pieces":0"#)
+    let assert .Some(fresh) = decode(empty)
+    assert checkpoint_summary(fresh.transfers[0]) == "Reused 0 pieces (0 B) from checkpoint."
+    assert decode(json.replace(r#""reused_pieces":1"#, r#""reused_pieces":2"#)).is_none()
+    assert decode(json.replace(r#""reused_bytes":100"#, r#""reused_bytes":101"#)).is_none()
+    assert decode(json.replace(r#","reused_bytes":100"#, "")).is_none()
+    assert decode(json.replace(r#""reused_bytes":100"#, r#""reused_bytes":0"#)).is_none()
+}

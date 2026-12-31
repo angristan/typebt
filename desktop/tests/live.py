@@ -117,7 +117,7 @@ class Lab:
 @contextmanager
 def daemon(binary, lab, *, utp=False):
     process = subprocess.Popen(
-        [binary, "--state", lab.state, "--allow-root", lab.data] + (["--utp"] if utp else []),
+        [binary, "--state", lab.state, "--allow-root", lab.data, "--trust-stat"] + (["--utp"] if utp else []),
         stdout=subprocess.PIPE,
     )
     try:
@@ -435,6 +435,13 @@ def exercise(client, lab, port, directory, peer_binary):
              {"paused", "error", "downloading", "seeding"} <= {r["state"] for r in rows}
              and not any(r["state"] == "checking" for r in rows))
     row = lab.snapshot(viewer=True)[0]
+    check(row["reused_pieces"] == row["reused_bytes"] == 0, "unexpected fresh checkpoint")
+    for action in ("pause", "resume"):
+        lab.request(f"transfers/{first}/{action}", post=True)
+    lab.wait(lambda rows: rows[0]["state"] == "seeding")
+    row = lab.snapshot(viewer=True)[0]
+    check((row["reused_pieces"], row["reused_bytes"]) == (129, 129 * BLOCK),
+          "private seed checkpoint did not restore")
     check(row["files_deferred"] and row["files"] == [] and row["file_count"] == 129, "expected deferred files")
     for offset, size in ((0, 128), (128, 1)):
         page = lab.request(f"transfers/{first}/files?offset={offset}", viewer=True)
