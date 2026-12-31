@@ -1,0 +1,85 @@
+namespace storage
+
+// Loaded only in a disposable copy so the probes use the real private helpers.
+priv fn barrier(label: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$label\n")?
+    let token = std.bytes.Bytes.new()
+    if std.sys.Stdio.read_in(mut token)? != 1 { fail std.sys.io(.Invalid, "benchmark sync") }
+}
+
+priv fn probe(mode: str, root: str, m: torrent.Meta, image: [u8])
+    needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let dir = open_root(root)?
+    defer dir.close_quiet()
+    let path = m.relative_path(0)
+    let fd = open_input(dir, path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = m.piece_length
+    let out = std.bytes.Bytes.with_capacity(size)
+    let none: Vec<std.sys.Stat> = []
+    // Warm up and validate the entire fixture before every sample.
+    for i in 0..m.piece_count() {
+        let _ = load_cache(m, dir, i, mut out)?
+        if !std.bytes.eq(out, image[i * size..(i + 1) * size]) {
+            fail std.sys.io(.Invalid, "fixture")
+        }
+    }
+    barrier("ready")?
+    for _ in 0..8 {
+        for i in 0..m.piece_count() {
+            let offset = i * size
+            match mode {
+                "root" => {
+                    let fresh = open_root(root)?
+                    fresh.close_quiet()
+                }
+                "reopen" => {
+                    let leaf = open_input(dir, path)?
+                    defer std.sys.Fs.close_quiet(move leaf)
+                    let before = checked_stat(leaf, path, image.len())?
+                    if std.sys.Fs.stat_fd(leaf)? != before { fail std.sys.io(.Invalid, path) }
+                }
+                "read" => {
+                    out.clear()
+                    read_into(fd, path, torrent.Span { file: 0, offset, length: size }, mut out)?
+                    if out.len() != size { fail std.sys.io(.Invalid, path) }
+                }
+                "verify" => {
+                    if !m.verify_piece(i, image[offset..offset + size]) { fail std.sys.io(.Invalid, path) }
+                }
+                "range" => {
+                    let fresh = open_root(root)?
+                    defer fresh.close_quiet()
+                    out.clear()
+                    append_range(m, fresh, offset, size, none, mut out)?
+                    if out.len() != size { fail std.sys.io(.Invalid, path) }
+                }
+                "reuse" => {
+                    let fresh = open_root(root)?
+                    defer fresh.close_quiet()
+                    let _ = load_cache(m, fresh, i, mut out)?
+                    if out.len() != size { fail std.sys.io(.Invalid, path) }
+                }
+                "full" => {
+                    let page = std.bytes.Bytes.with_capacity(size)
+                    let fresh = open_root(root)?
+                    defer fresh.close_quiet()
+                    let _ = load_cache(m, fresh, i, mut page)?
+                    if page.len() != size { fail std.sys.io(.Invalid, path) }
+                }
+                _ => fail std.sys.io(.Invalid, mode)
+            }
+        }
+    }
+    barrier("done")?
+}
+
+pub fn main() fails { std.sys.IoError, torrent.Error } {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        let m = torrent.inspect(std.sys.Fs.read(args[0])?)?
+        let root = args[1]
+        let image = std.sys.Fs.read("$root/image.bin")?
+        probe(args[2], root, m, image)?
+    }
+}
