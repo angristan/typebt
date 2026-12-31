@@ -101,3 +101,25 @@ the driver reports this as a failed trial.
 
 [Development scorecard](scorecard.md) · [Library scale](library.md) ·
 [Merkle proof replay](proofs.md)
+
+## Sustained cache turnover
+
+```sh
+dogrun --no-cache --packages python3 -- python3 -I -B bench/turnover.py \
+  build/typebt --turnovers 5 --piece-kib 1024
+```
+
+`turnover.py` uses a single TCP connection and warms the OS cache by
+generating the fixture and starting a verified seed. The receiver requests
+a fresh 128 MiB of data per interval and then requests the final window
+again. With five turnovers the file is 768 MiB; the receiver verifies
+896 MiB including the replay. Use `--piece-kib 16` to exercise the full
+8,192-slot limit or `--rate 96` to pace reads. Check `on_target` when
+comparing matched runs.
+
+The pipeline drains at every boundary. Times include a SHA-256 comparison
+for every received block; compare CPU and read counts across phases within
+this benchmark. `seed.py` checks the whole result after timing and uses a
+different fixture, so the two throughput numbers are not interchangeable.
+Count minor faults separately from allocations: a process can reuse
+allocator pages even when the program requests a new buffer.
