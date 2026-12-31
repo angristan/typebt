@@ -1,0 +1,303 @@
+namespace storage
+
+priv fn download_meta(first: [u8], multi: bool) -> torrent.Meta fails { torrent.Error } {
+    let a = "d6:lengthi2e4:pathl1:Aee"
+    let z = "d6:lengthi0e4:pathl1:Zee"
+    let pad = "d4:attr1:p6:lengthi1e4:pathl1:Pee"
+    let b = "d6:lengthi3e4:pathl1:D1:Bee"
+    let layout = if multi { "5:filesl$a$z$pad${b}e" } else { "6:lengthi6e" }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("d4:infod${layout}4:name1:X12:piece lengthi4e6:pieces40:")
+    bytes.push_bytes(std.crypto.sha1(first))
+    bytes.push_bytes(std.crypto.sha1("ef"))
+    bytes.push_str("ee")
+    torrent.inspect(bytes)?
+}
+
+test "resume rehashes pieces and publishes a complete single file" {
+    provide { std.sys.Host, std.os.Libc, PublishPosix } {
+        let tmp = fixture_dir()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let m = download_meta("abcd", false)?
+        assert prepare_download(m, root)?[0] == 0
+        assert !commit_piece(m, root, 0, "abcd!")?
+        assert !commit_piece(m, root, 0, "abce")?
+        assert !commit_piece(m, root, 2, "")?
+        assert commit_piece(m, root, 1, "ef")?
+        assert prepare_download(m, root)?[0] == 64
+        assert (try finish_download(m, root)).is_err()
+        assert !std.sys.Fs.exists("$root/X")?
+        assert commit_piece(m, root, 0, "abcd")?
+        assert prepare_download(m, root)?[0] == 192
+        let path = "$root/${stage_name(m)}/X"
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        assert std.sys.Fs.write_at(fd, 0, "z")? == 1
+        assert (try finish_download(m, root)).is_err()
+        assert prepare_download(m, root)?[0] == 64
+        assert commit_piece(m, root, 0, "abcd")?
+        finish_download(m, root)?
+        assert std.sys.Fs.read_text("$root/X")? == "abcdef"
+        assert (try prepare_download(m, root)).is_err()
+    }
+}
+
+test "multi-file spans include virtual padding and empty files; never replace directories" {
+    provide { std.sys.Host, std.os.Libc, PublishPosix } {
+        let tmp = fixture_dir()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let m = download_meta("ab\x00d", true)?
+        assert prepare_download(m, root)?[0] == 0
+        assert commit_piece(m, root, 0, "ab\x00d")?
+        assert commit_piece(m, root, 1, "ef")?
+        assert prepare_download(m, root)?[0] == 192
+        std.sys.Fs.make_dir_all("$root/X")?
+        assert (try finish_download(m, root)).is_err()
+        assert std.sys.Fs.list("$root/X")?.is_empty()
+        std.sys.Fs.remove_tree("$root/X")?
+        let extra = "$root/${stage_name(m)}/X/extra"
+        std.sys.write_text(extra, "keep")?
+        assert (try finish_download(m, root)).is_err()
+        assert std.sys.Fs.read_text(extra)? == "keep"
+        std.sys.Fs.remove(extra)?
+        finish_download(m, root)?
+        assert std.sys.Fs.read_text("$root/X/A")? == "ab"
+        assert std.sys.Fs.read_text("$root/X/D/B")? == "def"
+        assert std.sys.Fs.read_text("$root/X/Z")? == ""
+        assert !std.sys.Fs.exists("$root/X/P")?
+    }
+}
+
+test "valid piece digest cannot authorize nonzero padding" {
+    provide { std.sys.Host, std.os.Libc, PublishPosix } {
+        let tmp = fixture_dir()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let m = download_meta("abcd", true)?
+        let _ = prepare_download(m, root)?
+        assert (try commit_piece(m, root, 0, "abcd")).is_err()
+        assert std.sys.Fs.read_text("$root/${stage_name(m)}/X/A")? == "\x00\x00"
+    }
+}
+
+test "refuse hard links, symlinks, and replaced staged files" {
+    provide { std.sys.Host, std.os.Libc, PublishPosix } {
+        let tmp = fixture_dir()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let m = download_meta("abcd", false)?
+        let _ = prepare_download(m, root)?
+        let path = "$root/${stage_name(m)}/X"
+        std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str("$root/other"))?
+        assert (try commit_piece(m, root, 0, "abcd")).is_err()
+        assert (try prepare_download(m, root)).is_err()
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.symlink("$root/other", path)?
+        assert (try commit_piece(m, root, 0, "abcd")).is_err()
+        assert (try finish_download(m, root)).is_err()
+        std.sys.Fs.remove(path)?
+        std.sys.write_text(path, "safety")?
+        assert (try commit_piece(m, root, 0, "abcd")).is_err()
+        assert std.sys.Fs.read_text(path)? == "safety"
+    }
+}
+
+test "refuse missing marker, concurrent usage and dangling destination" {
+    provide { std.sys.Host, std.os.Libc, PublishPosix } {
+        let tmp = fixture_dir()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let m = download_meta("abcd", false)?
+        std.sys.Fs.symlink("$root/missing", "$root/X")?
+        assert (try prepare_download(m, root)).is_err()
+        std.sys.Fs.remove("$root/X")?
+        let _ = prepare_download(m, root)?
+        let path = "$root/${stage_name(m)}/${marker_name(m)}"
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        assert (try commit_piece(m, root, 0, "abcd")).is_err()
+        std.sys.Fs.remove(path)?
+        assert (try prepare_download(m, root)).is_err()
+    }
+}
+
+test "descriptor traversal rejects symlinks in root, stage and payload parents" {
+    provide { std.sys.Host, std.os.Libc, PublishPosix } {
+        let tmp = fixture_dir()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let m = download_meta("ab\x00d", true)?
+        std.sys.Fs.make_dir_all("$root/real/sub")?
+        std.sys.Fs.symlink("$root/real", "$root/link")?
+        assert (try prepare_download(m, "$root/link/sub")).is_err()
+        let stage = "$root/${stage_name(m)}"
+        std.sys.Fs.symlink("$root/real", stage)?
+        assert (try prepare_download(m, root)).is_err()
+        std.sys.Fs.remove(stage)?
+        let _ = prepare_download(m, root)?
+        std.sys.Fs.rename("$stage/X/D", "$root/moved")?
+        std.sys.Fs.symlink("$root/moved", "$stage/X/D")?
+        assert (try commit_piece(m, root, 1, "ef")).is_err()
+        assert (try finish_download(m, root)).is_err()
+        assert std.sys.Fs.read_text("$root/moved/B")? == "\x00\x00\x00"
+    }
+}
+
+test "exclusive rename itself refuses a late empty destination directory" {
+    provide { std.sys.Host, std.os.Libc, PublishPosix } {
+        let tmp = fixture_dir()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/src/X")?
+        std.sys.Fs.make_dir_all("$root/X")?
+        let dir = open_root(root)?
+        defer dir.close_quiet()
+        let src = open_root("$root/src")?
+        defer src.close_quiet()
+        let result: Option<()> = try publish_exclusive(src, "X", dir, "X")
+        assert result.is_none()
+        assert std.sys.Fs.exists("$root/src/X")?
+        assert std.sys.Fs.exists("$root/X")?
+    }
+}
+
+
+test "resume and publication hash one piece per step, exposing only completed results" {
+    provide { std.sys.Host, std.os.Libc, PublishPosix } {
+        let tmp = fixture_dir()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let m = download_meta("abcd", false)?
+        assert (try DownloadCheck.start(m, root, .Publish)).is_err()
+        let fresh = DownloadCheck.start(m, root, .Resume)?
+        assert fresh.step(m, root)?
+        assert fresh.report().bytes_read == 0 && fresh.bitmap()?[0] == 0
+        assert commit_piece(m, root, 0, "abcd")?
+        let resume = DownloadCheck.start(m, root, .Resume)?
+        assert resume.report().bytes_read == 0 && resume.report().unchecked == 2
+        assert !resume.step(m, root)?
+        assert resume.report().verified == 1 && resume.report().bytes_read == 4
+        assert (try resume.bitmap()).is_err()
+        assert resume.step(m, root)?
+        assert resume.bitmap()?[0] == 128 && resume.report().failed == 1
+        assert commit_piece(m, root, 1, "ef")?
+        let publish = DownloadCheck.start(m, root, .Publish)?
+        assert !publish.step(m, root)?
+        assert publish.report().bytes_read == 4
+        assert !std.sys.Fs.exists("$root/X")?
+        assert publish.step(m, root)?
+        assert publish.report().bytes_read == 6
+        assert publish.step(m, root)?
+        assert (try publish.bitmap()).is_err()
+        assert std.sys.Fs.read_text("$root/X")? == "abcdef"
+    }
+}
+
+test "final tick rejects changes to a file only covered by an earlier piece" {
+    provide { std.sys.Host, std.os.Libc, PublishPosix } {
+        let tmp = fixture_dir()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let m = download_meta("ab\x00d", true)?
+        let _ = prepare_download(m, root)?
+        assert commit_piece(m, root, 0, "ab\x00d")?
+        assert commit_piece(m, root, 1, "ef")?
+        let publish = DownloadCheck.start(m, root, .Publish)?
+        let resume = DownloadCheck.start(m, root, .Resume)?
+        assert !publish.step(m, root)?
+        assert !resume.step(m, root)?
+        let path = "$root/${stage_name(m)}/X/A"
+        std.sys.Fs.rename(path, "$root/original")?
+        std.sys.write_text(path, "ab")?
+        assert (try publish.step(m, root)).is_err()
+        assert (try resume.step(m, root)).is_err()
+        assert (try resume.bitmap()).is_err()
+        assert !std.sys.Fs.exists("$root/X")?
+        assert std.sys.Fs.read_text("$root/original")? == "ab"
+    }
+}
+
+test "step reacquires the lock and refuses a byte-identical replacement marker" {
+    provide { std.sys.Host, std.os.Libc, PublishPosix } {
+        let tmp = fixture_dir()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let m = download_meta("abcd", false)?
+        let _ = prepare_download(m, root)?
+        let resume = DownloadCheck.start(m, root, .Resume)?
+        let other = DownloadCheck.start(m, root, .Resume)?
+        assert !resume.step(m, root)?
+        let path = "$root/${stage_name(m)}/${marker_name(m)}"
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        assert (try other.step(m, root)).is_err()
+        assert other.report().bytes_read == 0
+        std.sys.Fs.lock(fd, .Unlock)?
+        std.sys.Fs.rename(path, "$root/old")?
+        std.sys.Fs.write(path, std.sys.Fs.read("$root/old")?)?
+        assert (try resume.step(m, root)).is_err()
+        assert resume.report().bytes_read == 4
+    }
+}
+
+test "failed initialization cannot poison the canonical stage; retries preserve scratch data" {
+    provide { std.sys.Host, std.os.Libc, PublishPosix } {
+        let tmp = fixture_dir()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let m = download_meta("ab\x00d", true)?
+        // Inject an exclusive-create failure after creating A. Real metadata
+        // rejects duplicate paths before storage is invoked.
+        let broken = download_meta("ab\x00d", true)?
+        broken.files[1].path = "A"
+        assert (try prepare_download(broken, root)).is_err()
+        let name = stage_name(m)
+        assert !std.sys.Fs.exists("$root/$name")?
+        let entries = std.sys.Fs.list(root)?
+        assert entries.len() == 1 && entries[0].name.starts_with("$name.init-")
+        let abandoned = "$root/${entries[0].name}/keep"
+        std.sys.write_text(abandoned, "unrelated")?
+        assert prepare_download(m, root)?[0] == 0
+        assert prepare_download(m, root)?[0] == 0
+        assert std.sys.Fs.read_text(abandoned)? == "unrelated"
+    }
+}
+
+test "late stage installation cannot replace even an empty canonical directory" {
+    provide { std.sys.Host, std.os.Libc, PublishPosix } {
+        let tmp = fixture_dir()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let m = download_meta("abcd", false)?
+        let name = stage_name(m)
+        let c = DownloadCheck.start(m, root, .Resume)?
+        std.sys.Fs.make_dir_all("$root/$name")?
+        assert (try c.step(m, root)).is_err()
+        assert (try prepare_download(m, root)).is_err()
+        assert std.sys.Fs.list("$root/$name")?.is_empty()
+    }
+}
+
+test "maximum depth paths need one entry per leaf and reject unexpected empty directories" {
+    provide { std.sys.Host, std.os.Libc, PublishPosix } {
+        let tmp = fixture_dir()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let chain = std.text.repeat("30:abcdefghijklmnopqrstuvwxyz0123", 127)
+        let a = "d6:lengthi1e4:pathl${chain}1:aee"
+        let b = "d6:lengthi1e4:pathl${chain}1:bee"
+        let hashes = std.text.repeat("x", 20)
+        let m = torrent.inspect("d4:infod5:filesl$a${b}e4:name1:X12:piece lengthi2e6:pieces20:${hashes}ee")?
+        assert m.relative_path(0).len() > 3900
+        assert prepare_download(m, root)?[0] == 0
+        assert prepare_download(m, root)?[0] == 0
+        let extra = "$root/${stage_name(m)}/X/abcd"
+        std.sys.Fs.make_dir_all(extra)?
+        assert (try prepare_download(m, root)).is_err()
+        assert std.sys.Fs.exists(extra)?
+    }
+}

@@ -1,0 +1,267 @@
+namespace torrent
+
+/// The v1 table, if present, remains in src[v1_offset..v1_offset + 20 * count].
+/// Hybrids require both that table and the v2 verifier on every storage piece.
+pub struct V2Meta {
+    pub name: str
+    pub info_hash: [u8; 32]
+    pub info_start: u64
+    pub info_end: u64
+    pub files: Vec<File>
+    pub multi: bool
+    pub private_torrent: bool
+    pub tiers: Vec<Vec<str>>
+    pub hybrid: bool
+    pub v1_offset: u64
+    pub layout: V2Layout
+}
+
+@derive(Copy)
+priv struct V2Run {
+    first: u64
+    length: u64
+    offset: u64
+}
+
+/// One run per nonempty file. Multiple files can refer to the same hash range.
+pub struct V2Layout {
+    pub piece_length: u64
+    // File offsets and proof indices live in the aligned address space.
+    // Only explicit hybrid padding contributes to the transfer total.
+    pub address_size: u64 = 0
+    pub total: u64 = 0
+    priv hybrid: bool = false
+    pub count: u64 = 0
+    priv runs: Vec<V2Run> = []
+    priv roots: Vec<V2Root> = []
+    priv parents: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv hashes: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn V2Layout.resident_cost(l: V2Layout) -> u64 {
+    192 + l.runs.len() * 48 + l.roots.len() * 96 + (l.hashes.len() + l.parents.len()) * 2
+}
+
+pub fn V2Layout.piece(l: V2Layout, index: u64) -> Option<V2Piece> {
+    if index >= l.count { return .None }
+    let low: u64 = 0
+    let high = l.runs.len()
+    while low + 1 < high {
+        let mid = low + (high - low) / 2
+        if l.runs[mid].first <= index { low = mid } else { high = mid }
+    }
+    let run = l.runs[low]
+    let local = index - run.first
+    let payload = std.num.min(l.piece_length, run.length - local * l.piece_length)
+    let size = if l.hybrid { std.num.min(l.piece_length, l.total - index * l.piece_length) } else { payload }
+    let minimum = if run.length > l.piece_length { l.piece_length / V2_BLOCK } else { 1 }
+    .Some(V2Piece { hash: v2_hash_at(l.hashes, run.offset + local * 32), payload, size, minimum })
+}
+
+@derive(Copy)
+priv struct V2Layer {
+    parents: u64 = 0
+    offset: u64
+    length: u64
+}
+
+priv struct V2Build {
+    collecting: bool = false
+    layout: V2Layout
+    files: Vec<File> = []
+    paths: Vec<str> = []
+    path_bytes: u64 = 0
+    root_length: u64
+    keys: u64
+    layers: Vec<V2Layer> = []
+}
+
+// Canonical bencoding already sorts binary roots. Validate the flat string
+// pairs once, then binary search them directly in the existing token index.
+priv fn v2_layers(tree: Index, src: [u8], layers: u64, mut b: V2Build) fails { Error } {
+    let end = expect(tree, layers, .Dict)?.next.to_u64()
+    let pos = layers + 1
+    while pos < end {
+        let key = string_value(tree, src, pos)?
+        let value = string_value(tree, src, pos + 1)?
+        if key.len() != 32 || value.len() < 64 || value.len() % 32 != 0 || b.layers.len() >= FILE_LIMIT {
+            fail invalid(tree.tokens[pos].start.to_u64(), "invalid piece layer")
+        }
+        b.layers.push(V2Layer { offset: 0, length: 0 })
+        pos += 2
+    }
+}
+
+priv fn v2_hashes(tree: Index, src: [u8], root: [u8], count: u64, length: u64, mut b: V2Build) -> (u64, u64) fails { Error } {
+    if b.collecting { return (0, 0) }
+    let low: u64 = 0
+    let high = b.layers.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        let key = raw(src, tree.tokens[b.keys + 2 * mid])
+        if std.bytes.cmp(key, root) == .Less { low = mid + 1 } else { high = mid }
+    }
+    let pos = b.keys + 2 * low
+    let found = low < b.layers.len() && std.bytes.eq(raw(src, tree.tokens[pos]), root)
+    let start = b.layout.hashes.len()
+    if count == 1 {
+        if found { fail invalid(0, "unexpected layer for small file") }
+        b.layout.hashes.push_bytes(root)
+        return (start, 0)
+    }
+    if !found { fail invalid(0, "missing file piece layer") }
+    let layer = raw(src, tree.tokens[pos + 1])
+    if layer.len() / 32 != count { fail invalid(0, "piece layer length mismatch") }
+    if b.layers[low].length != 0 {
+        if b.layers[low].length != length { fail invalid(0, "inconsistent file lengths for shared root") }
+        return (b.layers[low].offset, b.layers[low].parents)
+    }
+    let parents = b.layout.parents.len()
+    let computed = v2_cache_root(layer, b.layout.piece_length, mut b.layout.parents)
+    if !std.bytes.eq(computed, root) { fail invalid(tree.tokens[pos].start.to_u64(), "piece layer root mismatch") }
+    b.layers[low] = V2Layer { offset: start, length, parents }
+    b.layout.hashes.push_bytes(layer)
+    (start, parents)
+}
+
+priv fn v2_file(tree: Index, src: [u8], props: u64, path: str, mut b: V2Build) fails { Error } {
+    let at = tree.tokens[props].start.to_u64()
+    if b.paths.len() >= FILE_LIMIT || b.path_bytes + path.len() > META_LIMIT {
+        fail invalid(at, "file tree too large")
+    }
+    b.path_bytes += path.len()
+    if padding_file(tree, src, props)? { fail invalid(at, "explicit padding in file tree") }
+    let length = unsigned(tree, src, require_key(tree, src, props, "length")?)?
+    let root = lookup(tree, src, props, "pieces root")?
+    if length == 0 {
+        if root.is_some() { fail invalid(at, "empty file with pieces root") }
+    } else {
+        let .Some(key) = root else { fail invalid(at, "missing pieces root") }
+        let hash = string_value(tree, src, key)?
+        if hash.len() != 32 { fail invalid(at, "invalid pieces root") }
+        let width = b.layout.piece_length
+        let count = (length - 1) / width + 1
+        // Repeated layer references must not amplify into unbounded bitmaps.
+        if count > META_LIMIT / 32 - b.layout.count { fail invalid(at, "too many v2 pieces") }
+        let (offset, parents) = v2_hashes(tree, src, hash, count, length, mut b)?
+        b.layout.address_size = b.layout.count * width
+        b.layout.roots.push(V2Root { hash: v2_hash_at(hash, 0), run: b.layout.runs.len(), parents })
+        b.layout.runs.push(V2Run { first: b.layout.count, length, offset })
+        b.layout.count += count
+    }
+    b.paths.push("${std.text.ascii_lower_str(path)}/")
+    b.files.push(File { path: path.clone(), offset: b.layout.address_size, length })
+    b.layout.address_size += length
+    b.layout.total += length
+}
+
+priv fn v2_walk(tree: Index, src: [u8], node: u64, path: str, mut b: V2Build) fails { Error } {
+    let dict = expect(tree, node, .Dict)?
+    let end = dict.next.to_u64()
+    let pos = node + 1
+    if pos == end { fail invalid(dict.start.to_u64(), "empty file tree node") }
+    while pos < end {
+        let next = tree.tokens[pos + 1].next.to_u64()
+        if raw(src, tree.tokens[pos]).len() == 0 {
+            if path.is_empty() || next != end { fail invalid(dict.start.to_u64(), "invalid file tree leaf") }
+            v2_file(tree, src, pos + 1, path, mut b)?
+        } else {
+            let part = component(tree, src, pos)?
+            let child = if path.is_empty() { move part } else { "$path/$part" }
+            if child.len() + b.root_length + 1 > PATH_LIMIT { fail invalid(dict.start.to_u64(), "path too long") }
+            v2_walk(tree, src, pos + 1, child, mut b)?
+        }
+        pos = next
+    }
+}
+
+// Empty files do not consume address space and can precede or follow a gap.
+// A hybrid may pad the final file to its boundary; never add a whole piece.
+priv fn v2_compare(files: Vec<File>, b: V2Build, total: u64) fails { Error } {
+    let pos: u64 = 0
+    let width = b.layout.piece_length
+    for f in files {
+        if f.padding {
+            if f.offset % width == 0 || f.length != width - f.offset % width {
+                fail invalid(0, "invalid hybrid padding")
+            }
+        } else {
+            if pos == b.files.len() || f.path != b.files[pos].path || f.length != b.files[pos].length ||
+                (f.length > 0 && f.offset != b.files[pos].offset) {
+                fail invalid(0, "hybrid file mismatch")
+            }
+            pos += 1
+        }
+    }
+    if pos != b.files.len() || total < b.layout.address_size || total > width * b.layout.count {
+        fail invalid(0, "hybrid layout mismatch")
+    }
+}
+
+pub fn inspect_v2(src: [u8]) -> V2Meta fails { Error } {
+    parse_v2(parse(src)?, src)?
+}
+
+priv fn parse_v2(tree: Index, src: [u8]) -> V2Meta fails { Error } {
+    let info = require_key(tree, src, 0, "info")?
+    v2_contents(tree, src, info, false)?
+}
+
+// Collecting from standalone BEP 9 info validates the same paths and hybrid
+// layout but defers piece hashes. Only the root index is usable in that mode.
+priv fn v2_contents(tree: Index, src: [u8], info: u64, collecting: bool) -> V2Meta fails { Error } {
+    let dict = expect(tree, info, .Dict)?
+    let start = dict.start.to_u64()
+    let end = dict.end.to_u64()
+    if unsigned(tree, src, require_key(tree, src, info, "meta version")?)? != 2 {
+        fail invalid(start, "unsupported meta version")
+    }
+    let name = component(tree, src, require_key(tree, src, info, "name")?)?
+    let width = unsigned(tree, src, require_key(tree, src, info, "piece length")?)?
+    if width < V2_BLOCK || width > PIECE_LIMIT || (width & (width - 1)) != 0 {
+        fail invalid(start, "invalid v2 piece length")
+    }
+    let b = V2Build { layout: V2Layout { piece_length: width }, root_length: name.len(), keys: 0, collecting }
+    if !collecting {
+        let layers = require_key(tree, src, 0, "piece layers")?
+        b.keys = layers + 1
+        v2_layers(tree, src, layers, mut b)?
+    }
+    v2_walk(tree, src, require_key(tree, src, info, "file tree")?, "", mut b)?
+    for layer in b.layers {
+        if layer.length == 0 { fail invalid(start, "unused piece layer") }
+    }
+    v2_sort_roots(mut b.layout.roots)
+    b.paths.sort()
+    for i in 1..b.paths.len() {
+        if b.paths[i].starts_with(b.paths[i - 1]) { fail invalid(start, "file path collision") }
+    }
+    let pieces = lookup(tree, src, info, "pieces")?
+    let hybrid = pieces.is_some()
+    let multi = b.files.len() != 1 || b.files[0].path != name
+    let v1_offset: u64 = 0
+    if pieces is .Some(key) {
+        let hashes = string_value(tree, src, key)?
+        if b.layout.count == 0 || hashes.len() != b.layout.count * 20 { fail invalid(start, "hybrid piece count mismatch") }
+        let (files, total, multiple) = file_layout(tree, src, info, name)?
+        v2_compare(files, b, total)?
+        b.files = move files
+        b.layout.hybrid = true
+        b.layout.address_size = total
+        b.layout.total = total
+        multi = multiple
+        v1_offset = tree.tokens[key].payload.to_u64()
+    } else if lookup(tree, src, info, "files")?.is_some() || lookup(tree, src, info, "length")?.is_some() {
+        fail invalid(start, "incomplete hybrid metadata")
+    }
+    let private_torrent = if lookup(tree, src, info, "private")? is .Some(key) {
+        let flag = unsigned(tree, src, key)?
+        if flag > 1 { fail invalid(start, "invalid private flag") }
+        flag == 1
+    } else { false }
+    let tiers: Vec<Vec<str>> = if collecting { [] } else { tracker_tiers(tree, src)? }
+    V2Meta {
+        name: move name, info_hash: std.crypto.sha256(src[start..end]), info_start: start, info_end: end,
+        files: move b.files, multi, private_torrent, tiers: move tiers, hybrid, v1_offset, layout: move b.layout
+    }
+}

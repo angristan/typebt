@@ -1,0 +1,122 @@
+namespace torrent
+
+priv fn v1_magnet(hash: [u8; 20]) -> Magnet {
+    Magnet { info_hash: hash, v1: .Some(hash) }
+}
+
+priv fn magnet_source(expected: [u8; 20], info: [u8]) -> Vec<u8> fails { Error } {
+    let .Ready { source } = v1_magnet(expected).resolve(info)? else { fail invalid(0, "expected v1") }
+    move source
+}
+
+priv fn magnet_info(extra: str) -> str {
+    "d6:lengthi7e4:name1:X12:piece lengthi7e6:pieces20:abcdefghijklmnopqrst${extra}e"
+}
+
+test "magnet hex base32 and escaped btih retain tracker hints without using them" {
+    let hex = "000102030405060708090A0B0C0D0E0F10111213"
+    let base = "AAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQT"
+    let a = parse_magnet("magnet:?xt=urn%3Abtih%3A$hex&tr=https%3A%2F%2Ft%2Fa%3Fx%3D1%26b%3D2&tr=udp://b:9")?
+    let b = parse_magnet("magnet:?dn=X&xt=urn:btih:${std.text.ascii_lower_str(base)}&xt=urn:btih:$hex")?
+    assert std.bytes.eq(a.info_hash, b.info_hash)
+    for i in 0..20 { assert b.info_hash[i] == i.to_u8() }
+    assert a.trackers.len() == 2 && a.trackers[0] == "https://t/a?x=1&b=2" && a.trackers[1] == "udp://b:9"
+    let info = magnet_info("")
+    let m = parse_magnet("magnet:?xt=urn:btih:${std.enc.hex_str(std.crypto.sha1(info))}&tr=https://t")?
+    assert inspect(magnet_source(m.info_hash, info)?)?.tracker_count() == 0
+}
+
+test "magnet rejects ambiguous identities invalid escapes and oversized parameters" {
+    let valid = "magnet:?xt=urn:btih:${std.text.repeat("0", 40)}"
+    let bad: Vec<str> = [
+        "magnet:?", "magnet:?xt=urn:btmh:1220", "magnet:?xt=urn:btih:deadbeef",
+        "magnet:?xt=urn:btih:${std.text.repeat("0", 32)}", "magnet:?xt=urn:btih:${std.text.repeat("g", 40)}",
+        "$valid&xt=urn:btih:${std.text.repeat("1", 40)}", "$valid&tr=%0A", "$valid&tr=%xy",
+        "$valid&tr=${std.text.repeat("x", 4097)}", "$valid${std.text.repeat("&tr=x", 33)}",
+        "$valid${std.text.repeat("&x=y", 128)}", "$valid&dn=${std.text.repeat("a", 32768)}"
+    ]
+    for uri in bad { assert (try parse_magnet(uri)).is_err() }
+}
+
+test "out of order assembly pins the exact info extent and validates retransmissions" {
+    let info = magnet_info("1:x16384:${std.text.repeat("z", 16384)}")
+    let bytes = std.bytes.of_str(info)
+    let expected = std.crypto.sha1(bytes)
+    let a = MetadataAssembly.new(v1_magnet(expected), bytes.len())?
+    let last = bytes[16384..bytes.len()]
+    assert !a.put(1, last)? && !a.put(1, last)?
+    assert (try a.put(1, Vec.filled<u8>(last.len(), 0))).is_err()
+    assert (try a.put(0, last)).is_err()
+    assert (try a.put(2, last)).is_err()
+    assert (try a.finish()).is_err()
+    assert a.put(0, bytes[0..16384])?
+    let .Ready { source: src } = a.finish()? else { assert false; return }
+    assert std.bytes.eq(src, "d4:info${info}e")
+    assert std.bytes.eq(shareable_info(src)?, bytes)
+    assert (try MetadataAssembly.new(v1_magnet(expected), 0)).is_err()
+    assert (try MetadataAssembly.new(v1_magnet(expected), METADATA_LIMIT + 1)).is_err()
+    bytes[100] = 0
+    assert (try magnet_source(expected, bytes)).is_err()
+}
+
+test "private info cannot be shared or imported through metadata exchange" {
+    let info = magnet_info("7:privatei1e")
+    let src = "d4:info${info}e"
+    assert inspect(src)?.private_torrent
+    assert (try shareable_info(src)).is_err()
+    let a = MetadataAssembly.new(v1_magnet(std.crypto.sha1(info)), info.len())?
+    assert a.put(0, info)?
+    assert (try a.finish()).is_err()
+}
+
+test "a matching digest alone cannot authorize invalid or injected metainfo" {
+    let unsorted = magnet_info("1:ai1e")
+    assert (try magnet_source(std.crypto.sha1(unsorted), unsorted)).is_err()
+    let injected = "${magnet_info("")}1:xi1e"
+    assert (try inspect("d4:info${injected}e")).is_ok()
+    assert (try magnet_source(std.crypto.sha1(injected), injected)).is_err()
+}
+
+test "magnet assembly preserves non-text piece hashes byte for byte" {
+    let info = std.bytes.of_str(magnet_info(""))
+    info[info.len() - 2] = 255
+    info[info.len() - 3] = 0
+    let a = MetadataAssembly.new(v1_magnet(std.crypto.sha1(info)), info.len())?
+    let payload = metadata_payload(9, info.len(), 0, .Data(info.clone()))?
+    let packet = parse_metadata_payload(payload, 9, info.len())?
+    let .Data(block) = packet.message else { assert false; return }
+    assert a.put(packet.piece, block)?
+    let .Ready { source: src } = a.finish()? else { assert false; return }
+    assert std.bytes.eq(shareable_info(src)?, info)
+}
+
+test "magnet BTMH and BTIH constraints are independent of order and escaping" {
+    let info = shareable_info(V2_SINGLE)?
+    let a = std.crypto.sha1(info)
+    let b = std.crypto.sha256(info)
+    let v1 = "xt=urn:btih:${std.enc.hex_str(a)}"
+    let v2 = "xt=urn:btmh:1220${std.enc.hex_str(b)}"
+    let both = parse_magnet("magnet:?$v1&$v2")?
+    assert both.info_hash == wire_key(b)
+    assert parse_magnet("magnet:?$v2&$v1")?.info_hash == both.info_hash
+    assert parse_magnet("magnet:?%78t=UrN%3ABtMh%3A1220${std.enc.hex_str(b)}")?.info_hash == both.info_hash
+    let .Layers { key, layers } = both.resolve(info)? else { assert false; return }
+    assert key == both.info_hash && layers.hybrid && layers.next().is_none()
+    assert std.bytes.eq(layers.finish()?, V2_SINGLE)
+    let other = "xt=urn:btmh:1220${std.text.repeat("1", 64)}"
+    assert (try parse_magnet("magnet:?$v2&$other")).is_err()
+    assert (try parse_magnet("magnet:?$v1&%78t=UrN%3ABtMh%3A1220")).is_err()
+    let mismatch = parse_magnet("magnet:?$v1&$other")?
+    assert (try mismatch.resolve(info)).is_err()
+    let m = parse_magnet("magnet:?$v1&dn=urn:btmh:ignored&tr=udp://t/urn:btmh:example")?
+    assert m.trackers.len() == 1 && m.trackers[0] == "udp://t/urn:btmh:example"
+}
+
+test "metadata exchange accepts public v2 and hybrid sources and excludes private sources" {
+    assert !shareable_info(V2_SMALL)?.is_empty()
+    assert !shareable_info(V2_SINGLE)?.is_empty()
+    assert inspect(V2_SINGLE)?.metadata_block(0).is_some()
+    let info = magnet_info("7:privatei1e1:x16384:${std.text.repeat("x", 16384)}")
+    let m = inspect("d4:info${info}e")?
+    assert m.private_torrent && m.metadata_block(0).is_none() && m.metadata_block(1).is_none()
+}

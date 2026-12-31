@@ -1,0 +1,146 @@
+namespace torrent
+
+priv fn pex_v4(port: u16) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(port) }
+priv fn pex_v6(port: u16) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost_v6(port) }
+
+test "PEX exact canonical binary IPv4 additions flags and drops" {
+    let delta = PexDelta {
+        added: [PexPeer { address: pex_v4(6881), flags: .Some(PEX_OUTGOING | PEX_SEED) }],
+        dropped: [pex_v4(65535)]
+    }
+    let bytes = pex_payload(37, delta, false)?
+    assert std.bytes.eq(bytes, b"\x25d5:added6:\x7f\x00\x00\x01\x1a\xe17:added.f1:\x127:dropped6:\x7f\x00\x00\x01\xff\xffe")
+    let decoded = parse_pex_payload(bytes, 37, false)?
+    assert decoded.added == delta.added && decoded.dropped == delta.dropped
+    assert (try parse_pex_payload(bytes, 3, false)).is_err()
+    assert (try parse_pex_payload(bytes, 0, false)).is_err()
+    assert (try pex_payload(0, delta, true)).is_err()
+}
+
+test "PEX mixed families preserve flag alignment reserved bits and network byte order" {
+    let v6 = std.sys.SocketAddr.parse("[2001:db8:102:304:506:708:90a:b0c]:258")?
+    let delta = PexDelta {
+        added: [
+            PexPeer { address: v6, flags: .Some(0xff) }, PexPeer { address: pex_v4(1) },
+            PexPeer { address: pex_v6(8) }, PexPeer { address: pex_v4(2) }
+        ],
+        dropped: [pex_v6(65535), pex_v4(1025)]
+    }
+    let bytes = pex_payload(255, delta, true)?
+    let body = bytes.view_of()[1..bytes.len()]
+    let tree = parse(body)?
+    let added6 = string_value(tree, body, require_key(tree, body, 0, "added6")?)?
+    assert std.bytes.eq(added6[0..18], b"\x20\x01\x0d\xb8\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x01\x02")
+    assert lookup(tree, body, 0, "added.f")?.is_none()
+    let result = parse_pex_payload(bytes, 255, true)?
+    assert result.added.len() == 4 && result.dropped.len() == 2
+    assert result.added[0] == delta.added[1] && result.added[1] == delta.added[3]
+    assert result.added[2] == delta.added[0] && result.added[3].flags == .Some(0)
+    assert result.dropped[0] == pex_v4(1025) && result.dropped[1] == pex_v6(65535)
+    assert std.bytes.eq(pex_payload(255, result, true)?, bytes)
+}
+
+test "PEX permits only drops and ignores unsorted unknown extensions" {
+    let bytes = ext_bytes(12, "d1:xld3:newi1eee7:dropped6:ABCDEF5:added0:7:added.f0:e")
+    let delta = parse_pex_payload(bytes, 12, false)?
+    assert delta.added.is_empty() && delta.dropped.len() == 1
+    assert delta.dropped[0].text() == "65.66.67.68:17734"
+    assert std.bytes.eq(pex_payload(12, delta, false)?, ext_bytes(12, "d7:dropped6:ABCDEFe"))
+}
+
+test "PEX rejects malformed strings, partial records, empty messages and mismatched flags" {
+    let bad: Vec<str> = [
+        "de", "d3:fooi1ee", "d5:added0:e", "d5:addedi1ee", "d7:droppedlee",
+        "d5:added5:ABCDEe", "d6:added66:ABCDEFe", "d7:dropped7:ABCDEFGe",
+        "d8:dropped617:abcdefghijklmnopqe", "d7:added.f1:ae", "d8:added6.f0:e",
+        "d5:added6:ABCDEF7:added.f0:e", "d5:added6:ABCDEF7:added.f2:abe",
+        "d6:added618:abcdefghijklmnopqr8:added6.fi1ee", "d5:added6:ABCDEF5:added0:e",
+        "d5:added6:ABCDEFex", "d1:x16384:${std.text.repeat("a", 16384)}5:added6:ABCDEFe"
+    ]
+    for body in bad { assert (try parse_pex_payload(ext_bytes(1, body), 1, true)).is_err() }
+    assert (try pex_payload(1, PexDelta {}, true)).is_err()
+    let valid = ext_bytes(2, "d5:added6:ABCDEF7:added.f1:ae")
+    for n in 0..valid.len() { assert (try parse_pex_payload(valid.view_of()[0..n], 2, false)).is_err() }
+}
+
+test "PEX rejects exact duplicates and contacts both added and dropped" {
+    let bad: Vec<str> = [
+        "d5:added12:ABCDEFABCDEFe", "d7:dropped12:ABCDEFABCDEFe",
+        "d5:added6:ABCDEF7:dropped6:ABCDEFe",
+        "d6:added618:abcdefghijklmnopqr8:dropped618:abcdefghijklmnopqre"
+    ]
+    for body in bad { assert (try parse_pex_payload(ext_bytes(9, body), 9, true)).is_err() }
+    let peer = PexPeer { address: pex_v6(91) }
+    assert (try pex_payload(9, PexDelta { added: [peer, peer] }, false)).is_err()
+    assert (try pex_payload(9, PexDelta { added: [peer], dropped: [peer.address] }, true)).is_err()
+}
+
+test "PEX skips unusable incoming addresses without shifting flags" {
+    let packet = b"\x01d5:added18:\x00\x00\x00\x00\x00\x01\x7f\x00\x00\x01\x00\x00\x7f\x00\x00\x01\x00\x017:added.f3:\x01\x02\x04e"
+    let delta = parse_pex_payload(packet, 1, false)?
+    assert delta.added.len() == 1
+    assert delta.added[0] == PexPeer { address: pex_v4(1), flags: .Some(PEX_UTP) }
+    let invalid_addresses: Vec<std.sys.SocketAddr> = [
+        pex_v4(0), std.sys.SocketAddr.unspecified(1), std.sys.SocketAddr.unspecified_v6(2),
+        std.sys.SocketAddr.parse("224.0.0.1:99")?, std.sys.SocketAddr.parse("[ff02::1]:99")?,
+        std.sys.SocketAddr.parse("[fe80::1]:99")?, std.sys.SocketAddr.parse("[::ffff:7f00:1]:99")?,
+        std.sys.SocketAddr.v6_scoped(std.sys.Ipv6Addr.parse("2001:db8::1")?, 123, 7)
+    ]
+    for address in invalid_addresses {
+        assert (try pex_payload(9, PexDelta { dropped: [address] }, true)).is_err()
+    }
+}
+
+test "PEX enforces combined per-direction limits before filtering contacts" {
+    let delta = PexDelta {}
+    for i in 1..=PEX_INITIAL_LIMIT {
+        let added = if i % 2 == 0 { pex_v4(i.to_u16()) } else { pex_v6(i.to_u16()) }
+        delta.added.push(PexPeer { address: added, flags: .Some(0) })
+        delta.dropped.push(pex_v6((i + 256).to_u16()))
+        if i == PEX_LIMIT {
+            let frame = pex_payload(9, delta, false)?
+            let result = parse_pex_payload(frame, 9, false)?
+            assert result.added.len() == 50 && result.dropped.len() == 50
+        }
+    }
+    let initial = pex_payload(9, delta, true)?
+    let decoded = parse_pex_payload(initial, 9, true)?
+    assert decoded.added.len() == 256 && decoded.dropped.len() == 256
+    assert (try pex_payload(9, delta, false)).is_err()
+    assert (try parse_pex_payload(initial, 9, false)).is_err()
+    delta.added.push(PexPeer { address: pex_v4(9000) })
+    assert (try pex_payload(9, delta, true)).is_err()
+    let raw = ext_bytes(9, "d5:added1542:")
+    raw.push_bytes(Vec.filled<u8>(1542, 0))
+    raw.push('e')
+    assert (try parse_pex_payload(raw, 9, true)).is_err()
+}
+
+test "PEX counts IPv4 and IPv6 together even when neither family exceeds 50" {
+    let delta = PexDelta {}
+    for i in 1..=50 {
+        delta.added.push(PexPeer { address: pex_v4(i.to_u16()) })
+        delta.dropped.push(pex_v6(i.to_u16()))
+    }
+    delta.dropped.push(pex_v4(999))
+    let oversized_drops = pex_payload(5, delta, true)?
+    assert (try parse_pex_payload(oversized_drops, 5, false)).is_err()
+    let _ = delta.dropped.pop()?
+    delta.added.push(PexPeer { address: pex_v6(999) })
+    let oversized_adds = pex_payload(5, delta, true)?
+    assert (try parse_pex_payload(oversized_adds, 5, false)).is_err()
+}
+
+test "PEX unusable-only deltas have no actionable endpoints" {
+    let packet = std.bytes.Bytes.new()
+    packet.push_byte(9)
+    packet.push_str("d5:added6:")
+    packet.push_bytes(b"\xff\xff\xff\xff\x00\x01")
+    packet.push_str("8:dropped654:")
+    packet.push_bytes([0; 18])
+    packet.push_bytes(b"\xff\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x50")
+    packet.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\x7f\x00\x00\x01\x00\x50")
+    packet.push_byte('e')
+    let delta = parse_pex_payload(packet, 9, false)?
+    assert delta.added.is_empty() && delta.dropped.is_empty()
+}

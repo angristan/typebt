@@ -15,7 +15,7 @@ priv fn checkpoint_path(m: torrent.Meta, root: str, directory: str) -> str
         fail std.sys.io(.Invalid, "checkpoint directory inside payload")
     }
     std.sys.Fs.make_dir_all(session)?
-    let path = std.path.join(session, "${std.enc.hex_str(m.info_hash)}.tbv")
+    let path = std.path.join(session, "${m.id()}.tbv")
     if path == payload { fail std.sys.io(.Invalid, "checkpoint collides with payload") }
     path
 }

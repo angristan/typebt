@@ -1,6 +1,7 @@
 Package {
     name: "storage"
     caps: [.Fs]
+    ffi: Ffi { symbols: ["renameat2", "renameatx_np"] }
     deps: [
         Dep { name: "torrent", source: .Path { path: "../torrent" }, caps: [] }
     ]

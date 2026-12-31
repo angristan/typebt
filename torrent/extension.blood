@@ -1,0 +1,235 @@
+namespace torrent
+
+pub const METADATA_BLOCK: u64 = 16 * 1024
+pub const METADATA_LIMIT: u64 = META_LIMIT - 8
+priv const HEADER_LIMIT: u64 = 16 * 1024
+
+// Peer dictionaries can be unsorted. Reuse the strict scalar scanner and
+// preorder index, but check every key against earlier siblings. The token
+// ceiling also bounds comparisons for adversarially ordered keys.
+priv fn peer_scan(mut tree: Index, src: [u8], mut pos: u64, depth: u64) fails { Error } {
+    let slot = tree.tokens.len()
+    if depth > 16 || slot >= 512 { fail invalid(pos, "extension header too complex") }
+    if pos >= src.len() { fail invalid(pos, "short extension header") }
+    let dict = src[pos] == 'd'
+    if !dict && src[pos] != 'l' {
+        scan(mut tree, src, mut pos, depth)?
+        return
+    }
+    let kind = if dict { Kind.Dict } else { Kind.List }
+    tree.tokens.push(Token { start: pos.to_u32(), payload: (pos + 1).to_u32(), end: 0, next: 0, kind })
+    pos += 1
+    while pos < src.len() && src[pos] != 'e' {
+        if dict {
+            if src[pos] < '0' || src[pos] > '9' { fail invalid(pos, "invalid extension key") }
+            let key = tree.tokens.len()
+            peer_scan(mut tree, src, mut pos, depth + 1)?
+            let prev = slot + 1
+            while prev < key {
+                if std.bytes.eq(raw(src, tree.tokens[prev]), raw(src, tree.tokens[key])) {
+                    fail invalid(tree.tokens[key].start.to_u64(), "duplicate extension key")
+                }
+                prev = tree.tokens[prev + 1].next.to_u64()
+            }
+        }
+        peer_scan(mut tree, src, mut pos, depth + 1)?
+    }
+    if pos == src.len() { fail invalid(pos, "unterminated extension header") }
+    pos += 1
+    tree.tokens[slot].end = pos.to_u32()
+    tree.tokens[slot].next = tree.tokens.len().to_u32()
+}
+
+// Payloads include the extended message ID, excluding length and wire ID 20.
+priv fn peer_header(src: [u8], id: u8, tail_limit: u64) -> Index fails { Error } {
+    if src.len() < 2 || src.len() > 1 + HEADER_LIMIT + tail_limit || src[0] != id || src[1] != 'd' {
+        fail invalid(0, "invalid extension payload")
+    }
+    let tree = Index {}
+    let pos: u64 = 1
+    peer_scan(mut tree, src[..std.num.min(src.len(), 1 + HEADER_LIMIT)], mut pos, 0)?
+    if src.len() - pos > tail_limit { fail invalid(pos, "unexpected extension bytes") }
+    tree
+}
+
+priv fn peer_field(tree: Index, src: [u8], key: str) -> Option<u64> {
+    let i: u64 = 1
+    while i < tree.tokens.len() {
+        if std.bytes.eq(raw(src, tree.tokens[i]), key) { return .Some(i + 1) }
+        i = tree.tokens[i + 1].next.to_u64()
+    }
+    .None
+}
+
+/// A delta: absence preserves previous settings. Some(0) disables an extension.
+@derive(Copy, Eq)
+pub struct ExtensionHandshake {
+    pub ut_metadata: Option<u8> = .None
+    pub ut_pex: Option<u8> = .None
+    pub listen_port: Option<u16> = .None
+    pub upload_only: Option<bool> = .None
+    pub metadata_size: Option<u64> = .None
+    pub reqq: Option<u32> = .None
+}
+
+priv fn check_extension_ids(h: ExtensionHandshake) fails { Error } {
+    if h.ut_pex is .Some(id) && id != 0 && h.ut_metadata == .Some(id) {
+        fail invalid(0, "conflicting extension IDs")
+    }
+}
+
+/// Apply a repeated handshake atomically, including ID swaps and disables.
+/// Only the known mappings are retained; unknown fields remain peer-local.
+pub fn ExtensionHandshake.apply(mut h: ExtensionHandshake, delta: ExtensionHandshake) fails { Error } {
+    let next = h
+    if delta.ut_metadata.is_some() { next.ut_metadata = delta.ut_metadata }
+    if delta.ut_pex.is_some() { next.ut_pex = delta.ut_pex }
+    if delta.metadata_size.is_some() { next.metadata_size = delta.metadata_size }
+    if delta.listen_port.is_some() { next.listen_port = delta.listen_port }
+    if delta.reqq.is_some() { next.reqq = delta.reqq }
+    if delta.upload_only.is_some() { next.upload_only = delta.upload_only }
+    check_extension_ids(next)?
+    h = next
+}
+
+priv fn check_metadata_size(size: u64) fails { Error } {
+    if size == 0 || size > METADATA_LIMIT { fail invalid(0, "invalid metadata size") }
+}
+
+pub fn extension_handshake(local: ExtensionHandshake) -> Vec<u8> fails { Error } {
+    check_extension_ids(local)?
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0)
+    out.push_str("d1:md")
+    if local.ut_metadata is .Some(id) { out.push_str("11:ut_metadatai${id}e") }
+    if local.ut_pex is .Some(id) { out.push_str("6:ut_pexi${id}e") }
+    out.push_byte('e')
+    if local.metadata_size is .Some(size) {
+        check_metadata_size(size)?
+        out.push_str("13:metadata_sizei${size}e")
+    }
+    if local.listen_port is .Some(port) { out.push_str("1:pi${port}e") }
+    if local.reqq is .Some(q) { out.push_str("4:reqqi${q}e") }
+    if local.upload_only is .Some(flag) { out.push_str(if flag { "11:upload_onlyi1e" } else { "11:upload_onlyi0e" }) }
+    out.push_byte('e')
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn parse_extension_handshake(src: [u8]) -> ExtensionHandshake fails { Error } {
+    let tree = peer_header(src, 0, 0)?
+    let h = ExtensionHandshake {}
+    if peer_field(tree, src, "m") is .Some(m) {
+        let end = expect(tree, m, .Dict)?.next.to_u64()
+        let used: [bool; 256] = [false; 256]
+        let i = m + 1
+        while i < end {
+            let id = unsigned(tree, src, i + 1)?
+            if id > 255 || (id != 0 && used[id]) { fail invalid(0, "invalid extension mapping") }
+            used[id] = true
+            if std.bytes.eq(raw(src, tree.tokens[i]), "ut_metadata") { h.ut_metadata = .Some(id.to_u8()) }
+            if std.bytes.eq(raw(src, tree.tokens[i]), "ut_pex") { h.ut_pex = .Some(id.to_u8()) }
+            i += 2
+        }
+    }
+    if peer_field(tree, src, "metadata_size") is .Some(i) {
+        let size = unsigned(tree, src, i)?
+        check_metadata_size(size)?
+        h.metadata_size = .Some(size)
+    }
+    // These are optional hints even when a sender uses an unfamiliar type.
+    // In particular p=0 explicitly withdraws an earlier listen port.
+    if peer_field(tree, src, "p") is .Some(i) {
+        if (try unsigned(tree, src, i)) is .Ok(port) && port <= 65535 {
+            h.listen_port = .Some(port.to_u16())
+        }
+    }
+    if peer_field(tree, src, "upload_only") is .Some(i) {
+        if (try unsigned(tree, src, i)) is .Ok(flag) && flag <= 1 {
+            h.upload_only = .Some(flag == 1)
+        }
+    }
+    if peer_field(tree, src, "reqq") is .Some(i) {
+        let q = unsigned(tree, src, i)?
+        if q > std.u32.MAX.to_u64() { fail invalid(0, "invalid request queue") }
+        h.reqq = .Some(q.to_u32())
+    }
+    h
+}
+
+pub enum MetadataMessage {
+    Unknown
+    Request
+    Data(Vec<u8>)
+    Reject
+}
+
+pub struct MetadataPacket {
+    pub piece: u64
+    pub message: MetadataMessage
+}
+
+priv fn metadata_extent(total: u64, piece: u64) -> (u64, u64) fails { Error } {
+    check_metadata_size(total)?
+    if piece > (total - 1) / METADATA_BLOCK { fail invalid(0, "invalid metadata piece") }
+    let start = piece * METADATA_BLOCK
+    (start, std.num.min(METADATA_BLOCK, total - start))
+}
+
+/// Use the ID advertised by the recipient, never our own receive ID.
+pub fn metadata_payload(remote_id: u8, total: u64, piece: u64, message: MetadataMessage) -> Vec<u8> fails { Error } {
+    if remote_id == 0 { fail invalid(0, "metadata extension disabled") }
+    // A reject echoes only the request index; size may still be unknown.
+    if total != 0 || !(message is .Reject) { check_metadata_size(total)? }
+    if piece > std.i64.MAX.to_u64() { fail invalid(0, "invalid metadata piece") }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(remote_id)
+    match message {
+        .Unknown => fail invalid(0, "cannot send unknown metadata type")
+        .Request => {
+            let _ = metadata_extent(total, piece)?
+            out.push_str("d8:msg_typei0e5:piecei${piece}ee")
+        }
+        .Reject => out.push_str("d8:msg_typei2e5:piecei${piece}ee")
+        .Data(block) => {
+            let (_, size) = metadata_extent(total, piece)?
+            if block.len() != size { fail invalid(0, "invalid metadata block length") }
+            out.push_str("d8:msg_typei1e5:piecei${piece}e10:total_sizei${total}ee")
+            out.push_bytes(block)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Use the ID we advertised and the pinned size for this transfer. BEP 9
+/// reserves new integer types: only the bounded envelope applies to them.
+pub fn parse_metadata_payload(src: [u8], local_id: u8, total: u64) -> MetadataPacket fails { Error } {
+    if local_id == 0 { fail invalid(0, "metadata extension disabled") }
+    let tree = peer_header(src, local_id, METADATA_BLOCK)?
+    let typ = peer_field(tree, src, "msg_type") ?? fail invalid(1, "missing metadata type")
+    let token = expect(tree, typ, .Integer)?
+    let kind = src[token.payload.to_u64()..token.end.to_u64() - 1]
+    if kind.len() != 1 || kind[0] < '0' || kind[0] > '2' {
+        return MetadataPacket { piece: 0, message: .Unknown }
+    }
+    // A peer may request metadata after negotiating its ID but before
+    // announcing the size. Its request still has a bounded, echoable index.
+    if total != 0 || kind[0] != '0' { check_metadata_size(total)? }
+    let index = peer_field(tree, src, "piece") ?? fail invalid(1, "missing metadata piece")
+    let piece = unsigned(tree, src, index)?
+    let at = tree.tokens[0].end.to_u64()
+    let declared = peer_field(tree, src, "total_size")
+    if declared is .Some(i) {
+        let value = unsigned(tree, src, i)?
+        if total == 0 { check_metadata_size(value)? }
+        else if value != total { fail invalid(1, "inconsistent metadata size") }
+    }
+    if kind[0] == '1' {
+        let (_, size) = metadata_extent(total, piece)?
+        if declared.is_none() || src.len() - at != size { fail invalid(at, "invalid metadata data extent") }
+        return MetadataPacket { piece, message: .Data(src[at..src.len()].to_vec()) }
+    }
+    if at != src.len() { fail invalid(at, "unexpected metadata bytes") }
+    // Requests outside the file still carry an echoable index for a reject.
+    let message = if kind[0] == '0' { MetadataMessage.Request } else { MetadataMessage.Reject }
+    MetadataPacket { piece, message }
+}

@@ -7,10 +7,10 @@ pub struct Span {
     pub length: u64
 }
 
-/// First nonempty file covering a byte in the concatenated payload. Zero-sized
-/// files can share an offset, including at a piece boundary.
+/// File offsets are aligned for v2. An implicit gap has no backing span;
+/// explicit v1 padding still has a virtual span. Empty files may share offsets.
 pub fn Meta.span(m: Meta, absolute: u64, length: u64) -> Option<Span> {
-    if length == 0 || absolute >= m.total || length > m.total - absolute { return .None }
+    if length == 0 || absolute >= m.address_size || length > m.address_size - absolute { return .None }
     let low: u64 = 0
     let high = m.files.len()
     while low < high {
@@ -21,6 +21,7 @@ pub fn Meta.span(m: Meta, absolute: u64, length: u64) -> Option<Span> {
             high = mid
         }
     }
+    if low == m.files.len() || absolute < m.files[low].offset { return .None }
     let offset = absolute - m.files[low].offset
     .Some(Span { file: low, offset, length: std.num.min(length, m.files[low].length - offset) })
 }

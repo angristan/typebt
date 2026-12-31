@@ -81,6 +81,86 @@ class Inspect(Scenario):
             self.cli("inspect", self.meta, status=1)
 
 
+class Versions(Scenario):
+    def test_pure_v2_counts_only_file_data_at_aligned_offsets(self):
+        from v2_vectors import fixture
+        files = [([b"a"], b"a"), ([b"b"], b"b")]
+        self.meta.write_bytes(bencode(fixture(files)))
+        payload = self.root / "demo"
+        payload.mkdir()
+        (payload / "a").write_bytes(b"a")
+        (payload / "b").write_bytes(b"b")
+        row = json.loads(self.cli("inspect", self.meta, "--json").stdout)
+        self.assertEqual((row["total_bytes"], row["address_bytes"], row["pieces"]), (2, 65537, 2))
+        self.assertEqual(row["files"], [
+            dict(path="a", offset=0, length=1, padding=False),
+            dict(path="b", offset=65536, length=1, padding=False),
+        ])
+        self.assertIn(b"2/2 bytes verified; 2 bytes hashed", self.cli("verify", self.meta, self.root).stdout)
+        args = ["verify", self.meta, self.root, "--checkpoint", self.root / "state", "--json"]
+        first = json.loads(self.cli(*args, "--limit-pieces", "1", status=3).stdout)
+        self.assertEqual((first["verified_bytes"], first["bytes_read"]), (1, 1))
+        second = json.loads(self.cli(*args, "--trust-stat").stdout)
+        self.assertEqual((second["verified_bytes"], second["reused"], second["bytes_read"]), (2, 1, 1))
+        (payload / "b").write_bytes(b"x")
+        changed = json.loads(self.cli(*args, "--trust-stat", status=1).stdout)
+        self.assertEqual((changed["first_failed"], changed["verified_bytes"], changed["bytes_read"]), (1, 1, 1))
+
+    def test_v2_and_hybrid_alignment_checkpoints_and_corruption(self):
+        from v2_vectors import fixture
+        files = [([b"a"], b"z" * 524291), ([b"b"], b""), ([b"folder", b"tail"], b"abc")]
+        for path, content in files:
+            dest = (self.root / "demo").joinpath(*(x.decode() for x in path))
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(content)
+        state = self.root / "checkpoints"
+        for hybrid in (False, True):
+            with self.subTest(hybrid=hybrid):
+                meta = fixture(files, width=524288, hybrid=hybrid)
+                encoded = bencode(meta[b"info"])
+                self.meta.write_bytes(bencode(meta))
+                result = json.loads(self.cli("inspect", self.meta, "--json").stdout)
+                key = hashlib.sha1(encoded).hexdigest() if hybrid else hashlib.sha256(encoded).hexdigest()
+                self.assertEqual(result["info_hash"], key)
+                self.assertEqual(result["info_hash_v2"], hashlib.sha256(encoded).hexdigest())
+                self.assertEqual(result["format"], "hybrid" if hybrid else "v2")
+                self.assertEqual((result["pieces"], result["last_piece_length"]), (3, 3))
+                args = ["verify", self.meta, self.root, "--json", "--checkpoint", state]
+                partial = self.cli(*args, "--limit-pieces", "2", status=3)
+                progress = json.loads(partial.stdout)
+                first_bytes = 1048576 if hybrid else 524291
+                self.assertEqual(result["total_bytes"], first_bytes + 3)
+                self.assertEqual((progress["verified"], progress["bytes_read"]), (2, first_bytes))
+                self.assertTrue((state / f"{key}.tbv").is_file())
+                final = json.loads(self.cli(*args, "--trust-stat").stdout)
+                self.assertEqual((final["reused"], final["verified"], final["failed"]), (2, 1, 0))
+                dest.write_bytes(b"bad")
+                broken = json.loads(self.cli(*args, "--trust-stat", status=1).stdout)
+                self.assertEqual((broken["first_failed"], broken["failed"]), (2, 1))
+                dest.write_bytes(b"abc")
+
+    def test_hybrid_never_accepts_a_single_valid_hash_family(self):
+        from v2_vectors import fixture
+        data = b"abc"
+        meta = fixture([([b"demo"], data)])
+        meta[b"info"].update({b"length": 3, b"pieces": hashlib.sha1(b"def").digest()})
+        self.meta.write_bytes(bencode(meta))
+        for payload in (b"abc", b"def"):
+            (self.root / "demo").write_bytes(payload)
+            report = self.cli("verify", self.meta, self.root, "--json", status=1)
+            self.assertEqual(json.loads(report.stdout)["failed"], 1)
+
+    def test_v2_small_and_empty_files(self):
+        from v2_vectors import fixture
+        for data in (b"", b"ok"):
+            self.meta.write_bytes(bencode(fixture([([b"demo"], data)])))
+            (self.root / "demo").write_bytes(data)
+            row = json.loads(self.cli("inspect", self.meta, "--json").stdout)
+            self.assertEqual(row["last_piece_length"], len(data))
+            self.assertEqual(row["pieces"], int(bool(data)))
+            self.cli("verify", self.meta, self.root)
+
+
 class Verify(Scenario):
     def setUp(self):
         super().setUp()

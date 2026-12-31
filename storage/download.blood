@@ -1,0 +1,428 @@
+namespace storage
+
+// Both operations are atomic and fail on any existing destination, including
+// an empty directory or dangling link. Plain rename cannot provide that.
+pub extern service PublishPosix {
+    @target(os: "linux") fn linux(src: i32, from_name: std.ffi.CStr, dst: i32, to_name: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renameat2";
+    @target(os: "macos") fn mac(src: i32, from_name: std.ffi.CStr, dst: i32, to_name: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renameatx_np";
+}
+
+priv fn stage_name(m: torrent.Meta) -> str { ".typebt-${std.enc.hex_str(m.layout_hash)}" }
+
+priv fn marker_name(m: torrent.Meta) -> str {
+    if std.text.ascii_lower_str(m.name) == ".owner" { ".owner2" } else { ".owner" }
+}
+
+priv fn root_at(dir: std.os.DirFd, parts: [str]) -> std.os.DirFd
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let i: u64 = 0
+    while i < parts.len() && (parts[i].is_empty() || parts[i] == ".") { i += 1 }
+    if i == parts.len() { return dir.open_dir_at_nofollow(".")? }
+    let next = dir.open_dir_at_nofollow(parts[i])?
+    defer next.close_quiet()
+    root_at(next, parts[i + 1..])?
+}
+
+priv fn download_root(m: torrent.Meta, root: str) -> std.os.DirFd
+    needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
+    if std.text.ascii_lower_str(m.name).starts_with(".typebt-") { fail std.sys.io(.Invalid, root) }
+    let dir = open_root(root)?
+    errdefer dir.close_quiet()
+    match (try dir.fstatat_bytes(m.name, std.os.AT_SYMLINK_NOFOLLOW)) {
+        .Ok(_) => fail std.sys.io(.Exists, m.name)
+        .Err(e) => { if e.code != std.os.ENOENT { fail e } }
+    }
+    move dir
+}
+
+priv fn make_child(dir: std.os.DirFd, name: str) -> bool
+    needs { std.os.Libc } fails { std.os.Errno } {
+    dir.mkdir_at_bytes(name, 0o700) catch {
+        e => {
+            if e.code == std.os.EEXIST { return false }
+            fail e
+        }
+    }
+    true
+}
+
+// Only the process that created the stage may initialize files. An interrupted
+// initialization leaves an untrusted stage; never adopt or truncate its files.
+priv fn create_leaf(dir: std.os.DirFd, parts: [str], size: u64) -> std.sys.Stat
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    if parts.len() == 1 {
+        let fd = dir.open_at_bytes(parts[0], std.sys.open_flags(.ReadWriteCreateNew), 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, size)?
+        std.sys.Fs.sync(fd, .Stable)?
+        return std.sys.Fs.stat_fd(fd)?
+    }
+    let _ = make_child(dir, parts[0])?
+    let child = dir.open_dir_at_nofollow(parts[0])?
+    defer child.close_quiet()
+    // Each directory is synced once by the incremental tree walk, after
+    // all entries exist and before the scratch stage can be installed.
+    create_leaf(child, parts[1..], size)?
+}
+
+// The marker doubles as a lock and a fixed-offset identity table. A piece
+// write checks only its own files. Neither inode identity nor length proves
+// content: every resume and publication hashes the staged bytes again.
+priv fn identity(st: std.sys.Stat) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.new()
+    data.push_u64_le(st.dev)
+    data.push_u64_le(st.inode)
+    data.push_u64_le(st.inode_hi)
+    data
+}
+
+@derive(Copy, Eq)
+priv enum MarkerMode { Create, Building, Check, Write }
+
+priv fn table_size(m: torrent.Meta) -> u64 { 32 + 24 * m.files.len() }
+
+// The root is chosen by the user. Inside it, accept only private stages
+// owned by this process's effective user. An advisory flock serializes
+// TypeBT operations, but cannot exclude arbitrary writes by the same UID.
+priv fn require_owner(st: std.sys.CStat, name: str) fails { std.sys.IoError } {
+    let .Some(uid) = std.os.current_euid() else { fail std.sys.io(.Denied, name) }
+    if std.sys.stat_uid(st) != uid || (std.sys.stat_mode(st) & 0o077) != 0 {
+        fail std.sys.io(.Denied, name)
+    }
+}
+
+priv fn lock_marker(m: torrent.Meta, stage: std.os.DirFd, mode: MarkerMode) -> std.os.Fd
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    let parent = stage.fstatat_bytes(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    require_owner(parent, stage_name(m))?
+    let name = marker_name(m)
+    let flags = match mode {
+        .Create => std.sys.open_flags(.ReadWriteCreateNew)
+        .Check => std.sys.open_flags(.ReadNonBlockNoFollow)
+        .Building | .Write => std.sys.open_flags(.ReadWriteNoFollow) | std.os.O_NONBLOCK
+    }
+    let fd = stage.open_at_bytes(name, flags, 0o600)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    require_owner(fd.fstat()?, name)?
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.kind != .File || st.nlink != 1 { fail std.sys.io(.Invalid, name) }
+    if mode == .Create {
+        std.sys.Fs.write_all(fd, m.layout_hash)?
+    } else {
+        let size = table_size(m)
+        if mode != .Building && st.len != size && st.len != size + 8 { fail std.sys.io(.Invalid, name) }
+        if !std.bytes.eq(std.sys.Fs.read_exact_at(fd, 0, 32)?, m.layout_hash) {
+            fail std.sys.io(.Invalid, name)
+        }
+    }
+    move fd
+}
+
+// Legacy markers end after the identity table. A writer increments a trailing
+// generation before touching payload bytes, under the same lock used by each
+// verification tick. This invalidates an in-flight check even on coarse clocks
+// and even when the changed file was confirmed on an earlier tick.
+priv fn marker_generation(m: torrent.Meta, marker: std.os.Fd, st: std.sys.Stat) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if st.len == table_size(m) { return 0 }
+    std.bytes.load_u64_le(std.sys.Fs.read_exact_at(marker, table_size(m), 8)?, 0)
+}
+
+priv fn write_all_at(fd: std.os.Fd, offset: u64, data: [u8])
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done: u64 = 0
+    while done < data.len() {
+        let n = std.sys.Fs.write_at(fd, offset + done, data[done..])?
+        if n == 0 { fail std.sys.io(.Invalid, "short write") }
+        done += n
+    }
+}
+
+priv fn begin_write(m: torrent.Meta, marker: std.os.Fd, st: std.sys.Stat, generation: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if generation == std.u64.MAX { fail std.sys.io(.Invalid, "marker generation exhausted") }
+    if st.len == table_size(m) { std.sys.Fs.truncate(marker, st.len + 8)? }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(generation + 1)
+    write_all_at(marker, table_size(m), bytes)?
+}
+
+priv fn staged_file(m: torrent.Meta, stage: std.os.DirFd, marker: std.os.Fd, i: u64) -> std.os.Fd
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    let path = m.relative_path(i)
+    let fd = open_beneath(stage, path.split("/"), std.sys.open_flags(.ReadWriteNoFollow) | std.os.O_NONBLOCK)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    require_owner(fd.fstat()?, path)?
+    let st = checked_stat(fd, path, m.files[i].length)?
+    if st.nlink != 1 || !std.bytes.eq(identity(st), std.sys.Fs.read_exact_at(marker, 32 + 24 * i, 24)?) {
+        fail std.sys.io(.Invalid, path)
+    }
+    move fd
+}
+
+// A crash before installation can leave a private .init-* sibling. A retry
+// always creates a new one. Never adopt or recursively clean an abandoned
+// directory: after stopping all writers the owner can inspect it and remove
+// it manually. An invalid canonical stage must likewise be moved aside.
+priv fn create_scratch(dir: std.os.DirFd, name: str) -> str
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    let (pid, seed) = std.sys.Fs.temp_seed(name)
+    for i in 0..128 {
+        let scratch = "$name.init-$pid-$seed-$i"
+        if make_child(dir, scratch)? { return move scratch }
+    }
+    fail std.sys.io(.Exists, name)
+}
+
+@derive(Copy, Eq)
+pub enum DownloadMode { Resume, Publish }
+
+/// No open descriptors between ticks. Drop this state on cancellation or any
+/// error. Reuse the same trusted root and unmodified torrent.inspect result.
+pub struct DownloadCheck {
+    priv mode: DownloadMode
+    priv layout: [u8; 32]
+    priv scratch: str = ""
+    priv prefix: u64 = 0
+    priv marker: std.sys.Stat
+    priv generation: u64 = 0
+    priv check: Check
+    priv tree: StageTree
+    priv walked: bool = false
+    priv done: bool = false
+}
+
+priv fn start_download_check(m: torrent.Meta, root: str, mode: DownloadMode, create: bool) -> DownloadCheck
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    let dir = download_root(m, root)?
+    defer dir.close_quiet()
+    let name = stage_name(m)
+    let scratch = ""
+    let stage = dir.open_dir_at_nofollow(name) catch {
+        e => {
+            if !create || e.code != std.os.ENOENT { fail e }
+            scratch = create_scratch(dir, name)?
+            dir.open_dir_at_nofollow(scratch)?
+        }
+    }
+    defer stage.close_quiet()
+    let fresh = !scratch.is_empty()
+    let marker = lock_marker(m, stage, if fresh { .Create } else { .Check })?
+    defer std.sys.Fs.close_quiet(move marker)
+    let st = std.sys.Fs.stat_fd(marker)?
+    let generation = if fresh { 0 } else { marker_generation(m, marker, st)? }
+    let tree = StageTree { leaves: Map.with_capacity(m.files.len() + 1) }
+    tree.leaves.insert(marker_name(m), m.files.len())
+    let check = Check.begin(m)
+    if fresh { check.report.unchecked = 0 }
+    DownloadCheck {
+        mode, layout: m.layout_hash, scratch: move scratch, marker: st, generation,
+        check: move check, tree: move tree
+    }
+}
+
+pub fn DownloadCheck.start(m: torrent.Meta, root: str, mode: DownloadMode) -> DownloadCheck
+    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    start_download_check(m, root, mode, mode == .Resume) catch {
+        std.os.Errno { code } => fail std.sys.io(.Other { code }, root)
+        e => fail e
+    }
+}
+
+/// Recover an existing stage only. Missing or damaged state during a
+/// publishing restart must never turn into a new download.
+pub fn DownloadCheck.recover(m: torrent.Meta, root: str) -> DownloadCheck
+    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    start_download_check(m, root, .Resume, false) catch {
+        std.os.Errno { code } => fail std.sys.io(.Other { code }, root)
+        e => fail e
+    }
+}
+
+pub fn DownloadCheck.initializing(c: DownloadCheck) -> bool { !c.done && !c.scratch.is_empty() }
+
+/// Active scratch basename for diagnostics only. A paused initialization
+/// can continue with its original state; never adopt a directory by name.
+pub fn DownloadCheck.scratch_name(c: DownloadCheck) -> str {
+    if c.initializing() { c.scratch.clone() } else { "" }
+}
+
+/// Retain just the identity and extent of our own unpublished scratch tree
+/// across a pause. The potentially large stamp table and traversal state are
+/// rebuilt incrementally. Never reconstruct this capability from a pathname.
+pub struct Initialization {
+    priv layout: [u8; 32]
+    priv scratch: str
+    priv marker: std.sys.Stat
+}
+
+pub fn DownloadCheck.suspend(move c: DownloadCheck) -> Option<Initialization> {
+    if !c.initializing() { return .None }
+    .Some(Initialization { layout: c.layout, scratch: move c.scratch, marker: c.marker })
+}
+
+pub fn Initialization.resume(move init: Initialization, m: torrent.Meta) -> DownloadCheck fails { std.sys.IoError } {
+    if init.layout != m.layout_hash || init.marker.len < 32 || init.marker.len > table_size(m) ||
+        (init.marker.len - 32) % 24 != 0 { fail std.sys.io(.Invalid, "invalid initialization marker") }
+    let tree = StageTree { leaves: Map.with_capacity(m.files.len() + 1) }
+    tree.leaves.insert(marker_name(m), m.files.len())
+    let check = Check.begin(m)
+    check.report.unchecked = 0
+    DownloadCheck {
+        mode: .Resume, layout: init.layout, scratch: move init.scratch, marker: init.marker,
+        prefix: (init.marker.len - 32) / 24, check: move check, tree: move tree
+    }
+}
+
+pub fn DownloadCheck.report(c: DownloadCheck) -> Report { c.check.report }
+
+/// A partial bitmap must never be advertised before the final snapshot check.
+pub fn DownloadCheck.bitmap(c: DownloadCheck) -> Vec<u8> fails { std.sys.IoError } {
+    if !c.done || c.mode != .Resume { fail std.sys.io(.Invalid, "resume not complete") }
+    c.check.bits.clone()
+}
+
+// Create or validate a small batch. Sync existing files before publication
+// hashing in case a previous writer stopped between write_at and sync.
+priv fn stage_batch(mut c: DownloadCheck, m: torrent.Meta, stage: std.os.DirFd, marker: std.os.Fd)
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    let fresh = !c.scratch.is_empty()
+    let first = c.check.stamps.len()
+    let creating = fresh && first >= c.prefix
+    let limit: u64 = if fresh || c.mode == .Publish { 4 } else { FILE_BATCH }
+    let end = batch_end(m, first, if first < c.prefix { std.num.min(limit, c.prefix - first) } else { limit })
+    let records = std.bytes.Bytes.new()
+    for i in first..end {
+        if m.files[i].padding {
+            c.check.stamps.push(file_stamp(m, stage, i)?)
+            if creating { records.resize(records.len() + 24, 0) }
+            continue
+        }
+        expect_leaf(mut c.tree, m, i)
+        if creating {
+            let parts = m.relative_path(i).split("/")
+            let st = create_leaf(stage, parts, m.files[i].length)?
+            if st.nlink != 1 { fail std.sys.io(.Invalid, m.relative_path(i)) }
+            records.push_bytes(identity(st))
+            c.check.stamps.push(st)
+        } else {
+            let fd = staged_file(m, stage, marker, i)?
+            defer std.sys.Fs.close_quiet(move fd)
+            if c.mode == .Publish { std.sys.Fs.sync(fd, .Stable)? }
+            c.check.stamps.push(std.sys.Fs.stat_fd(fd)?)
+        }
+    }
+    if creating {
+        write_all_at(marker, 32 + first * 24, records)?
+        if end == m.files.len() {
+            std.sys.Fs.sync(marker, .Stable)?
+        }
+        c.marker = std.sys.Fs.stat_fd(marker)?
+        if c.marker.len != 32 + end * 24 { fail std.sys.io(.Invalid, c.scratch) }
+    }
+}
+
+priv fn advance_download(mut c: DownloadCheck, m: torrent.Meta, root: str) -> bool
+    needs { std.os.Libc, std.sys.Fs, PublishPosix } fails { std.os.Errno, std.sys.IoError } {
+    if c.layout != m.layout_hash { fail std.sys.io(.Invalid, "download layout changed") }
+    if c.done { return true }
+    let dir = download_root(m, root)?
+    defer dir.close_quiet()
+    let fresh = !c.scratch.is_empty()
+    let name = if fresh { c.scratch.clone() } else { stage_name(m) }
+    let stage = dir.open_dir_at_nofollow(name)?
+    defer stage.close_quiet()
+    let marker = lock_marker(m, stage, if fresh { .Building } else { .Check })?
+    defer std.sys.Fs.close_quiet(move marker)
+    let st = std.sys.Fs.stat_fd(marker)?
+    if st != c.marker || (!fresh && marker_generation(m, marker, st)? != c.generation) {
+        fail std.sys.io(.Invalid, "download marker changed")
+    }
+    if c.check.stamps.len() < m.files.len() {
+        stage_batch(mut c, m, stage, marker)?
+        if c.check.stamps.len() < m.files.len() { return false }
+    }
+    hash_batch(mut c.check, m, stage)?
+    if c.mode == .Publish && c.check.report.failed != 0 { fail std.sys.io(.Invalid, "incomplete download") }
+    if c.check.report.unchecked != 0 { return false }
+
+    guard_roots(mut c.tree, stage, m.name)?
+    if !c.walked {
+        for _ in 0..4 {
+            if walk_chunk(mut c.tree, stage, m, c.check.stamps, c.marker, fresh)? {
+                c.walked = true
+                break
+            }
+            if c.tree.buffered || c.tree.prefix.len() > 256 { break }
+        }
+        if !c.walked { return false }
+    }
+    // A previously visited leaf can change while enumerating other batches.
+    // Reopen every leaf from the stage after the walk. The marker generation
+    // guards the gaps between batches against cooperating writers. A trusted
+    // private root is still required: this is not a filesystem snapshot.
+    if !confirm_batch(mut c.check, m, stage)? { return false }
+    guard_roots(mut c.tree, stage, m.name)?
+    if fresh {
+        publish_exclusive(dir, name, dir, stage_name(m))?
+        dir.sync()?
+    } else if c.mode == .Publish {
+        publish_stage(m, dir, stage)?
+    }
+    c.done = true
+    true
+}
+
+/// Hash at most one piece. True means resume bits are available or the final
+/// payload has been published. Every tick checks the locked marker generation;
+/// the last one holds that lock through the exclusive rename.
+pub fn DownloadCheck.step(mut c: DownloadCheck, m: torrent.Meta, root: str) -> bool
+    needs { std.os.Libc, std.sys.Fs, PublishPosix } fails { std.sys.IoError } {
+    advance_download(mut c, m, root) catch {
+        std.os.Errno { code } => fail std.sys.io(.Other { code }, root)
+        e => fail e
+    }
+}
+
+/// The .typebt- prefix is reserved so published torrents cannot impersonate stages.
+pub fn prepare_download(m: torrent.Meta, root: str) -> Vec<u8>
+    needs { std.os.Libc, std.sys.Fs, PublishPosix } fails { std.sys.IoError } {
+    let c = DownloadCheck.start(m, root, .Resume)?
+    while !c.step(m, root)? {}
+    c.bitmap()?
+}
+
+priv fn publish_exclusive(src: std.os.DirFd, old: str, dst: std.os.DirFd, name: str)
+    needs { std.os.Libc, PublishPosix } fails { std.os.Errno, std.sys.IoError } {
+    provide { std.mem.Arena } {
+        let from_name = std.ffi.CStr.from_str(old) catch { std.Malformed { .. } => fail std.sys.io(.Invalid, old) }
+        let to_name = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => fail std.sys.io(.Invalid, name) }
+        if std.os.linux() {
+            let _ = PublishPosix.linux(src.raw_fd(), from_name, dst.raw_fd(), to_name, std.os.RENAME_NOREPLACE)?
+        } else if std.os.macos() {
+            let _ = PublishPosix.mac(src.raw_fd(), from_name, dst.raw_fd(), to_name, std.os.RENAME_EXCL)?
+        } else {
+            fail std.sys.io(.Invalid, "no exclusive rename")
+        }
+    }
+}
+
+priv fn publish_stage(m: torrent.Meta, dir: std.os.DirFd, stage: std.os.DirFd)
+    needs { std.os.Libc, PublishPosix } fails { std.os.Errno, std.sys.IoError } {
+    publish_exclusive(stage, m.name, dir, m.name)?
+    dir.sync()?
+    stage.sync()?
+    stage.unlink_at(marker_name(m), 0)?
+    stage.sync()?
+    dir.unlink_at(stage_name(m), std.os.AT_REMOVEDIR)?
+    dir.sync()?
+}
+
+/// A sync or cleanup failure after publication leaves the verified destination
+/// in place. Never roll it back or recursively delete a staging directory.
+pub fn finish_download(m: torrent.Meta, root: str)
+    needs { std.os.Libc, std.sys.Fs, PublishPosix } fails { std.sys.IoError } {
+    let c = DownloadCheck.start(m, root, .Publish)?
+    while !c.step(m, root)? {}
+}

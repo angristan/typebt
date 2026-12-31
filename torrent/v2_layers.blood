@@ -1,0 +1,168 @@
+namespace torrent
+
+/// The initial magnet socket uses a v2 swarm key only for a supplied BTMH.
+pub fn Magnet.uses_v2_key(m: Magnet) -> bool { m.v2.is_some() }
+
+@derive(Copy)
+priv struct LayerTarget {
+    root: [u8; 32]
+    count: u64
+}
+
+/// One authenticated info dictionary, one outstanding BEP 52 request.
+/// The caller verifies the magnet identity before construction. Only public
+/// v2 and hybrid layouts are accepted; the hashes never authorize payloads.
+pub struct V2Layers {
+    pub hybrid: bool
+    priv width: u64
+    priv targets: Vec<LayerTarget> = []
+    priv current: u64 = 0
+    priv index: u64 = 0
+    priv pending: bool = false
+    priv output: Vec<u8> = []
+}
+
+priv fn layer_digits(size: u64) -> u64 {
+    let n = size
+    let digits: u64 = 1
+    while n >= 10 {
+        n /= 10
+        digits += 1
+    }
+    digits
+}
+
+// Reserve the wrapper's depth, four tokens and exact encoded size, including
+// each dictionary key and length prefix, before accepting any peer data.
+pub fn V2Layers.new(info: [u8]) -> V2Layers fails { Error } {
+    let size = "d4:info".len() + "12:piece layersdee".len()
+    if info.len() > META_LIMIT - size { fail invalid(0, "v2 metainfo too large") }
+    size += info.len()
+    let tree = Index {}
+    let pos: u64 = 0
+    scan(mut tree, info, mut pos, 1)?
+    if pos != info.len() { fail invalid(pos, "trailing info bytes") }
+    let v = v2_contents(tree, info, 0, true)?
+    if v.private_torrent { fail invalid(0, "private metadata exchange disabled") }
+    let width = v.layout.piece_length
+    let state = V2Layers { hybrid: v.hybrid, width }
+    let previous: u64 = 0
+    for i in 0..v.layout.roots.len() {
+        let entry = v.layout.roots[i]
+        let length = v.layout.runs[entry.run].length
+        if i > 0 && std.bytes.eq(entry.hash, v.layout.roots[i - 1].hash) {
+            if length != previous && (length > width || previous > width) {
+                fail invalid(0, "inconsistent file lengths for shared root")
+            }
+            continue
+        }
+        previous = length
+        if length <= width { continue }
+        let count = (length - 1) / width + 1
+        size += 35 + layer_digits(32 * count) + 1 + 32 * count
+        if size > META_LIMIT { fail invalid(0, "v2 piece layers too large") }
+        state.targets.push(LayerTarget { root: entry.hash, count })
+    }
+    if tree.tokens.len() + 4 + 2 * state.targets.len() > TOKEN_LIMIT {
+        fail invalid(0, "too many v2 metainfo tokens")
+    }
+    state.output = Vec.with_capacity(size)
+    state.output.push_bytes("d4:info")
+    state.output.push_bytes(info)
+    state.output.push_bytes("12:piece layersd")
+    state
+}
+
+// All complete batches are 512 hashes. Round the last batch up to an
+// aligned power of two, including a sibling for a single remaining hash.
+priv fn layer_batch(remaining: u64) -> u64 {
+    1 << proof_height(std.num.clamp(remaining, 2, 512))
+}
+
+priv fn layer_request(s: V2Layers) -> Vec<u8> {
+    let target = s.targets[s.current]
+    let body = Vec.with_capacity<u8>(49)
+    body.push(21)
+    body.push_bytes(target.root)
+    body.push_u32_be(proof_height(s.width / V2_BLOCK).to_u32())
+    body.push_u32_be(s.index.to_u32())
+    body.push_u32_be(layer_batch(target.count - s.index).to_u32())
+    body.push_u32_be((proof_height(target.count) - 1).to_u32())
+    body
+}
+
+/// Return an ID 21 body without a length prefix. Repeating next before
+/// accepting a response returns the same request. None means complete.
+pub fn V2Layers.next(mut s: V2Layers) -> Option<Vec<u8>> {
+    if s.current == s.targets.len() { return .None }
+    s.pending = true
+    .Some(layer_request(s))
+}
+
+priv fn verify_layer_batch(s: V2Layers, body: [u8]) -> u64 fails { Error } {
+    if body.len() < 49 || (body[0] != 22 && body[0] != 23) {
+        fail invalid(0, "invalid hashes message")
+    }
+    let expected = layer_request(s)
+    if !std.bytes.eq(expected.view_of()[1..49], body[1..49]) { fail invalid(1, "unmatched hash response") }
+    if body[0] == 23 {
+        if body.len() != 49 { fail invalid(49, "trailing hash reject bytes") }
+        fail invalid(0, "peer rejected hash request")
+    }
+    let target = s.targets[s.current]
+    let count = layer_batch(target.count - s.index)
+    let real = std.num.min(target.count - s.index, count)
+    let height = proof_height(target.count)
+    let skip = proof_height(count)
+    if body.len() != 49 + (count + height - skip) * 32 { fail invalid(49, "invalid hash response length") }
+    let zero = proof_zero(proof_height(s.width / V2_BLOCK))
+    for i in real..count {
+        let at = 49 + i * 32
+        if !std.bytes.eq(body[at..at + 32], zero) { fail invalid(at, "invalid piece layer padding") }
+    }
+    let end = 49 + count * 32
+    let node = v2_layer_root(body[49..end], s.width)
+    // The first log2(count)-1 proof layers are implicit in the batch.
+    // Remaining hashes are siblings, from the batch root towards the file root.
+    for level in skip..height {
+        let at = end + (level - skip) * 32
+        let sibling = v2_hash_at(body, at)
+        let index = s.index >> level
+        if ((index ^ 1) << level) >= target.count {
+            let empty = proof_zero(proof_height(s.width / V2_BLOCK) + level)
+            if !std.bytes.eq(sibling, empty) { fail invalid(at, "invalid proof padding") }
+        }
+        node = if (index & 1) == 0 { v2_pair(node, sibling) } else { v2_pair(sibling, node) }
+    }
+    if !std.bytes.eq(node, target.root) { fail invalid(49, "piece layer proof mismatch") }
+    real
+}
+
+/// Accept a complete ID 22/23 body. A reject or invalid response fails
+/// without advancing; the same request can be retried with another peer.
+pub fn V2Layers.put(mut s: V2Layers, body: [u8]) -> bool fails { Error } {
+    if !s.pending { fail invalid(0, "unsolicited hash response") }
+    let real = verify_layer_batch(s, body)?
+    let target = s.targets[s.current]
+    if s.index == 0 {
+        s.output.push_bytes("32:")
+        s.output.push_bytes(target.root)
+        s.output.push_bytes("${target.count * 32}:")
+    }
+    s.output.push_bytes(body[49..49 + real * 32])
+    s.index += real
+    if s.index == target.count {
+        s.current += 1
+        s.index = 0
+    }
+    s.pending = false
+    s.current == s.targets.len()
+}
+
+/// Revalidate the canonical envelope using the regular metainfo parser.
+pub fn V2Layers.finish(move s: V2Layers) -> Vec<u8> fails { Error } {
+    if s.current != s.targets.len() { fail invalid(0, "incomplete v2 piece layers") }
+    s.output.push_bytes("ee")
+    let _ = inspect(s.output)?
+    move s.output
+}

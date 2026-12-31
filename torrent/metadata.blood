@@ -14,30 +14,59 @@ pub struct File {
 }
 
 pub struct Meta {
+    pub format: Format = .V1
+    priv v2: Option<Box<V2Layout>> = .None
     pub name: str
     pub info_hash: [u8; 20]
     pub info_start: u64
     pub info_end: u64
     pub layout_hash: [u8; 32]
     pub piece_length: u64
+    // Bytes to transfer and verify, including any explicit v1 padding.
     pub total: u64
+    // Exclusive upper bound for aligned File.offset and span lookups.
+    pub address_size: u64
     pub files: Vec<File>
     pub multi: bool
     pub private_torrent: bool
     pub tiers: Vec<Vec<str>>
+    priv metadata_digests: Vec<[u8; 32]> = []
     priv hashes: Vec<u8>
+    priv hash_offset: u64
+    priv hash_count: u64
+    priv first_hash: u64 = 0
+    priv pages: Vec<[u8; 32]> = []
 }
 
-pub fn Meta.piece_count(m: Meta) -> u64 { m.hashes.len() / 20 }
+// Charge encoded path storage, vector entries, tracker strings, digests and
+// both bitmaps. Round up for capacity growth and allocator overhead. The
+// transfer count and manifest size separately bound fixed records and roots.
+pub fn Meta.resident_cost(m: Meta) -> u64 {
+    let bytes = 512 + 2 * m.name.len() + m.hashes.len() + (m.pages.len() + m.metadata_digests.len()) * 64 + 2 * ((m.piece_count() + 7) / 8)
+    if m.v2 is .Some(layout) { bytes += layout.view().resident_cost() }
+    for f in m.files { bytes += 128 + 2 * f.path.len() }
+    for tier in m.tiers {
+        bytes += 80
+        for url in tier { bytes += 80 + 2 * url.len() }
+    }
+    bytes
+}
+pub fn Meta.piece_count(m: Meta) -> u64 { m.hash_count }
 
 pub fn Meta.piece_size(m: Meta, index: u64) -> u64 {
     if index >= m.piece_count() { return 0 }
-    std.num.min(m.piece_length, m.total - index * m.piece_length)
+    let start = index * m.piece_length
+    let size = std.num.min(m.piece_length, m.address_size - start)
+    if m.format != .V2 { return size }
+    // Each pure-v2 piece belongs to exactly one file, including short tails.
+    let .Some(span) = m.span(start, size) else { return 0 }
+    span.length
 }
 
+/// Compare only the v1 commitment. Use verify_piece for payload validation.
 pub fn Meta.matches(m: Meta, index: u64, hash: [u8]) -> bool {
-    if index >= m.piece_count() { return false }
-    let start = index * 20
+    if index < m.first_hash || index - m.first_hash >= m.hashes.len() / 20 { return false }
+    let start = (index - m.first_hash) * 20
     std.bytes.eq(m.hashes.view_of()[start..start + 20], hash)
 }
 
@@ -178,9 +207,27 @@ priv fn tracker_tiers(tree: Index, src: [u8]) -> Vec<Vec<str>> fails { Error } {
     tiers
 }
 
-/// Parse BEP 3 metainfo without reserializing the original byte range. Unknown
-/// extensions are still checked for canonical bencoding. Hybrids require both
-/// identities to be verified, so reject them until a v2 verifier is available.
+priv fn metainfo_v2(tree: Index, src: [u8]) -> Meta fails { Error } {
+    let v = parse_v2(tree, src)?
+    let count = v.layout.count
+    let offset = v.v1_offset
+    let hashes = if v.hybrid { src[offset..offset + count * 20].to_vec() } else { [] }
+    let key: [u8; 20] = [0; 20]
+    if v.hybrid { key = std.crypto.sha1(src[v.info_start..v.info_end]) }
+    else { for i in 0..20 { key[i] = v.info_hash[i] } }
+    Meta {
+        name: move v.name, info_hash: key, info_start: v.info_start, info_end: v.info_end,
+        layout_hash: v.info_hash, piece_length: v.layout.piece_length, total: v.layout.total,
+        address_size: v.layout.address_size,
+        files: move v.files, multi: v.multi, private_torrent: v.private_torrent, tiers: move v.tiers,
+        hashes: move hashes, hash_offset: offset, hash_count: count,
+        metadata_digests: metadata_digests(src[v.info_start..v.info_end], v.private_torrent),
+        format: if v.hybrid { Format.Hybrid } else { Format.V2 }, v2: .Some(Box.new(move v.layout))
+    }
+}
+
+/// Hash the exact original info byte range. Unknown extensions are still
+/// checked for canonical bencoding. A hybrid must pass both layout checks.
 pub fn inspect(src: [u8]) -> Meta fails { Error } {
     let tree = parse(src)?
     let info = require_key(tree, src, 0, "info")?
@@ -188,12 +235,13 @@ pub fn inspect(src: [u8]) -> Meta fails { Error } {
     let start = dict.start.to_u64()
     let end = dict.end.to_u64()
     if lookup(tree, src, info, "meta version")?.is_some() || lookup(tree, src, info, "file tree")?.is_some() {
-        fail invalid(start, "v2 and hybrid torrents require a v2 verifier")
+        return metainfo_v2(tree, src)?
     }
     let name = component(tree, src, require_key(tree, src, info, "name")?)?
     let piece_length = unsigned(tree, src, require_key(tree, src, info, "piece length")?)?
     if piece_length == 0 || piece_length > PIECE_LIMIT { fail invalid(start, "invalid piece length") }
-    let hashes = string_value(tree, src, require_key(tree, src, info, "pieces")?)?
+    let pieces = require_key(tree, src, info, "pieces")?
+    let hashes = string_value(tree, src, pieces)?
     let (files, total, multi) = file_layout(tree, src, info, name)?
     if total == 0 || hashes.len() % 20 != 0 || hashes.len() / 20 != (total - 1) / piece_length + 1 {
         fail invalid(start, "piece hashes do not match layout")
@@ -206,7 +254,9 @@ pub fn inspect(src: [u8]) -> Meta fails { Error } {
     let tiers = tracker_tiers(tree, src)?
     Meta {
         name: move name, info_hash: std.crypto.sha1(src[start..end]), info_start: start, info_end: end,
-        layout_hash: std.crypto.sha256(src[start..end]), piece_length, total, files: move files,
-        multi, private_torrent, tiers: move tiers, hashes: hashes.to_vec()
+        layout_hash: std.crypto.sha256(src[start..end]), piece_length, total, address_size: total, files: move files,
+        multi, private_torrent, tiers: move tiers, hashes: hashes.to_vec(),
+        metadata_digests: metadata_digests(src[start..end], private_torrent),
+        hash_offset: tree.tokens[pieces].payload.to_u64(), hash_count: hashes.len() / 20
     }
 }

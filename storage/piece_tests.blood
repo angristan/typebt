@@ -1,0 +1,292 @@
+namespace storage
+
+priv fn piece_bytes(data: [u8]) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.with_capacity(data.len())
+    bytes.push_bytes(data)
+    move bytes
+}
+
+priv fn single_piece(data: [u8]) -> torrent.Meta fails { torrent.Error } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("d4:infod6:lengthi${data.len()}e4:name1:X12:piece lengthi${data.len()}e6:pieces20:")
+    bytes.push_bytes(std.crypto.sha1(data))
+    bytes.push_str("ee")
+    torrent.inspect(bytes)?
+}
+
+test "live cache and writes yield across many files and never release partial pieces" {
+    provide { std.sys.Host, std.os.Libc, PublishPosix } {
+        let tmp = fixture_dir()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let m = wide_meta(80)?
+        let data = std.text.repeat("x", 80)
+        let _ = prepare_download(m, root)?
+        let .Some(w) = PieceWrite.start(m, 0, piece_bytes(data)) else { fail std.sys.io(.Invalid, "digest") }
+        let ticks: u64 = 0
+        loop {
+            let before = w.cursor.written
+            let done = w.step(m, root)?
+            assert w.cursor.written - before <= 4
+            if done { break }
+            ticks += 1
+            assert ticks < 80
+        }
+        assert ticks >= 19 && w.step(m, root)?
+        finish_download(m, root)?
+        let partial = PieceRead.start(m, 0)
+        assert !partial.step(m, root)?
+        assert (try partial.into_bytes()).is_err()
+        let r = PieceRead.start(m, 0)
+        let count: u64 = 0
+        while !r.step(m, root)? {
+            count += 1
+            assert count < 80 && r.data.len() <= count * FILE_BATCH
+        }
+        assert count >= 4
+        assert std.bytes.eq(r.into_bytes()?, data)
+        let bad = PieceRead.start(m, std.u64.MAX)
+        assert (try bad.step(m, root)).is_err()
+        assert (try bad.into_bytes()).is_err()
+    }
+}
+
+test "bounded digest rejects corruption before writes and large reads verify the complete buffer" {
+    provide { std.sys.Host, std.os.Libc, PublishPosix } {
+        let tmp = fixture_dir()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let data = std.text.repeat("a", CHUNK * 2 + 5)
+        let m = single_piece(data)?
+        let _ = prepare_download(m, root)?
+        let path = "$root/${stage_name(m)}/X"
+        let bad = std.text.repeat("b", data.len())
+        assert PieceWrite.start(m, 0, piece_bytes(bad)).is_none()
+        assert PieceWrite.start(m, 1, piece_bytes("")).is_none()
+        assert PieceWrite.begin(m, 0, piece_bytes("bad")).is_none()
+        let .Some(reject) = PieceWrite.begin(m, 0, piece_bytes(bad)) else { fail std.sys.io(.Invalid, "size") }
+        assert reject.advance(m, root)? == .Pending
+        assert reject.advance(m, root)? == .Pending
+        assert reject.advance(m, root)? == .Rejected
+        assert std.sys.Fs.read(path)?[0] == 0
+        let .Some(w) = PieceWrite.begin(m, 0, piece_bytes(data)) else { fail std.sys.io(.Invalid, "size") }
+        assert w.advance(m, root)? == .Pending && w.cursor.checked == CHUNK
+        assert w.advance(m, root)? == .Pending && w.cursor.written == 0
+        assert w.advance(m, root)? == .Pending && w.cursor.written == CHUNK
+        assert w.advance(m, root)? == .Pending && w.cursor.written == CHUNK * 2
+        assert w.advance(m, root)? == .Committed
+        finish_download(m, root)?
+        let r = PieceRead.start(m, 0)
+        assert !r.step(m, root)? && r.data.len() == CHUNK
+        assert !r.step(m, root)? && r.data.len() == CHUNK * 2
+        assert r.step(m, root)?
+        assert std.bytes.eq(r.into_bytes()?, data)
+        std.sys.write_text("$root/X", bad)?
+        let corrupt = PieceRead.start(m, 0)
+        assert !corrupt.step(m, root)?
+        assert !corrupt.step(m, root)?
+        assert (try corrupt.step(m, root)).is_err()
+        assert (try corrupt.into_bytes()).is_err()
+    }
+}
+
+test "late invalid virtual padding cannot cause an earlier physical span to be written" {
+    provide { std.sys.Host, std.os.Libc, PublishPosix } {
+        let tmp = fixture_dir()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let layout = "d6:lengthi${CHUNK}e4:pathl1:Aeed4:attr1:p6:lengthi1e4:pathl1:Pee"
+        let data = std.text.repeat("x", CHUNK + 1)
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str("d4:infod5:filesl${layout}e4:name1:X12:piece lengthi${data.len()}e6:pieces20:")
+        bytes.push_bytes(std.crypto.sha1(data))
+        bytes.push_str("ee")
+        let m = torrent.inspect(bytes)?
+        let _ = prepare_download(m, root)?
+        let .Some(w) = PieceWrite.start(m, 0, piece_bytes(data)) else { fail std.sys.io(.Invalid, "digest") }
+        assert !w.step(m, root)?
+        assert (try w.step(m, root)).is_err()
+        assert (try w.step(m, root)).is_err()
+        assert std.sys.Fs.read("$root/${stage_name(m)}/X/A")?[0] == 0
+    }
+}
+
+test "writer refuses marker replacement between durable batches" {
+    provide { std.sys.Host, std.os.Libc, PublishPosix } {
+        let tmp = fixture_dir()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let m = wide_meta(8)?
+        let _ = prepare_download(m, root)?
+        let .Some(w) = PieceWrite.start(m, 0, piece_bytes("xxxxxxxx")) else { fail std.sys.io(.Invalid, "digest") }
+        assert !w.step(m, root)?
+        let stage = "$root/${stage_name(m)}"
+        let marker = "$stage/${marker_name(m)}"
+        std.sys.Fs.rename(marker, "$root/original")?
+        std.sys.Fs.write(marker, std.sys.Fs.read("$root/original")?)?
+        assert (try w.step(m, root)).is_err()
+        assert std.sys.Fs.read("$stage/X/part-4")?[0] == 0
+    }
+}
+
+test "recovery requires a canonical stage and paused initialization keeps its own basename" {
+    provide { std.sys.Host, std.os.Libc, PublishPosix } {
+        let tmp = fixture_dir()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let m = wide_meta(8)?
+        assert (try DownloadCheck.recover(m, root)).is_err()
+        assert std.sys.Fs.list(root)?.is_empty()
+        let c = DownloadCheck.start(m, root, .Resume)?
+        let name = c.scratch_name()
+        assert c.initializing() && !name.is_empty() && !name.contains("/")
+        assert !c.step(m, root)?
+        assert (try DownloadCheck.recover(m, root)).is_err()
+        assert std.sys.Fs.list(root)?.len() == 1 && c.scratch_name() == name
+        while !c.step(m, root)? {}
+        assert !c.initializing() && c.scratch_name().is_empty()
+        let recovered = DownloadCheck.recover(m, root)?
+        assert !recovered.initializing() && recovered.scratch_name().is_empty()
+        while !recovered.step(m, root)? {}
+        assert recovered.bitmap()?[0] == 0
+    }
+}
+
+test "publication rechecks a leaf edited after its directory entry was visited" {
+    provide { std.sys.Host, std.os.Libc, PublishPosix } {
+        let tmp = fixture_dir()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let m = wide_meta(96)?
+        let _ = prepare_download(m, root)?
+        assert commit_piece(m, root, 0, std.text.repeat("x", 96))?
+        let publish = DownloadCheck.start(m, root, .Publish)?
+        while publish.report().unchecked > 0 { assert !publish.step(m, root)? }
+        assert !publish.walked
+        let visited = ""
+        for i in 0..96 {
+            let path = m.relative_path(i)
+            if !publish.tree.leaves.contains(path) { visited = path.clone(); break }
+        }
+        assert !visited.is_empty()
+        let path = "$root/${stage_name(m)}/$visited"
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        assert std.sys.Fs.write_at(fd, 0, "z")? == 1
+        std.sys.Fs.set_times_fd(fd, .Omit, .At { value: std.time.Timestamp { ns: 1 } })?
+        let refused = false
+        for _ in 0..50 {
+            match (try publish.step(m, root)) {
+                .Err(_) => { refused = true; break }
+                .Ok(done) => { if done { break } }
+            }
+        }
+        assert refused && publish.walked && !std.sys.Fs.exists("$root/X")?
+    }
+}
+
+test "independent piece writers can interleave and invalidate a pending resume" {
+    provide { std.sys.Host, std.os.Libc, PublishPosix } {
+        let tmp = fixture_dir()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let m = download_meta("ab\x00d", true)?
+        let _ = prepare_download(m, root)?
+        let .Some(first) = PieceWrite.begin(m, 0, piece_bytes("ab\x00d")) else { fail std.sys.io(.Invalid, "size") }
+        let .Some(second) = PieceWrite.start(m, 1, piece_bytes("ef")) else { fail std.sys.io(.Invalid, "digest") }
+        assert first.advance(m, root)? == .Committed
+        let resume = DownloadCheck.recover(m, root)?
+        assert !resume.step(m, root)?
+        assert second.step(m, root)?
+        assert (try resume.step(m, root)).is_err()
+        finish_download(m, root)?
+        let read = PieceRead.start(m, 0)
+        assert read.step(m, root)?
+        assert std.bytes.eq(read.into_bytes()?, "ab\x00d")
+    }
+}
+
+test "concurrent batches accept new generations of the same identity table" {
+    provide { std.sys.Host, std.os.Libc, PublishPosix } {
+        let tmp = fixture_dir()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str("d4:infod5:filesl")
+        for i in 0..16 {
+            let name = "part-$i"
+            bytes.push_str("d6:lengthi1e4:pathl${name.len()}:${name}ee")
+        }
+        bytes.push_str("e4:name1:X12:piece lengthi8e6:pieces40:")
+        bytes.push_bytes(std.crypto.sha1("abcdefgh"))
+        bytes.push_bytes(std.crypto.sha1("ijklmnop"))
+        bytes.push_str("ee")
+        let m = torrent.inspect(bytes)?
+        let _ = prepare_download(m, root)?
+        let .Some(a) = PieceWrite.begin(m, 0, piece_bytes("abcdefgh")) else { fail std.sys.io(.Invalid, "size") }
+        let .Some(b) = PieceWrite.begin(m, 1, piece_bytes("ijklmnop")) else { fail std.sys.io(.Invalid, "size") }
+        assert !a.step(m, root)?
+        assert !b.step(m, root)?
+        assert a.step(m, root)?
+        assert b.step(m, root)?
+        assert prepare_download(m, root)?[0] == 192
+        finish_download(m, root)?
+    }
+}
+
+test "a shared stage directory or marker is rejected before use" {
+    provide { std.sys.Host, std.os.Libc, PublishPosix } {
+        let tmp = fixture_dir()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let m = download_meta("abcd", false)?
+        let _ = prepare_download(m, root)?
+        let path = "$root/${stage_name(m)}"
+        let dir = open_root(path)?
+        let fd = std.os.from_raw(dir.into_raw())
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o750)?
+        assert (try DownloadCheck.recover(m, root)).is_err()
+        assert (try commit_piece(m, root, 0, "abcd")).is_err()
+        std.sys.set_file_mode(fd, 0o700)?
+        let marker = std.sys.Fs.open("$path/${marker_name(m)}", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move marker)
+        std.sys.set_file_mode(marker, 0o640)?
+        assert (try DownloadCheck.recover(m, root)).is_err()
+        assert (try commit_piece(m, root, 0, "abcd")).is_err()
+        std.sys.set_file_mode(marker, 0o600)?
+        assert prepare_download(m, root)?[0] == 0
+    }
+}
+
+test "pure v2 tiny files use one byte per piece even with maximum alignment" {
+    provide { std.sys.Host, std.os.Libc, PublishPosix } {
+        let tmp = fixture_dir()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let src = std.bytes.Bytes.new()
+        src.push_str("d4:infod9:file treed1:ad0:d6:lengthi1e11:pieces root32:")
+        src.push_bytes(std.crypto.sha256("a"))
+        src.push_str("ee1:bd0:d6:lengthi1e11:pieces root32:")
+        src.push_bytes(std.crypto.sha256("b"))
+        src.push_str("eee12:meta versioni2e4:name1:X12:piece lengthi67108864ee12:piece layersdee")
+        let m = torrent.inspect(src)?
+        assert m.total == 2 && m.address_size == torrent.PIECE_LIMIT + 1
+        assert m.piece_size(0) == 1 && m.piece_size(1) == 1
+        let _ = prepare_download(m, root)?
+        let assert .Some(w) = PieceWrite.begin(m, 0, piece_bytes("a"))
+        assert w.advance(m, root)? == .Committed
+        assert commit_piece(m, root, 1, "b")?
+        let publish = DownloadCheck.start(m, root, .Publish)?
+        while !publish.step(m, root)? {}
+        assert publish.report().bytes_read == 2 && publish.report().verified_bytes == 2
+        let r = PieceRead.start(m, 0)
+        assert r.step(m, root)? && r.bytes_read() == 1
+        assert std.bytes.eq(r.into_bytes()?, "a")
+        let dir = open_root(root)?
+        defer dir.close_quiet()
+        let out = std.bytes.Bytes.new()
+        load_piece(m, dir, 1, mut out)?
+        assert std.bytes.eq(out, "b")
+    }
+}

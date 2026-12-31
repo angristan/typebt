@@ -1,0 +1,197 @@
+namespace torrent
+
+priv fn layer_info(src: [u8]) -> [u8] from { src } fails { Error } {
+    let m = inspect(src)?
+    src[m.info_start..m.info_end]
+}
+
+priv fn layer_roundtrip(src: [u8], requests: u64) fails { Error } {
+    let m = inspect(src)?
+    let s = V2Layers.new(src[m.info_start..m.info_end])?
+    assert s.hybrid == (m.format == .Hybrid)
+    let n: u64 = 0
+    while s.next() is .Some(body) {
+        assert body.len() == 49 && body[0] == 21
+        let plan = m.hash_request(body)?
+        assert plan.next().is_none()
+        let reply = plan.finish()
+        n += 1
+        assert s.put(reply)? == (n == requests)
+    }
+    assert n == requests
+    let out = s.finish()?
+    assert std.bytes.eq(out, src)
+}
+
+test "layer receiver round trips canonical pure, hybrid, repeated and distinct roots" {
+    layer_roundtrip(V2_PURE, 1)?
+    layer_roundtrip(V2_HYBRID, 1)?
+    layer_roundtrip(V2_TWO, 2)?
+    layer_roundtrip(V2_EXACT, 1)?
+    layer_roundtrip(V2_LEAVES, 1)?
+}
+
+test "layer receiver needs no requests for small or empty files" {
+    layer_roundtrip(V2_SMALL, 0)?
+    layer_roundtrip(V2_SINGLE, 0)?
+    layer_roundtrip(V2_TAIL, 0)?
+    let empty = "d4:infod9:file treed1:Ad0:d6:lengthi0eeee12:meta versioni2e4:name1:A12:piece lengthi16384ee12:piece layersdee"
+    layer_roundtrip(empty, 0)?
+}
+
+priv fn five_piece_reply() -> Vec<u8> {
+    let body = proof_query(V2_ROOT, 2, 0, 8, 2)
+    body[0] = 22
+    body.push_bytes(V2_LAYER)
+    for _ in 0..3 { body.push_bytes(proof_zero(2)) }
+    body
+}
+
+test "layer receiver requires an outstanding request and exact header correlation" {
+    let s = V2Layers.new(layer_info(V2_PURE)?)?
+    let body = five_piece_reply()
+    assert (try s.put(body)).is_err()
+    let assert .Some(first) = s.next()
+    let assert .Some(again) = s.next()
+    assert std.bytes.eq(first, again) && std.bytes.eq(first, proof_request(body))
+    for i in 0..49 {
+        body[i] = body[i] ^ 128
+        assert (try s.put(body)).is_err()
+        body[i] = body[i] ^ 128
+    }
+    for i in 0..body.len() {
+        assert (try s.put(body.view_of()[0..i])).is_err()
+    }
+    assert s.put(body)?
+    assert (try s.put(body)).is_err() && s.next().is_none()
+    assert std.bytes.eq(s.finish()?, V2_PURE)
+}
+
+test "layer receiver rejects tampering, noncanonical padding, rejects and extra hashes atomically" {
+    let s = V2Layers.new(layer_info(V2_HYBRID)?)?
+    let assert .Some(request) = s.next()
+    request[0] = 23
+    assert (try s.put(request)).is_err()
+    request.push(0)
+    assert (try s.put(request)).is_err()
+    let body = five_piece_reply()
+    for i in 0..8 {
+        let at = 49 + i * 32
+        body[at] = body[at] ^ 1
+        assert (try s.put(body)).is_err()
+        body[at] = body[at] ^ 1
+    }
+    body.push_bytes([0; 32])
+    assert (try s.put(body)).is_err()
+    assert s.put(five_piece_reply())?
+    assert std.bytes.eq(s.finish()?, V2_HYBRID)
+    let partial = V2Layers.new(layer_info(V2_TWO)?)?
+    assert (try partial.finish()).is_err()
+}
+
+// The root, compressed expected first response and complete final proof
+// were generated independently by tests/v2_proof.py for 513 identical leaves.
+priv fn large_layer_source() -> std.bytes.Bytes {
+    let layer = std.bytes.Bytes.new()
+    for _ in 0..513 { layer.push_bytes(PROOF_Z) }
+    proof_file(513 * 16384, 16384, PROOF_CACHED[1..33], layer)
+}
+
+test "layer receiver verifies both 512 hashes and the two-hash padded final proof" {
+    let source = large_layer_source()
+    let s = V2Layers.new(layer_info(source)?)?
+    let assert .Some(first) = s.next()
+    assert std.bytes.eq(first, proof_query(PROOF_CACHED[1..33], 0, 0, 512, 9))
+    first[0] = 22
+    for _ in 0..512 { first.push_bytes(PROOF_Z) }
+    let right = PROOF_Z
+    for level in 0..9 { right = v2_pair(right, proof_zero(level)) }
+    first.push_bytes(right)
+    assert std.bytes.eq(std.crypto.sha256(first), PROOF_MAX)
+    assert (try s.put(PROOF_CACHED)).is_err()
+    first[49 + 512 * 32] = first[49 + 512 * 32] ^ 1
+    assert (try s.put(first)).is_err()
+    first[49 + 512 * 32] = first[49 + 512 * 32] ^ 1
+    assert !s.put(first)?
+    let assert .Some(last) = s.next()
+    assert std.bytes.eq(last, proof_request(PROOF_CACHED))
+    assert (try s.put(first)).is_err()
+    let bad = PROOF_CACHED
+    for i in 0..11 {
+        let at = 49 + i * 32
+        bad[at] = bad[at] ^ 1
+        assert (try s.put(bad)).is_err()
+        bad[at] = bad[at] ^ 1
+    }
+    assert s.put(PROOF_CACHED)?
+    assert std.bytes.eq(s.finish()?, source)
+}
+
+test "layer receiver validates public v2 and genuine hybrid structure before requests" {
+    let pure = layer_info(V2_PURE)?
+    let hybrid = layer_info(V2_HYBRID)?
+    assert (try V2Layers.new(V2_PURE)).is_err()
+    assert (try V2Layers.new(magnet_info(""))).is_err()
+    assert (try V2Layers.new(v2_change(pure, "i65536ee", "i65536e7:privatei1ee"))).is_err()
+    assert (try V2Layers.new(v2_change(pure, "i65536ee", "i65536e7:privatei2ee"))).is_err()
+    assert (try V2Layers.new(v2_change(hybrid, "4:pathl1:a", "4:pathl1:x"))).is_err()
+    assert (try V2Layers.new(v2_change(hybrid, "i49151e", "i49150e"))).is_err()
+    assert (try V2Layers.new(v2_change(pure, "1:cd0:d6:lengthi278529e", "1:cd0:d6:lengthi278530e"))).is_err()
+    assert (try V2Layers.new(v2_change(pure, "1:ad0:", "2:..d0:"))).is_err()
+    assert (try V2Layers.new(v2_change(pure, "i65536ee", "i65536ee1:xi1e"))).is_err()
+}
+
+test "layer receiver budgets the full encoded dictionary before allocating piece hashes" {
+    let small = layer_info(V2_SMALL)?
+    let oversized = v2_change(small, "i16391e", "i68719476736e")
+    assert (try V2Layers.new(oversized)).is_err()
+    assert (try V2Layers.new(v2_change(small, "i16391e", "i9223372036854775807e"))).is_err()
+}
+
+test "layer receiver orders many binary roots once across repeated files" {
+    let info = std.bytes.Bytes.new()
+    info.push_str("d9:file treed")
+    let roots: Vec<V2Root> = []
+    for i in 0..1024 {
+        let leaf: [u8; 32] = [0; 32]
+        leaf[0] = (i % 256).to_u8()
+        let root = v2_pair(leaf, leaf)
+        if i < 256 { roots.push(V2Root { hash: root, run: i, parents: 0 }) }
+        info.push_str("5:f${1000 + i}d0:d6:lengthi32768e11:pieces root32:")
+        info.push_bytes(root)
+        info.push_str("ee")
+    }
+    info.push_str("e12:meta versioni2e4:name1:X12:piece lengthi16384ee")
+    roots.sort_by { a, b => std.bytes.cmp(a.hash, b.hash) }
+    let s = V2Layers.new(info)?
+    for i in 0..256 {
+        let assert .Some(query) = s.next()
+        assert std.bytes.eq(query, proof_query(roots[i].hash, 0, 0, 2, 0))
+        let leaf: [u8; 32] = [0; 32]
+        leaf[0] = roots[i].run.to_u8()
+        query[0] = 22
+        query.push_bytes(leaf)
+        query.push_bytes(leaf)
+        assert s.put(query)? == (i == 255)
+    }
+    assert s.next().is_none()
+    let source = s.finish()?
+    let meta = inspect(source)?
+    assert meta.files.len() == 1024 && meta.piece_count() == 2048
+    assert std.bytes.eq(source.view_of()[meta.info_start..meta.info_end], info)
+}
+
+test "layer receiver rejects private hybrids and invalid untrusted info before negotiation" {
+    let hybrid = layer_info(V2_SINGLE)?
+    let secret = std.bytes.Bytes.new()
+    secret.push_bytes(hybrid[..hybrid.len() - 1])
+    secret.push_str("7:privatei1ee")
+    assert (try V2Layers.new(secret)).is_err()
+    for i in 0..hybrid.len() { assert (try V2Layers.new(hybrid[0..i])).is_err() }
+    let nested = std.bytes.Bytes.new()
+    nested.push_bytes(hybrid[..hybrid.len() - 1])
+    nested.push_str("1:x")
+    for _ in 0..48 { nested.push_byte('l') }
+    for _ in 0..49 { nested.push_byte('e') }
+    assert (try V2Layers.new(nested)).is_err()
+}

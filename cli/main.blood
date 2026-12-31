@@ -11,14 +11,18 @@ priv fn load(path: str) -> torrent.Meta needs { std.sys.Fs } fails { std.sys.IoE
 }
 
 priv fn describe(meta: torrent.Meta, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let hash = std.enc.hex_str(meta.info_hash)
+    let hash = meta.id()
     let pieces = meta.piece_count()
-    let last = meta.piece_size(pieces - 1)
+    let last = if pieces > 0 { meta.piece_size(pieces - 1) } else { 0 }
     if json {
         let out = std.bytes.Bytes.new()
         out.push_str("{\"name\":")
         std.json.push_str(mut out, meta.name)
+        out.push_str(",\"format\":\"${meta.format.label()}\"")
+        if meta.format != .V1 { out.push_str(",\"info_hash_v2\":\"${std.enc.hex_str(meta.layout_hash)}\"") }
+        if meta.format != .V2 { out.push_str(",\"info_hash_v1\":\"${std.enc.hex_str(meta.info_hash)}\"") }
         out.push_str(",\"info_hash\":\"$hash\",\"info_start\":${meta.info_start},\"info_end\":${meta.info_end}")
+        if meta.format == .V2 { out.push_str(",\"address_bytes\":${meta.address_size}") }
         out.push_str(",\"total_bytes\":${meta.total},\"piece_length\":${meta.piece_length},\"pieces\":$pieces")
         out.push_str(",\"last_piece_length\":$last,\"multi\":${meta.multi},\"private\":${meta.private_torrent}")
         out.push_str(",\"tracker_tiers\":${meta.tiers.len()},\"trackers\":${meta.tracker_count()},\"files\":[")
@@ -31,9 +35,14 @@ priv fn describe(meta: torrent.Meta, json: bool) needs { std.sys.Stdio } fails {
         return
     }
     let policy = if meta.private_torrent { "private" } else { "public" }
-    std.sys.Stdio.write_out("${meta.name}  ·  v1 $policy\nInfo hash  $hash\n")?
+    std.sys.Stdio.write_out("${meta.name}  ·  ${meta.format.label()} $policy\nInfo hash  $hash\n")?
+    if meta.format == .Hybrid { std.sys.Stdio.write_out("V2 hash    ${std.enc.hex_str(meta.layout_hash)}\n")? }
     std.sys.Stdio.write_out("Payload    ${meta.total} bytes in ${meta.files.len()} files\n")?
-    std.sys.Stdio.write_out("Pieces     $pieces × ${meta.piece_length} bytes (last: $last)\n")?
+    if meta.format == .V2 {
+        std.sys.Stdio.write_out("Pieces     $pieces, up to ${meta.piece_length} bytes each (last: $last)\n")?
+    } else {
+        std.sys.Stdio.write_out("Pieces     $pieces × ${meta.piece_length} bytes (last: $last)\n")?
+    }
     std.sys.Stdio.write_out("Trackers   ${meta.tracker_count()} in ${meta.tiers.len()} tiers\n")?
     for entry in meta.files {
         let tag = if entry.padding { " (padding)" } else { "" }

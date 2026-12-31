@@ -1,0 +1,49 @@
+namespace torrent
+
+// Each saved v1 table is indexed by blocks of 1,024 digests. Only the small
+// SHA-256 commitments survive while a large seed is quiet. Metadata comes
+// from the daemon's private, atomically published torrent copy.
+priv const PAGE_PIECES: u64 = 1024
+priv const PAGE_BYTES: u64 = 20 * PAGE_PIECES
+
+@derive(Copy)
+pub struct HashPage {
+    pub offset: u64
+    pub length: u64
+    priv page: u64
+}
+
+pub fn Meta.index_hashes(mut m: Meta) {
+    if !m.pages.is_empty() || m.hashes.len() <= 4096 { return }
+    let from: u64 = 0
+    while from < m.hashes.len() {
+        let end = std.num.min(m.hashes.len(), from + PAGE_BYTES)
+        m.pages.push(std.crypto.sha256(m.hashes.view_of()[from..end]))
+        from = end
+    }
+    m.hashes = []
+}
+
+pub fn Meta.release_hashes(mut m: Meta) {
+    if !m.pages.is_empty() { m.hashes = [] }
+}
+
+/// Only a missing page has to be read. An invalid index never grants a match.
+pub fn Meta.missing_page(m: Meta, index: u64) -> Option<HashPage> {
+    if m.pages.is_empty() || index >= m.piece_count() { return .None }
+    let page = index / PAGE_PIECES
+    if !m.hashes.is_empty() && m.first_hash == page * PAGE_PIECES { return .None }
+    let start = page * PAGE_BYTES
+    .Some(HashPage {
+        page, offset: m.hash_offset + start,
+        length: std.num.min(m.piece_count() * 20 - start, PAGE_BYTES)
+    })
+}
+
+pub fn Meta.install_page(mut m: Meta, requested: HashPage, move bytes: std.bytes.Bytes) -> bool {
+    if requested.page >= m.pages.len() || bytes.len() != requested.length ||
+        !std.bytes.eq(std.crypto.sha256(bytes), m.pages[requested.page]) { return false }
+    m.first_hash = requested.page * PAGE_PIECES
+    m.hashes = bytes.into_vec()
+    true
+}

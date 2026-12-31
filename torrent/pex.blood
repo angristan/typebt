@@ -1,0 +1,173 @@
+namespace torrent
+
+pub const PEX_LIMIT: u64 = 50
+pub const PEX_INITIAL_LIMIT: u64 = 256
+
+pub const PEX_ENCRYPTION: u8 = 0x01
+pub const PEX_SEED: u8 = 0x02
+pub const PEX_UTP: u8 = 0x04
+pub const PEX_HOLEPUNCH: u8 = 0x08
+pub const PEX_OUTGOING: u8 = 0x10
+
+@derive(Copy, Eq)
+pub struct PexPeer {
+    pub address: std.sys.SocketAddr
+    pub flags: Option<u8> = .None
+}
+
+/// These are untrusted hints, never authorization to dial. Apply swarm,
+/// source, IP and local network policy before using any address.
+pub struct PexDelta {
+    pub added: Vec<PexPeer> = []
+    pub dropped: Vec<std.sys.SocketAddr> = []
+}
+
+priv fn pex_limit(initial: bool) -> u64 {
+    if initial { PEX_INITIAL_LIMIT } else { PEX_LIMIT }
+}
+
+// Compact format cannot carry an interface scope. Reject IPv4-mapped aliases
+// as well, so an IPv6 record cannot bypass IPv4 checks or duplicate a contact.
+priv fn pex_usable(address: std.sys.SocketAddr) -> bool {
+    if address.port() == 0 || address.scope_id() != 0 { return false }
+    match address.ip() {
+        .V4(ip) => ip.bits() >= 0x01000000 && ip.bits() < 0xe0000000
+        .V6(ip) => {
+            let bytes = ip.octets()
+            if ip == std.sys.Ipv6Addr.UNSPECIFIED || bytes[0] == 255 { return false }
+            if bytes[0] == 254 && (bytes[1] & 192) == 128 { return false }
+            !std.bytes.eq(bytes[0..12], b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff")
+        }
+    }
+}
+
+priv fn pex_order(a: std.sys.SocketAddr, b: std.sys.SocketAddr) -> Ordering {
+    if a.port() != b.port() { return a.port().cmp(b.port()) }
+    match a.ip() {
+        .V4(left) => {
+            let .V4(right) = b.ip() else { return .Less }
+            left.bits().cmp(right.bits())
+        }
+        .V6(left) => {
+            let .V6(right) = b.ip() else { return .Greater }
+            std.bytes.cmp(left.octets(), right.octets())
+        }
+    }
+}
+
+// One sorted list detects repeats both within a field and across add/drop.
+// Keep the original order and flags intact; avoid hashing peer-controlled keys.
+priv fn pex_unique(delta: PexDelta) fails { Error } {
+    let addresses = Vec.with_capacity<std.sys.SocketAddr>(delta.added.len() + delta.dropped.len())
+    for item in delta.added { addresses.push(item.address) }
+    for address in delta.dropped { addresses.push(address) }
+    addresses.sort_by { a, b => pex_order(a, b) }
+    for i in 1..addresses.len() {
+        if addresses[i] == addresses[i - 1] { fail invalid(0, "duplicate PEX contact") }
+    }
+}
+
+priv fn pex_contacts(tree: Index, src: [u8], key: str, width: u64, adding: bool,
+    limit: u64, mut delta: PexDelta) -> u64 fails { Error } {
+    let field = peer_field(tree, src, key)
+    let flags: Option<u64> = if adding { peer_field(tree, src, "$key.f") } else { .None }
+    let .Some(index) = field else {
+        if flags.is_some() { fail invalid(0, "orphan PEX flags") }
+        return 0
+    }
+    let bytes = string_value(tree, src, index)?
+    let at = tree.tokens[index].payload.to_u64()
+    let count = bytes.len() / width
+    if bytes.len() % width != 0 { fail invalid(at, "partial PEX contact") }
+    if count > limit { fail invalid(at, "too many PEX contacts") }
+    let bits = if flags is .Some(f) { string_value(tree, src, f)? } else { src[..0] }
+    if flags.is_some() && bits.len() != count { fail invalid(at, "mismatched PEX flags") }
+    for i in 0..count {
+        let start = i * width
+        let port = std.bytes.load_u16_be(bytes, start + width - 2)
+        let address = if width == 6 {
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(bytes, start)), port)
+        } else {
+            let octets: [u8; 16] = [0; 16]
+            for j in 0..16 { octets[j] = bytes[start + j] }
+            std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(octets), port)
+        }
+        if !pex_usable(address) { continue }
+        if adding {
+            let flag: Option<u8> = if flags.is_some() { .Some(bits[i]) } else { .None }
+            delta.added.push(PexPeer { address, flags: flag })
+        } else { delta.dropped.push(address) }
+    }
+    count
+}
+
+/// Payload starts with our negotiated receive ID, excluding length and wire
+/// ID 20. Empty companion fields are tolerated. Unusable contacts count
+/// towards the limits but are skipped without shifting the flags of others.
+pub fn parse_pex_payload(src: [u8], local_id: u8, initial: bool) -> PexDelta fails { Error } {
+    if local_id == 0 { fail invalid(0, "PEX disabled") }
+    let tree = peer_header(src, local_id, 0)?
+    let limit = pex_limit(initial)
+    let delta = PexDelta {}
+    let a = pex_contacts(tree, src, "added", 6, true, limit, mut delta)?
+    let b = pex_contacts(tree, src, "added6", 18, true, limit - a, mut delta)?
+    let c = pex_contacts(tree, src, "dropped", 6, false, limit, mut delta)?
+    let d = pex_contacts(tree, src, "dropped6", 18, false, limit - c, mut delta)?
+    if a + b + c + d == 0 { fail invalid(0, "empty PEX message") }
+    pex_unique(delta)?
+    delta
+}
+
+priv fn pex_address(mut bytes: std.bytes.Bytes, address: std.sys.SocketAddr) fails { Error } {
+    if !pex_usable(address) { fail invalid(0, "invalid PEX address") }
+    match address.ip() {
+        .V4(ip) => bytes.push_u32_be(ip.bits())
+        .V6(ip) => bytes.push_bytes(ip.octets())
+    }
+    bytes.push_u16_be(address.port())
+}
+
+priv fn pex_string(mut out: std.bytes.Bytes, key: str, bytes: [u8]) {
+    if bytes.len() == 0 { return }
+    out.push_str("${key.len()}:${key}${bytes.len()}:")
+    out.push_bytes(bytes)
+}
+
+priv fn pex_added(mut out: std.bytes.Bytes, added: [PexPeer], key: str, v4: bool) fails { Error } {
+    let bytes = std.bytes.Bytes.new()
+    let flags = std.bytes.Bytes.new()
+    let any = false
+    for item in added {
+        if item.address.is_v4() != v4 { continue }
+        pex_address(mut bytes, item.address)?
+        flags.push_byte(item.flags ?? 0)
+        if item.flags.is_some() { any = true }
+    }
+    pex_string(mut out, key, bytes)
+    if any { pex_string(mut out, "$key.f", flags) }
+}
+
+/// Use the recipient's negotiated ID. Encode in canonical dictionary order.
+/// A family with any flags needs one byte per addition; missing flags then
+/// become zero. Families with no supplied flags omit the flag string.
+pub fn pex_payload(remote_id: u8, delta: PexDelta, initial: bool) -> Vec<u8> fails { Error } {
+    if remote_id == 0 { fail invalid(0, "PEX disabled") }
+    let limit = pex_limit(initial)
+    if delta.added.len() > limit || delta.dropped.len() > limit { fail invalid(0, "too many PEX contacts") }
+    if delta.added.is_empty() && delta.dropped.is_empty() { fail invalid(0, "empty PEX message") }
+    pex_unique(delta)?
+    let out = std.bytes.Bytes.new()
+    out.push_byte(remote_id)
+    out.push_byte('d')
+    pex_added(mut out, delta.added, "added", true)?
+    pex_added(mut out, delta.added, "added6", false)?
+    let v4 = std.bytes.Bytes.new()
+    let v6 = std.bytes.Bytes.new()
+    for address in delta.dropped {
+        if address.is_v4() { pex_address(mut v4, address)? } else { pex_address(mut v6, address)? }
+    }
+    pex_string(mut out, "dropped", v4)
+    pex_string(mut out, "dropped6", v6)
+    out.push_byte('e')
+    std.bytes.Bytes.into_vec(move out)
+}

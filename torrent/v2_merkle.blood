@@ -1,0 +1,118 @@
+namespace torrent
+
+priv const V2_BLOCK: u64 = 16384
+
+priv fn v2_pair(left: [u8; 32], right: [u8; 32]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    h.update(left)
+    h.update(right)
+    h.finish()
+}
+
+priv fn v2_hash_at(bytes: [u8], offset: u64) -> [u8; 32] {
+    let hash: [u8; 32] = [0; 32]
+    for i in 0..32 { hash[i] = bytes[offset + i] }
+    hash
+}
+
+// A set bit in count means the completed subtree at that height is live.
+// META_LIMIT / 32 bounds a layer at 2^20 leaves, PIECE_LIMIT at 2^12 blocks.
+priv struct V2Frontier {
+    nodes: [[u8; 32]; 21] = [[0; 32]; 21]
+    count: u64 = 0
+}
+
+priv fn V2Frontier.add(mut f: V2Frontier, hash: [u8; 32], height: u64) {
+    let node = hash
+    let level = height
+    while (f.count & (1 << level)) != 0 {
+        node = v2_pair(f.nodes[level], node)
+        level += 1
+    }
+    f.nodes[level] = node
+    f.count += 1 << height
+}
+
+// Fill the right edge with whole missing subtrees. For a piece layer the
+// missing piece itself is a subtree of zero hashes, not a hash of zero bytes.
+priv fn V2Frontier.root(mut f: V2Frontier, minimum: u64, base: [u8; 32]) -> [u8; 32] {
+    let target: u64 = 1
+    let height: u64 = 0
+    while target < f.count || target < minimum {
+        target *= 2
+        height += 1
+    }
+    let zero = base
+    let level: u64 = 0
+    while f.count < target {
+        if (f.count & (1 << level)) != 0 { f.add(zero, level) }
+        level += 1
+        if f.count < target { zero = v2_pair(zero, zero) }
+    }
+    f.nodes[height]
+}
+
+priv fn v2_layer_root(layer: [u8], piece_length: u64) -> [u8; 32] {
+    let zero: [u8; 32] = [0; 32]
+    let size = V2_BLOCK
+    while size < piece_length {
+        zero = v2_pair(zero, zero)
+        size *= 2
+    }
+    let f = V2Frontier {}
+    for i in 0..layer.len() / 32 { f.add(v2_hash_at(layer, i * 32), 0) }
+    f.root(1, zero)
+}
+
+/// A file contained in one piece uses its own next-power-of-two tree.
+/// In larger files even a short final piece has the full piece tree height.
+@derive(Copy)
+pub struct V2Piece {
+    pub hash: [u8; 32]
+    pub payload: u64
+    pub size: u64
+    priv minimum: u64
+}
+
+pub struct V2Digest {
+    priv piece: V2Piece
+    priv frontier: V2Frontier = V2Frontier {}
+    priv leaf: std.crypto.Sha256 = std.crypto.Sha256.new()
+    priv used: u64 = 0
+    priv bad: bool = false
+}
+
+pub fn V2Piece.digest(p: V2Piece) -> V2Digest {
+    V2Digest { piece: p, bad: p.payload == 0 || p.payload > p.size || p.size > PIECE_LIMIT }
+}
+
+/// Supply exactly size bytes, including any virtual alignment gap. Errors
+/// latch so a caller cannot accidentally verify a truncated or overlong piece.
+pub fn V2Digest.update(mut d: V2Digest, data: [u8]) {
+    if d.bad || data.len() > d.piece.size - d.used {
+        d.bad = true
+        return
+    }
+    let i: u64 = 0
+    while i < data.len() && d.used < d.piece.payload {
+        let room = std.num.min(V2_BLOCK - d.used % V2_BLOCK, d.piece.payload - d.used)
+        let n = std.num.min(room, data.len() - i)
+        d.leaf.update(data[i..i + n])
+        i += n
+        d.used += n
+        if d.used % V2_BLOCK == 0 || d.used == d.piece.payload {
+            d.frontier.add(d.leaf.finish(), 0)
+            d.leaf.reset()
+        }
+    }
+    for j in i..data.len() {
+        if data[j] != 0 { d.bad = true }
+    }
+    d.used += data.len() - i
+}
+
+pub fn V2Digest.finish(move d: V2Digest) -> bool {
+    if d.bad || d.used != d.piece.size { return false }
+    let root = d.frontier.root(d.piece.minimum, [0; 32])
+    std.bytes.eq(root, d.piece.hash)
+}

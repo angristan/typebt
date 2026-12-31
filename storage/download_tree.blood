@@ -1,0 +1,153 @@
+namespace storage
+
+// One entry per leaf, built while gathering the snapshot. Enumerate the
+// actual tree in bounded chunks and consume each expected leaf exactly once.
+// A directory must be nonempty and every branch must end at an expected leaf.
+priv struct StageTree {
+    leaves: Map<str, u64>
+    roots: Option<(std.sys.Stat, std.sys.Stat)> = .None
+    remaining_dirs: u64 = 0
+    path_bytes: u64 = 0
+    pending: Vec<str> = []
+    prefix: str = ""
+    cookie: u64 = 0
+    cursor: std.os.DirCursor = std.os.DirCursor.new()
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buffered: bool = false
+    stamp: Option<std.sys.Stat> = .None
+    nonempty: bool = false
+}
+
+// The stage and payload root are visited early in a multi-tick walk. Check
+// them again before either rename so a replaced root, or an extra top-level
+// entry added while scanning descendants, cannot silently travel with it.
+priv fn guard_roots(mut tree: StageTree, stage: std.os.DirFd, name: str)
+    needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
+    let outer = std.sys.stat_meta(stage.fstatat_bytes(".", std.os.AT_SYMLINK_NOFOLLOW)?)
+    let inner = std.sys.stat_meta(stage.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)?)
+    if tree.roots is .Some(previous) {
+        if previous != (outer, inner) { fail std.sys.io(.Invalid, "staged roots changed") }
+    } else {
+        tree.roots = .Some((outer, inner))
+    }
+}
+
+priv fn expect_leaf(mut tree: StageTree, m: torrent.Meta, i: u64) {
+    if m.files[i].padding { return }
+    let path = m.relative_path(i)
+    tree.path_bytes += path.len()
+    tree.leaves.insert(move path, i)
+    tree.remaining_dirs += file_cost(m, i) - 1
+}
+
+priv fn visit_entry(mut tree: StageTree, dir: std.os.DirFd, name: str,
+    m: torrent.Meta, stamps: [std.sys.Stat], marker: std.sys.Stat)
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    if name == "." || name == ".." { return }
+    let path = "${tree.prefix}$name"
+    tree.nonempty = true
+    let .Some(i) = tree.leaves.remove(path) else {
+        // Unknown names are accepted only if they subsequently open as
+        // directories without following links. Bound even an unrelated tree.
+        // Pending directories are disjoint; each needs at least one leaf
+        // longer than its prefix. Never queue more than the layout permits.
+        if tree.remaining_dirs == 0 || path.len() > 4095 || path.len() + 1 > tree.path_bytes {
+            fail std.sys.io(.Invalid, path)
+        }
+        tree.path_bytes -= path.len() + 1
+        tree.remaining_dirs -= 1
+        tree.pending.push("$path/")
+        return
+    }
+    let fd = dir.open_at_bytes(name, std.sys.open_flags(.ReadNonBlockNoFollow), 0)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let expected = if i == m.files.len() { marker } else { stamps[i] }
+    if std.sys.Fs.stat_fd(fd)? != expected { fail std.sys.io(.Invalid, "$path changed during verification") }
+}
+
+// DirCursor consumes a whole kernel batch. Preserve its opaque seek cookie,
+// never a descriptor, across ticks. Transfer the one owned descriptor between
+// DirFd and Fd for lseek; each failure path closes the current owner.
+priv fn reopen_cursor(mut tree: StageTree, stage: std.os.DirFd) -> std.os.DirFd
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    let parts = tree.prefix.split("/")
+    if parts.len() > 130 { fail std.sys.io(.Invalid, tree.prefix) }
+    let opened = root_at(stage, parts)?
+    let fd = std.os.from_raw(opened.into_raw())
+    errdefer std.os.close_quiet(move fd)
+    require_owner(fd.fstat()?, tree.prefix)?
+    let st = std.sys.Fs.stat_fd(fd)?
+    if tree.stamp is .Some(before) {
+        if before != st || fd.lseek(tree.cookie.to_i64(), std.os.SEEK_SET)? != tree.cookie {
+            fail std.sys.io(.Invalid, "directory changed during verification")
+        }
+    }
+    tree.stamp = .Some(st)
+    std.os.DirFd.from_raw(std.os.into_raw(move fd))
+}
+
+// The OS may round a requested directory buffer up to a page. Also cap
+// individual entries, retaining unconsumed names for the next tick.
+priv fn scan_entries(mut tree: StageTree, dir: std.os.DirFd, m: torrent.Meta,
+    stamps: [std.sys.Stat], marker: std.sys.Stat) -> bool
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    if !tree.buffered {
+        let cursor = std.os.DirCursor.new()
+        if !cursor.read_chunk(dir, mut tree.buf, 4096)? { return false }
+        tree.cursor = move cursor
+        tree.buffered = true
+    }
+    for _ in 0..FILE_BATCH {
+        let .Some(ent) = tree.cursor.next_in_chunk(tree.buf)? else {
+            tree.buffered = false
+            break
+        }
+        let name = std.text.from_utf8_slice(tree.buf.view_of()[ent.name_off..ent.name_off + ent.name_len]) catch {
+            std.Malformed { .. } => fail std.sys.io(.Invalid, "invalid staged filename")
+        }
+        visit_entry(mut tree, dir, name, m, stamps, marker)?
+    }
+    true
+}
+
+priv fn walk_chunk(mut tree: StageTree, stage: std.os.DirFd, m: torrent.Meta,
+    stamps: [std.sys.Stat], marker: std.sys.Stat, fresh: bool) -> bool
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    let dir = reopen_cursor(mut tree, stage)?
+    let buffered = tree.buffered
+    let more = scan_entries(mut tree, dir, m, stamps, marker) catch {
+        e => {
+            dir.close_quiet()
+            fail e
+        }
+    }
+    if fresh && !more {
+        dir.sync() catch {
+            e => {
+                dir.close_quiet()
+                fail e
+            }
+        }
+    }
+    let after = std.os.from_raw(dir.into_raw())
+    defer std.os.close_quiet(move after)
+    let .Some(before) = tree.stamp else { fail std.sys.io(.Invalid, "missing directory stamp") }
+    if std.sys.Fs.stat_fd(after)? != before { fail std.sys.io(.Invalid, "directory changed during scan") }
+    if more {
+        let cookie = after.lseek(0, std.os.SEEK_CUR)?
+        if !buffered && cookie == tree.cookie { fail std.sys.io(.Invalid, "directory cursor did not advance") }
+        tree.cookie = cookie
+        return false
+    }
+    if !tree.nonempty { fail std.sys.io(.Invalid, "empty staged directory") }
+    if tree.pending.is_empty() {
+        if !tree.leaves.is_empty() { fail std.sys.io(.Invalid, "missing staged file") }
+        return true
+    }
+    tree.prefix = tree.pending.pop() catch { _ => fail std.sys.io(.Invalid, "directory cursor") }
+    tree.path_bytes += tree.prefix.len()
+    tree.cookie = 0
+    tree.stamp = .None
+    tree.nonempty = false
+    false
+}

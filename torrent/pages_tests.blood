@@ -1,0 +1,33 @@
+namespace torrent
+
+test "a saved hash page is checked before use, including a one-digest tail" {
+    let source = std.bytes.Bytes.new()
+    source.push_str("d4:infod6:lengthi1025e4:name1:X12:piece lengthi1e6:pieces20500:")
+    let first = std.text.repeat("A", 20480)
+    let last = std.text.repeat("B", 20)
+    source.push_str(first)
+    source.push_str(last)
+    source.push_str("ee")
+    let m = inspect(source)?
+    let resident = m.resident_cost()
+    m.index_hashes()
+    assert m.resident_cost() < resident && m.piece_count() == 1025
+    assert !m.matches(1024, last)
+    let page = m.missing_page(1024) ?? HashPage { offset: 0, length: 0, page: 0 }
+    assert page.length == 20
+    let bad = std.bytes.Bytes.zeroed(20)
+    assert !m.install_page(page, move bad)
+    assert !m.matches(1024, last)
+    let tail = std.bytes.Bytes.new()
+    tail.push_bytes(source.view_range(page.offset, page.offset + page.length))
+    assert m.install_page(page, move tail)
+    assert m.matches(1024, last) && !m.matches(0, last)
+    assert m.missing_page(1024).is_none() && m.missing_page(1025).is_none()
+    let head = m.missing_page(0) ?? HashPage { offset: 0, length: 0, page: 0 }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(first)
+    assert m.install_page(head, move bytes) && m.matches(1023, std.text.repeat("A", 20))
+    assert !m.matches(1024, last)
+    m.release_hashes()
+    assert !m.matches(17, std.text.repeat("A", 20))
+}

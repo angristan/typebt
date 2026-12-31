@@ -1,0 +1,210 @@
+namespace storage
+
+/// Own the cache buffer until its entire piece has passed verification.
+/// Keep the requested hash page resident (or reload it) before each step.
+pub struct PieceRead {
+    priv layout: [u8; 32]
+    priv index: u64
+    priv data: std.bytes.Bytes
+    priv hash: torrent.PieceDigest = torrent.PieceDigest.new()
+    priv verified: bool = false
+    priv failed: bool = false
+}
+
+pub fn PieceRead.start(m: torrent.Meta, index: u64) -> PieceRead {
+    PieceRead {
+        layout: m.layout_hash, index,
+        data: std.bytes.Bytes.with_capacity(m.piece_size(index))
+    }
+}
+
+pub fn PieceRead.bytes_read(r: PieceRead) -> u64 { r.data.len() }
+
+pub fn PieceRead.step(mut r: PieceRead, m: torrent.Meta, root: str) -> bool
+    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let size = m.piece_size(r.index)
+    if r.failed || r.layout != m.layout_hash || size == 0 { fail std.sys.io(.Invalid, "piece read") }
+    if r.verified { return true }
+    errdefer r.failed = true
+    let pos = r.data.len()
+    let start = r.index * m.piece_length + pos
+    let length = span_budget(m, start, size - pos, FILE_BATCH)?
+    let dir = open_root(root)?
+    defer dir.close_quiet()
+    let none: Vec<std.sys.Stat> = []
+    append_range(m, dir, start, length, none, mut r.data)?
+    r.hash.update(m, r.index, r.data.view_of()[pos..])
+    if r.data.len() < size { return false }
+    if !r.hash.finish(m, r.index) {
+        fail std.sys.io(.Invalid, "piece ${r.index} failed verification")
+    }
+    r.verified = true
+    true
+}
+
+pub fn PieceRead.into_bytes(move r: PieceRead) -> std.bytes.Bytes fails { std.sys.IoError } {
+    if !r.verified { fail std.sys.io(.Invalid, "piece not verified") }
+    move r.data
+}
+
+@derive(Copy, Eq)
+pub enum PieceProgress { Pending, Rejected, Committed }
+
+priv struct WriteCursor {
+    layout: [u8; 32]
+    index: u64
+    checked: u64 = 0
+    written: u64 = 0
+    hashing: bool = false
+    hash: torrent.PieceDigest = torrent.PieceDigest.new()
+    bad_padding: bool = false
+    failed: bool = false
+    marker: Option<std.sys.Stat> = .None
+    generation: u64 = 0
+    result: PieceProgress = .Pending
+}
+
+pub struct PieceWrite {
+    priv cursor: WriteCursor
+    priv data: std.bytes.Bytes
+}
+
+/// Eager digest check for callers that require immediate rejection. Use
+/// begin/advance to spread the digest over multiple engine ticks.
+pub fn PieceWrite.start(m: torrent.Meta, index: u64, move bytes: std.bytes.Bytes) -> Option<PieceWrite> {
+    if bytes.is_empty() || bytes.len() != m.piece_size(index) || !m.verify_piece(index, bytes) {
+        return .None
+    }
+    .Some(PieceWrite { cursor: WriteCursor { layout: m.layout_hash, index }, data: move bytes })
+}
+
+/// Reject an invalid size immediately. A digest mismatch is .Rejected from
+/// advance, before any file is modified.
+pub fn PieceWrite.begin(m: torrent.Meta, index: u64, move bytes: std.bytes.Bytes) -> Option<PieceWrite> {
+    if bytes.is_empty() || bytes.len() != m.piece_size(index) { return .None }
+    .Some(PieceWrite {
+        cursor: WriteCursor { layout: m.layout_hash, index, hashing: true }, data: move bytes
+    })
+}
+
+priv fn validate_batch(mut w: WriteCursor, m: torrent.Meta, data: [u8])
+    fails { std.sys.IoError } {
+    let start = w.checked
+    let limit = start + std.num.min(CHUNK, data.len() - start)
+    let cost: u64 = 0
+    for _ in 0..FILE_BATCH {
+        let .Some(span) = m.span(w.index * m.piece_length + w.checked, limit - w.checked) else {
+            fail std.sys.io(.Invalid, "piece range")
+        }
+        let end = w.checked + span.length
+        if m.files[span.file].padding {
+            for b in data[w.checked..end] {
+                if b != 0 { w.bad_padding = true; break }
+            }
+        }
+        w.checked = end
+        cost += file_cost(m, span.file)
+        if end == limit || cost >= COMPONENT_BATCH { break }
+    }
+    if w.hashing { w.hash.update(m, w.index, data[start..w.checked]) }
+    if w.checked != data.len() { return }
+    if w.hashing && !w.hash.finish(m, w.index) {
+        w.result = .Rejected
+        return
+    }
+    if w.bad_padding { fail std.sys.io(.Invalid, "nonzero padding") }
+}
+
+// Other verified pieces may be written between batches. Permit their newer
+// generations only on the same marker inode. Each touched leaf still has to
+// match its identity record, size, ownership and link count under the lock.
+priv fn write_batch(mut w: WriteCursor, m: torrent.Meta, root: str, data: [u8])
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    let dir = download_root(m, root)?
+    defer dir.close_quiet()
+    let stage = dir.open_dir_at_nofollow(stage_name(m))?
+    defer stage.close_quiet()
+    let validating = w.checked < data.len()
+    let marker = lock_marker(m, stage, if validating { .Check } else { .Write })?
+    defer std.sys.Fs.close_quiet(move marker)
+    let st = std.sys.Fs.stat_fd(marker)?
+    let generation = marker_generation(m, marker, st)?
+    if w.marker is .Some(previous) {
+        if st.dev != previous.dev || st.inode != previous.inode || st.inode_hi != previous.inode_hi ||
+            generation < w.generation || (generation == w.generation && st != previous) {
+            fail std.sys.io(.Invalid, "download marker changed")
+        }
+    }
+    if validating {
+        w.marker = .Some(st)
+        w.generation = generation
+        return
+    }
+    begin_write(m, marker, st, generation)?
+    w.generation = generation + 1
+    w.marker = .Some(std.sys.Fs.stat_fd(marker)?)
+    let limit = w.written + std.num.min(CHUNK, data.len() - w.written)
+    let cost: u64 = 0
+    for _ in 0..4 {
+        let .Some(span) = m.span(w.index * m.piece_length + w.written, limit - w.written) else {
+            fail std.sys.io(.Invalid, "piece range")
+        }
+        let end = w.written + span.length
+        if !m.files[span.file].padding {
+            let fd = staged_file(m, stage, marker, span.file)?
+            defer std.sys.Fs.close_quiet(move fd)
+            write_all_at(fd, span.offset, data[w.written..end])?
+            std.sys.Fs.sync(fd, .Stable)?
+        }
+        w.written = end
+        cost += file_cost(m, span.file)
+        if end == limit || cost >= COMPONENT_BATCH { break }
+    }
+    if w.written == data.len() { w.result = .Committed }
+}
+
+priv fn advance_write(mut w: WriteCursor, m: torrent.Meta, root: str, data: [u8]) -> PieceProgress
+    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    if w.failed || m.layout_hash != w.layout || m.piece_size(w.index) != data.len() {
+        fail std.sys.io(.Invalid, "piece layout changed")
+    }
+    if w.result != .Pending { return w.result }
+    errdefer w.failed = true
+    if w.checked < data.len() {
+        validate_batch(mut w, m, data)?
+        if w.result == .Rejected { return w.result }
+    }
+    write_batch(mut w, m, root, data) catch {
+        std.os.Errno { code } => fail std.sys.io(.Other { code }, root)
+        e => fail e
+    }
+    w.result
+}
+
+/// Drop on any failure or cancellation. No descriptor survives a call.
+pub fn PieceWrite.advance(mut w: PieceWrite, m: torrent.Meta, root: str) -> PieceProgress
+    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    advance_write(mut w.cursor, m, root, w.data)?
+}
+
+/// With start, true means all spans are durable. A caller using begin can
+/// distinguish rejected peer bytes from disk errors via advance instead.
+pub fn PieceWrite.step(mut w: PieceWrite, m: torrent.Meta, root: str) -> bool
+    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    match w.advance(m, root)? {
+        .Pending => false
+        .Committed => true
+        .Rejected => fail std.sys.io(.Invalid, "piece failed verification")
+    }
+}
+
+/// Synchronous adapter. Borrow the caller's bytes without a second copy.
+pub fn commit_piece(m: torrent.Meta, root: str, index: u64, data: [u8]) -> bool
+    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    if data.is_empty() || data.len() != m.piece_size(index) || !m.verify_piece(index, data) {
+        return false
+    }
+    let cursor = WriteCursor { layout: m.layout_hash, index }
+    while advance_write(mut cursor, m, root, data)? == .Pending {}
+    cursor.result == .Committed
+}

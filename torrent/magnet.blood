@@ -1,0 +1,195 @@
+namespace torrent
+
+/// Tracker hints are untrusted. They are never added to assembled metainfo.
+/// Use the truncated v2 swarm key when a BTMH is present, and retain every
+/// full identity constraint for the final dictionary check.
+pub struct Magnet {
+    pub info_hash: [u8; 20]
+    priv v1: Option<[u8; 20]> = .None
+    priv v2: Option<[u8; 32]> = .None
+    pub trackers: Vec<str> = []
+}
+
+priv fn wire_key(hash: [u8; 32]) -> [u8; 20] {
+    let key: [u8; 20] = [0; 20]
+    for i in 0..20 { key[i] = hash[i] }
+    key
+}
+
+priv fn btmh(value: str) -> [u8; 32] fails { Error } {
+    let hash: [u8; 32] = [0; 32]
+    if value.len() != 68 || !value.starts_with("1220") ||
+        (std.enc.hex_decode(value[4..], mut hash) ?? 0) != 32 {
+        fail invalid(0, "invalid btmh: expected a hex SHA-256 multihash")
+    }
+    hash
+}
+
+priv fn magnet_value(encoded: str) -> str fails { Error } {
+    let value = ""
+    std.url.decode_component(encoded, mut value) catch { _ => fail invalid(0, "invalid magnet escape") }
+    for i in 0..value.len() {
+        if value.byte(i) < 32 || value.byte(i) == 127 { fail invalid(0, "invalid magnet text") }
+    }
+    value
+}
+
+priv fn btih(value: str) -> [u8; 20] fails { Error } {
+    let hash: [u8; 20] = [0; 20]
+    let n = match value.len() {
+        40 => std.enc.hex_decode(value, mut hash) ?? 0
+        32 => std.enc.base32_decode_into(std.text.ascii_upper_str(value), .StandardNoPad, mut hash) ?? 0
+        _ => 0
+    }
+    if n != 20 { fail invalid(0, "invalid btih") }
+    hash
+}
+
+/// Parse supported multihashes without discarding conflicting constraints.
+pub fn parse_magnet(uri: str) -> Magnet fails { Error } {
+    if uri.len() > 32768 || !uri.starts_with("magnet:?") || uri.contains("#") {
+        fail invalid(0, "invalid magnet URI")
+    }
+    let hash: Option<[u8; 20]> = .None
+    let hash_v2: Option<[u8; 32]> = .None
+    let trackers: Vec<str> = []
+    let pos: u64 = 8
+    let count: u64 = 0
+    while pos < uri.len() {
+        count += 1
+        if count > 128 { fail invalid(pos, "too many magnet parameters") }
+        let end = uri.find_from("&", pos) ?? uri.len()
+        let field = uri[pos..end]
+        if (try field.find("=")) is .Ok(split) {
+            let key = magnet_value(field[..split])?
+            if key == "xt" || key == "tr" {
+                let value = magnet_value(field[split + 1..field.len()])?
+                if key == "tr" {
+                    if value.is_empty() || value.len() > 4096 || trackers.len() >= 32 {
+                        fail invalid(pos, "invalid magnet tracker hint")
+                    }
+                    trackers.push(move value)
+                } else if std.text.ascii_lower_str(value).starts_with("urn:btmh:") {
+                    let id = btmh(value[9..])?
+                    if hash_v2 is .Some(old) && !std.bytes.eq(old, id) { fail invalid(pos, "conflicting btmh") }
+                    hash_v2 = .Some(id)
+                } else if std.text.ascii_lower_str(value).starts_with("urn:btih:") {
+                    let id = btih(value[9..value.len()])?
+                    if hash is .Some(old) {
+                        if !std.bytes.eq(old, id) { fail invalid(pos, "conflicting btih") }
+                    }
+                    hash = .Some(id)
+                }
+            }
+        }
+        pos = end + 1
+    }
+    let info_hash = if hash_v2 is .Some(digest) { wire_key(digest) }
+        else { hash ?? fail invalid(0, "missing btih or btmh") }
+    Magnet { info_hash, v1: hash, v2: hash_v2, trackers: move trackers }
+}
+
+/// Validate the complete source before advertising or serving its exact info.
+pub fn shareable_info(src: [u8]) -> [u8] from { src } fails { Error } {
+    let meta = inspect(src)?
+    if meta.private_torrent { fail invalid(meta.info_start, "private metadata exchange disabled") }
+    src[meta.info_start..meta.info_end]
+}
+
+pub enum MagnetPayload {
+    Ready { source: Vec<u8> }
+    Layers { key: [u8; 20], layers: V2Layers }
+}
+
+/// Authenticate every supplied identity before interpreting the dictionary.
+/// A BTIH can name a hybrid; reconnect using its v2 key for missing layers.
+pub fn Magnet.resolve(m: Magnet, info: [u8]) -> MagnetPayload fails { Error } {
+    check_metadata_size(info.len())?
+    if m.v1 is .Some(expected) && !std.bytes.eq(std.crypto.sha1(info), expected) {
+        fail invalid(0, "metadata hash mismatch")
+    }
+    if m.v2 is .Some(expected) && !std.bytes.eq(std.crypto.sha256(info), expected) {
+        fail invalid(0, "v2 metadata hash mismatch")
+    }
+    if m.v1.is_none() && m.v2.is_none() { fail invalid(0, "missing magnet identity") }
+    let tree = parse(info)?
+    if m.v2.is_some() || lookup(tree, info, 0, "meta version")?.is_some() {
+        let layers = V2Layers.new(info)?
+        if m.v1.is_some() && !layers.hybrid { fail invalid(0, "BTIH requires a v1 or hybrid torrent") }
+        let key = if m.v2 is .Some(hash) { wire_key(hash) } else { wire_key(std.crypto.sha256(info)) }
+        return .Layers { key, layers: move layers }
+    }
+    let src = Vec.with_capacity<u8>(8 + info.len())
+    src.push_bytes("d4:info")
+    src.push_bytes(info)
+    src.push('e')
+    if shareable_info(src)?.len() != info.len() { fail invalid(0, "invalid metadata extent") }
+    .Ready { source: move src }
+}
+
+/// One pinned size and identity per assembly. Callers budget the aggregate
+/// before allocating assemblies for multiple magnets.
+pub struct MetadataAssembly {
+    priv expected: Magnet
+    priv info: Vec<u8>
+    priv received: Vec<bool>
+    priv remaining: u64
+}
+
+pub fn MetadataAssembly.new(move expected: Magnet, total: u64) -> MetadataAssembly fails { Error } {
+    check_metadata_size(total)?
+    let count = (total - 1) / METADATA_BLOCK + 1
+    MetadataAssembly { expected: move expected, info: Vec.filled(total, 0), received: Vec.filled(count, false), remaining: count }
+}
+
+/// Idempotent retransmissions are safe. A conflicting block never overwrites
+/// an earlier one. True means complete; finish still has to verify identity.
+pub fn MetadataAssembly.put(mut a: MetadataAssembly, piece: u64, block: [u8]) -> bool fails { Error } {
+    let (start, size) = metadata_extent(a.info.len(), piece)?
+    if block.len() != size { fail invalid(0, "invalid metadata block length") }
+    if a.received[piece] {
+        if !std.bytes.eq(a.info.view_of()[start..start + size], block) {
+            fail invalid(start, "conflicting metadata block")
+        }
+    } else {
+        for i in 0..size { a.info[start + i] = block[i] }
+        a.received[piece] = true
+        a.remaining -= 1
+    }
+    a.remaining == 0
+}
+
+pub fn MetadataAssembly.finish(a: MetadataAssembly) -> MagnetPayload fails { Error } {
+    if a.remaining != 0 { fail invalid(0, "incomplete metadata") }
+    a.expected.resolve(a.info)?
+}
+
+/// Commit exact BEP 9 blocks when inspecting a public source. In the
+/// common single-block case the info dictionary already has this digest.
+priv fn metadata_digests(info: [u8], private_torrent: bool) -> Vec<[u8; 32]> {
+    let hashes: Vec<[u8; 32]> = []
+    if !private_torrent && info.len() > METADATA_BLOCK {
+        let start: u64 = 0
+        while start < info.len() {
+            let end = std.num.min(start + METADATA_BLOCK, info.len())
+            hashes.push(std.crypto.sha256(info[start..end]))
+            start = end
+        }
+    }
+    hashes
+}
+
+@derive(Copy)
+pub struct MetadataBlock {
+    pub offset: u64
+    pub length: u64
+    pub digest: [u8; 32]
+}
+
+pub fn Meta.metadata_block(m: Meta, piece: u64) -> Option<MetadataBlock> {
+    if m.private_torrent { return .None }
+    let size = m.info_end - m.info_start
+    let (start, length) = metadata_extent(size, piece) catch { Error { .. } => return .None }
+    let digest = if size <= METADATA_BLOCK { m.layout_hash } else { m.metadata_digests[piece] }
+    .Some(MetadataBlock { offset: m.info_start + start, length, digest })
+}

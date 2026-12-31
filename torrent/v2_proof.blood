@@ -1,0 +1,264 @@
+namespace torrent
+
+@derive(Copy)
+priv struct V2Root {
+    hash: [u8; 32]
+    run: u64
+    parents: u64
+}
+
+priv fn v2_sort_roots(mut roots: Vec<V2Root>) {
+    roots.sort_by { a, b =>
+        let order = std.bytes.cmp(a.hash, b.hash)
+        if order == .Equal { a.run.cmp(b.run) } else { order }
+    }
+}
+
+priv fn proof_root(l: V2Layout, hash: [u8]) -> Option<u64> {
+    let low: u64 = 0
+    let high = l.roots.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if std.bytes.cmp(l.roots[mid].hash, hash) == .Less { low = mid + 1 } else { high = mid }
+    }
+    if low < l.roots.len() && std.bytes.eq(l.roots[low].hash, hash) { .Some(low) } else { .None }
+}
+
+priv fn proof_height(count: u64) -> u64 {
+    let level: u64 = 0
+    while (1 << level) < count { level += 1 }
+    level
+}
+
+priv fn proof_zero(height: u64) -> [u8; 32] {
+    let hash: [u8; 32] = [0; 32]
+    for _ in 0..height { hash = v2_pair(hash, hash) }
+    hash
+}
+
+// The frontier in v2_merkle exposes a complete layer reducer. Pad only
+// the last partial group, using missing-node hashes at its starting height.
+priv fn proof_reduce(data: [u8], count: u64, width: u64, zero: [u8; 32]) -> [u8; 32] {
+    if data.len() == count * 32 { return v2_layer_root(data, width) }
+    let scratch = std.bytes.Bytes.with_capacity(count * 32)
+    scratch.push_bytes(data)
+    while scratch.len() < count * 32 { scratch.push_bytes(zero) }
+    v2_layer_root(scratch, width)
+}
+
+// During layer validation retain only heights 4 and up (one initial node
+// per 16 real pieces). Omit wholly virtual nodes and the already known root.
+// A request then computes at most 1 + 3 + 7 lower parent hashes from metadata.
+priv fn v2_cache_root(layer: [u8], width: u64, mut parents: std.bytes.Bytes) -> [u8; 32] {
+    if layer.len() <= 16 * 32 { return v2_layer_root(layer, width) }
+    let count = (layer.len() + 511) / 512
+    let start = parents.len()
+    let zero = proof_zero(proof_height(width / V2_BLOCK))
+    for i in 0..count {
+        let from = i * 512
+        let end = std.num.min(from + 512, layer.len())
+        parents.push_bytes(proof_reduce(layer[from..end], 16, width, zero))
+    }
+    zero = proof_zero(proof_height(width / V2_BLOCK) + 4)
+    while count > 2 {
+        let next = parents.len()
+        for i in 0..(count + 1) / 2 {
+            let at = start + i * 64
+            let a = v2_hash_at(parents, at)
+            let b = if 2 * i + 1 == count { zero } else { v2_hash_at(parents, at + 32) }
+            parents.push_bytes(v2_pair(a, b))
+        }
+        count = (count + 1) / 2
+        start = next
+        zero = v2_pair(zero, zero)
+    }
+    v2_pair(v2_hash_at(parents, start), v2_hash_at(parents, start + 32))
+}
+
+priv fn proof_node(l: V2Layout, root: V2Root, level: u64, index: u64, zero: [u8; 32]) -> [u8; 32] {
+    let run = l.runs[root.run]
+    let count = (run.length - 1) / l.piece_length + 1
+    let first = index << level
+    if first >= count { return proof_zero(proof_height(l.piece_length / V2_BLOCK) + level) }
+    if level == 0 { return v2_hash_at(l.hashes, run.offset + first * 32) }
+    if level < 4 {
+        let end = std.num.min(count, first + (1 << level))
+        let data = l.hashes.view_range(run.offset + first * 32, run.offset + end * 32)
+        return proof_reduce(data, 1 << level, l.piece_length, zero)
+    }
+    let at = root.parents
+    for i in 4..level { at += ((count - 1) >> i) * 32 + 32 }
+    v2_hash_at(l.parents, at + index * 32)
+}
+
+/// Borrow exactly this range of a verified storage piece; never include its
+/// alignment padding. Each step consumes at most 256 KiB from one piece.
+@derive(Copy, Eq)
+pub struct HashSpan {
+    pub piece: u64
+    pub begin: u64
+    pub length: u64
+}
+
+/// Owned bounded state. Base hashes are emitted in order, followed by one
+/// sibling per non-omitted proof layer, from the bottom up.
+pub struct HashPlan {
+    priv answer: Vec<u8>
+    priv tail: Vec<u8> = []
+    priv root: u64 = 0
+    priv first: u64 = 0
+    priv width: u64 = 0
+    priv length: u64 = 0
+    priv index: u64 = 0
+    priv cursor: u64 = 0
+    priv end: u64 = 0
+    priv level: u64 = 0
+    priv stop: u64 = 0
+    priv base: bool = true
+    priv partial: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv complete: bool = false
+    priv bad: bool = false
+}
+
+// A segment is either the requested leaves or one sibling subtree below
+// the piece layer. Siblings at or above the piece layer are already in tail.
+priv fn proof_advance(mut p: HashPlan) {
+    while p.cursor >= p.length || p.cursor >= p.end {
+        if p.base {
+            while p.cursor < p.end {
+                p.answer.push_bytes([0; 32])
+                p.cursor += V2_BLOCK
+            }
+            p.base = false
+        } else {
+            // Each full input step already collapsed 16 leaves. At most
+            // 128 such hashes remain for a 32 MiB sibling of a 64 MiB piece.
+            let group: u64 = if p.level >= 4 { 4 } else { 0 }
+            let hash = if p.partial.is_empty() { proof_zero(p.level) }
+                else { proof_reduce(p.partial, 1 << (p.level - group), V2_BLOCK << group, proof_zero(group)) }
+            p.answer.push_bytes(hash)
+            p.partial.clear()
+            p.level += 1
+        }
+        if p.level >= p.stop {
+            p.complete = true
+            return
+        }
+        let size = V2_BLOCK << p.level
+        p.cursor = ((p.index >> p.level) ^ 1) * size
+        p.end = p.cursor + size
+    }
+}
+
+pub fn HashPlan.next(p: HashPlan) -> Option<HashSpan> {
+    if p.bad || p.complete { return .None }
+    let begin = p.cursor % p.width
+    let remaining = std.num.min(p.length, p.end) - p.cursor
+    let length = std.num.min(16 * V2_BLOCK, std.num.min(p.width - begin, remaining))
+    .Some(HashSpan { piece: p.first + p.cursor / p.width, begin, length })
+}
+
+/// The caller must supply verified pool data. A wrong extent latches a reject.
+pub fn HashPlan.put(mut p: HashPlan, data: [u8]) {
+    let .Some(span) = p.next() else {
+        p.bad = true
+        return
+    }
+    if data.len() != span.length {
+        p.bad = true
+        return
+    }
+    let group: [u8; 512] = [0; 512]
+    let i: u64 = 0
+    while i < data.len() {
+        let end = std.num.min(i + V2_BLOCK, data.len())
+        let hash = std.crypto.sha256(data[i..end])
+        if p.base {
+            p.answer.push_bytes(hash)
+        } else if p.level < 4 {
+            p.partial.push_bytes(hash)
+        } else {
+            let offset = i / V2_BLOCK * 32
+            for j in 0..32 { group[offset + j] = hash[j] }
+        }
+        i = end
+    }
+    if !p.base && p.level >= 4 { p.partial.push_bytes(v2_layer_root(group, V2_BLOCK)) }
+    // A short final block still occupies one full leaf slot.
+    p.cursor += ((data.len() + V2_BLOCK - 1) / V2_BLOCK) * V2_BLOCK
+    proof_advance(mut p)
+}
+
+/// Consume even an unfinished plan to reject unavailable data. No length prefix.
+pub fn HashPlan.finish(move p: HashPlan) -> Vec<u8> {
+    if p.bad || !p.complete { return p.answer.view_of()[0..49].to_vec() }
+    p.answer[0] = 22
+    p.answer.push_bytes(p.tail)
+    move p.answer
+}
+
+/// Alternative global piece index for the current span in an identical file.
+/// Copy 0 is the first occurrence, as returned by next(). Lookup is O(1).
+pub fn Meta.hash_copy(m: Meta, p: HashPlan, copy: u64) -> Option<u64> {
+    let .Some(span) = p.next() else { return .None }
+    let .Some(layout) = m.v2 else { return .None }
+    let l = layout.view()
+    if p.root >= l.roots.len() || copy >= l.roots.len() - p.root { return .None }
+    let entry = l.roots[p.root + copy]
+    let run = l.runs[entry.run]
+    if l.piece_length != p.width || run.length != p.length ||
+        !std.bytes.eq(entry.hash, p.answer.view_of()[1..33]) { return .None }
+    .Some(run.first + (span.piece - p.first))
+}
+
+/// Parse ID 21 with no length prefix. Framing errors have no echoable
+/// request and fail; unsupported requests yield a ready ID 23 response.
+pub fn Meta.hash_request(m: Meta, body: [u8]) -> HashPlan fails { Error } {
+    if body.len() != 49 || body[0] != 21 { fail invalid(0, "invalid hash request frame") }
+    let p = HashPlan { answer: body.to_vec(), bad: true }
+    p.answer[0] = 23
+    let .Some(layout) = m.v2 else { return move p }
+    let l = layout.view()
+    let .Some(slot) = proof_root(l, body[1..33]) else { return move p }
+    let root = l.roots[slot]
+    let run = l.runs[root.run]
+    let base = std.bytes.load_u32_be(body, 33).to_u64()
+    let index = std.bytes.load_u32_be(body, 37).to_u64()
+    let count = std.bytes.load_u32_be(body, 41).to_u64()
+    let proof = std.bytes.load_u32_be(body, 45).to_u64()
+    let height = proof_height((run.length - 1) / V2_BLOCK + 1)
+    let piece = proof_height(l.piece_length / V2_BLOCK)
+    if (base != 0 && base != piece) || base >= height || proof >= height - base ||
+        count < 2 || count > 512 || (count & (count - 1)) != 0 || index % count != 0 ||
+        index + count > (1 << (height - base)) { return move p }
+    p.bad = false
+    let skip = proof_height(count)
+    let zero = proof_zero(piece)
+    if base == piece {
+        let pieces = (run.length - 1) / l.piece_length + 1
+        for i in index..index + count {
+            if i < pieces {
+                let at = run.offset + i * 32
+                p.answer.push_bytes(l.hashes.view_range(at, at + 32))
+            } else { p.answer.push_bytes(zero) }
+        }
+        p.complete = true
+    } else {
+        p.root = slot
+        p.first = run.first
+        p.width = l.piece_length
+        p.length = run.length
+        p.index = index
+        p.cursor = index * V2_BLOCK
+        p.end = (index + count) * V2_BLOCK
+        p.level = skip
+        p.stop = std.num.min(piece, proof + 1)
+        proof_advance(mut p)
+    }
+    let from = std.num.max(skip, piece - base)
+    for level in from..proof + 1 {
+        let sibling = (index >> level) ^ 1
+        p.tail.push_bytes(proof_node(l, root, level + base - piece, sibling, zero))
+    }
+    move p
+}

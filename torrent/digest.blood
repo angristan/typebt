@@ -1,0 +1,93 @@
+namespace torrent
+
+@derive(Copy, Eq)
+pub enum Format { V1, V2, Hybrid }
+
+pub fn Format.label(f: Format) -> str {
+    match f {
+        .V1 => "v1"
+        .V2 => "v2"
+        .Hybrid => "hybrid"
+    }
+}
+
+/// The tracker and peer protocols use a 20-byte key. Control clients use
+/// the complete identity; the v1 identity remains primary on hybrid jobs.
+pub fn Meta.id(m: Meta) -> str {
+    if m.format == .V2 { std.enc.hex_str(m.layout_hash) } else { std.enc.hex_str(m.info_hash) }
+}
+
+pub fn Meta.v2_key(m: Meta) -> [u8; 20] {
+    let key: [u8; 20] = [0; 20]
+    for i in 0..20 { key[i] = m.layout_hash[i] }
+    key
+}
+
+pub fn Meta.v2_piece(m: Meta, index: u64) -> Option<V2Piece> {
+    let .Some(layout) = m.v2 else { return .None }
+    layout.view().piece(index)
+}
+
+pub fn Meta.payload_size(m: Meta, index: u64) -> u64 {
+    if m.v2_piece(index) is .Some(p) { return p.payload }
+    m.piece_size(index)
+}
+
+// The v1 table may be paged out between pieces. Compare only after the
+// caller has loaded its authenticated page. Only hybrids supply explicit
+// v1 padding to the Merkle verifier, which requires those bytes to be zero.
+pub struct PieceDigest {
+    priv sha1: std.crypto.Sha1 = std.crypto.Sha1.new()
+    priv merkle: Option<V2Digest> = .None
+    priv used: u64 = 0
+    priv index: Option<u64> = .None
+    priv layout: [u8; 32] = [0; 32]
+    priv bad: bool = false
+}
+
+pub fn PieceDigest.new() -> PieceDigest { PieceDigest {} }
+
+pub fn PieceDigest.update(mut d: PieceDigest, m: Meta, index: u64, data: [u8]) {
+    if d.bad { return }
+    if d.index.is_none() {
+        d.index = .Some(index)
+        d.layout = m.layout_hash
+        if m.format != .V1 {
+            let .Some(p) = m.v2_piece(index) else { d.bad = true; return }
+            d.merkle = .Some(p.digest())
+        }
+    }
+    if d.index != .Some(index) || d.layout != m.layout_hash || data.len() > PIECE_LIMIT - d.used {
+        d.bad = true
+        return
+    }
+    if m.format != .V2 { d.sha1.update(data) }
+    if m.format != .V1 {
+        let saved = std.mem.replace(mut d.merkle, .None)
+        let .Some(hash) = move saved else { d.bad = true; return }
+        hash.update(data)
+        d.merkle = .Some(move hash)
+    }
+    d.used += data.len()
+}
+
+/// Finalize and reset even on a mismatch. A Merkle digest authenticates the
+/// commitment selected by the first update, so bind the index and info hash
+/// explicitly instead of inferring the piece from its byte count.
+pub fn PieceDigest.finish(mut d: PieceDigest, m: Meta, index: u64) -> bool {
+    let saved = std.mem.replace(mut d, PieceDigest.new())
+    if saved.bad || saved.index != .Some(index) || saved.layout != m.layout_hash ||
+        saved.used == 0 || saved.used != m.piece_size(index) { return false }
+    if m.format != .V2 && !m.matches(index, saved.sha1.finish()) { return false }
+    if m.format == .V1 { return true }
+    let .Some(hash) = move saved.merkle else { return false }
+    hash.finish()
+}
+
+pub fn Meta.verify_piece(m: Meta, index: u64, data: [u8]) -> bool {
+    if data.is_empty() || data.len() != m.piece_size(index) { return false }
+    if m.format == .V1 { return m.matches(index, std.crypto.sha1(data)) }
+    let digest = PieceDigest {}
+    digest.update(m, index, data)
+    digest.finish(m, index)
+}

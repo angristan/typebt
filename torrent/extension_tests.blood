@@ -1,0 +1,169 @@
+namespace torrent
+
+priv fn ext_bytes(id: u8, header: str) -> Vec<u8> {
+    let v: Vec<u8> = [id]
+    v.push_bytes(header)
+    v
+}
+
+test "extension handshakes preserve omissions and explicit disable updates" {
+    let h = ExtensionHandshake { ut_metadata: .Some(39), metadata_size: .Some(16385), reqq: .Some(128) }
+    let encoded = extension_handshake(h)?
+    assert encoded[0] == 0
+    assert (try parse(encoded[1..encoded.len()])).is_ok()
+    assert parse_extension_handshake(encoded)? == h
+    let unsorted = "d4:reqqi128e1:md11:ut_metadatai39e3:abci2ee13:metadata_sizei16385ee"
+    assert parse_extension_handshake(ext_bytes(0, unsorted))? == h
+    assert (try parse(unsorted)).is_err()
+    assert parse_extension_handshake(ext_bytes(0, "d1:xi3ee"))?.ut_metadata.is_none()
+    let off = ExtensionHandshake { ut_metadata: .Some(0), reqq: .Some(0) }
+    assert parse_extension_handshake(extension_handshake(off)?)? == off
+    assert parse_extension_handshake(ext_bytes(0, "d1:md1:ai0e1:bi0eee"))?.ut_metadata.is_none()
+}
+
+test "peer headers bound depth bytes tokens and reject ambiguous nested mappings" {
+    let bad: Vec<str> = [
+        "", "de0:", "d1:mlee", "d1:md1:ai1e1:bi1eee", "d1:md1:ai256eee",
+        "d1:md11:ut_metadatai-1eee", "d4:reqqi1e1:xi0e4:reqqi2ee",
+        "d1:xld1:ai1e1:ai2eeee", "d1:md1:ai0e1:ai1eee",
+        "d13:metadata_sizei0ee", "d13:metadata_sizei${METADATA_LIMIT + 1}ee",
+        "d4:reqqi4294967296ee", "d1:x${std.text.repeat("l", 17)}${std.text.repeat("e", 18)}",
+        "d1:xl${std.text.repeat("0:", 520)}ee", "d1:x16384:${std.text.repeat("a", 16384)}e"
+    ]
+    for header in bad { assert (try parse_extension_handshake(ext_bytes(0, header))).is_err() }
+    assert (try parse_extension_handshake(ext_bytes(1, "de"))).is_err()
+    assert (try extension_handshake(ExtensionHandshake { metadata_size: .Some(0) })).is_err()
+}
+
+test "metadata payloads use recipient IDs and preserve binary block bytes" {
+    let request = metadata_payload(8, 16387, 1, .Request)?
+    assert std.bytes.eq(request, ext_bytes(8, "d8:msg_typei0e5:piecei1ee"))
+    assert parse_metadata_payload(request, 8, 16387)?.message is .Request
+    assert (try parse_metadata_payload(request, 7, 16387)).is_err()
+    let reject = metadata_payload(7, 16387, 1, .Reject)?
+    assert parse_metadata_payload(reject, 7, 16387)?.message is .Reject
+    let data = metadata_payload(7, 16387, 1, .Data([0, 255, 'e']))?
+    let packet = parse_metadata_payload(data, 7, 16387)?
+    assert packet.piece == 1
+    let .Data(block) = packet.message else { assert false; return }
+    assert std.bytes.eq(block, [0, 255, 'e'])
+    let exact = metadata_payload(7, 32768, 1, .Data(Vec.filled(16384, 255)))?
+    assert parse_metadata_payload(exact, 7, 32768)?.piece == 1
+    let reordered = ext_bytes(7, "d5:piecei1e10:total_sizei16387e8:msg_typei1eeabc")
+    assert parse_metadata_payload(reordered, 7, 16387)?.piece == 1
+}
+
+test "metadata forbids partial full blocks unexpected tails and mismatched totals" {
+    let bad: Vec<str> = [
+        "d8:msg_typei0e5:piecei1eex", "d8:msg_typei2e5:piecei1eex",
+        "d8:msg_typei1e5:piecei2e10:total_sizei16385eex",
+        "d8:msg_typei0e5:piecei-1ee", "d8:msg_typei1e5:piecei1eex",
+        "d8:msg_typei1e5:piecei1e10:total_sizei16386eex",
+        "d8:msg_typei1e5:piecei0e10:total_sizei16385eex",
+        "d8:msg_typei1e5:piecei1e10:total_sizei16385eexx",
+        "d8:msg_typei1e5:piecei1e10:total_sizei16385ee"
+    ]
+    for s in bad { assert (try parse_metadata_payload(ext_bytes(1, s), 1, 16385)).is_err() }
+    assert (try metadata_payload(0, 1, 0, .Request)).is_err()
+    assert (try parse_metadata_payload(ext_bytes(0, "d8:msg_typei0e5:piecei0ee"), 0, 1)).is_err()
+    assert (try metadata_payload(1, 1, std.u64.MAX, .Reject)).is_err()
+    assert (try metadata_payload(1, 16385, 0, .Data([0]))).is_err()
+    assert (try metadata_payload(1, 16385, 1, .Data([0, 1]))).is_err()
+}
+
+test "truncated extension dictionaries and data never yield a partial packet" {
+    let h = extension_handshake(ExtensionHandshake { ut_metadata: .Some(255), metadata_size: .Some(3) })?
+    for i in 0..h.len() { assert (try parse_extension_handshake(h[0..i])).is_err() }
+    let p = metadata_payload(255, 3, 0, .Data([0, 'd', 255]))?
+    for i in 0..p.len() { assert (try parse_metadata_payload(p[0..i], 255, 3)).is_err() }
+    assert parse_metadata_payload(p, 255, 3)?.piece == 0
+    let bad = ext_bytes(0, "d1:x9999999999999999999999999999:ae")
+    assert (try parse_extension_handshake(bad)).is_err()
+}
+
+test "unknown metadata types ignore type-specific fields but retain framing bounds" {
+    let unknown: Vec<str> = [
+        "d8:msg_typei3ee", "d8:msg_typei-1e5:piecei-1ee",
+        "d8:msg_typei42e5:piece3:bad10:total_sizeleefuture",
+        "d8:msg_typei9223372036854775807ee"
+    ]
+    for header in unknown {
+        let bytes = ext_bytes(9, header)
+        assert parse_metadata_payload(bytes, 9, 0)?.message is .Unknown
+        assert parse_metadata_payload(bytes, 9, 1)?.message is .Unknown
+        assert (try parse_metadata_payload(bytes, 8, 1)).is_err()
+    }
+    let bytes = ext_bytes(9, "d8:msg_typei3ee")
+    bytes.push_bytes(Vec.filled<u8>(METADATA_BLOCK, 255))
+    assert parse_metadata_payload(bytes, 9, 1)?.message is .Unknown
+    bytes.push(0)
+    assert (try parse_metadata_payload(bytes, 9, 1)).is_err()
+    assert (try parse_metadata_payload(ext_bytes(9, "d8:msg_typei3e8:msg_typei1ee"), 9, 1)).is_err()
+    assert (try parse_metadata_payload(ext_bytes(9, "d8:msg_type1:3e"), 9, 1)).is_err()
+    assert (try metadata_payload(9, 1, 0, .Unknown)).is_err()
+}
+
+test "out of range requests are echoable only as rejects" {
+    let bytes = ext_bytes(8, "d8:msg_typei0e5:piecei9223372036854775807ee")
+    let packet = parse_metadata_payload(bytes, 8, 1)?
+    assert packet.message is .Request && packet.piece == std.i64.MAX.to_u64()
+    assert (try metadata_payload(6, 1, packet.piece, .Request)).is_err()
+    assert (try metadata_payload(6, 1, packet.piece, .Data([0]))).is_err()
+    let reply = metadata_payload(6, 1, packet.piece, .Reject)?
+    assert std.bytes.eq(reply, ext_bytes(6, "d8:msg_typei2e5:piecei9223372036854775807ee"))
+    assert parse_metadata_payload(reply, 6, 1)?.message is .Reject
+}
+
+test "metadata requests and outgoing rejects do not need a negotiated size" {
+    let request = ext_bytes(3, "d8:msg_typei0e5:piecei7ee")
+    let packet = parse_metadata_payload(request, 3, 0)?
+    assert packet.message is .Request && packet.piece == 7
+    let response = metadata_payload(91, 0, packet.piece, .Reject)?
+    assert std.bytes.eq(response, ext_bytes(91, "d8:msg_typei2e5:piecei7ee"))
+    assert (try metadata_payload(91, 0, 0, .Request)).is_err()
+    assert (try metadata_payload(91, 0, 0, .Data([0]))).is_err()
+    assert (try parse_metadata_payload(ext_bytes(3, "d8:msg_typei1e5:piecei0e10:total_sizei1eex"), 3, 0)).is_err()
+    assert (try parse_metadata_payload(ext_bytes(3, "d8:msg_typei0e5:piecei7eex"), 3, 0)).is_err()
+}
+
+test "extension handshake advertises metadata and PEX in canonical order" {
+    let h = ExtensionHandshake {
+        ut_metadata: .Some(3), ut_pex: .Some(255), metadata_size: .Some(77),
+        listen_port: .Some(6881), reqq: .Some(32), upload_only: .Some(true)
+    }
+    let bytes = extension_handshake(h)?
+    assert std.bytes.eq(bytes, ext_bytes(0, "d1:md11:ut_metadatai3e6:ut_pexi255ee13:metadata_sizei77e1:pi6881e4:reqqi32e11:upload_onlyi1ee"))
+    assert (try parse(bytes.view_of()[1..bytes.len()])).is_ok()
+    assert parse_extension_handshake(bytes)? == h
+    let zero = ExtensionHandshake { ut_metadata: .Some(0), ut_pex: .Some(0), listen_port: .Some(0), upload_only: .Some(false) }
+    assert parse_extension_handshake(extension_handshake(zero)?)? == zero
+}
+
+test "extension deltas merge atomically and allow ID swaps and explicit disable" {
+    let h = ExtensionHandshake { ut_metadata: .Some(3), ut_pex: .Some(7), listen_port: .Some(65535), upload_only: .Some(true) }
+    let saved = h
+    assert (try h.apply(ExtensionHandshake { ut_pex: .Some(3) })).is_err()
+    assert h == saved
+    h.apply(parse_extension_handshake(ext_bytes(0, "d1:md6:ut_pexi3e11:ut_metadatai7eee"))?)?
+    assert h.ut_metadata == .Some(7) && h.ut_pex == .Some(3)
+    assert h.listen_port == .Some(65535) && h.upload_only == .Some(true)
+    h.apply(parse_extension_handshake(ext_bytes(0, "d11:upload_onlyi0e1:pi0e1:md6:ut_pexi0eee"))?)?
+    assert h.ut_metadata == .Some(7) && h.ut_pex == .Some(0)
+    assert h.listen_port == .Some(0) && h.upload_only == .Some(false)
+    h.apply(ExtensionHandshake { ut_pex: .Some(32) })?
+    assert h.ut_pex == .Some(32)
+}
+
+test "extension mapping collisions fail while unknown fields and unusable hints are ignored" {
+    let conflict = ExtensionHandshake { ut_metadata: .Some(7), ut_pex: .Some(7) }
+    assert (try extension_handshake(conflict)).is_err()
+    let bad: Vec<str> = [
+        "d1:md6:ut_pexi7e11:ut_metadatai7eee", "d1:md6:ut_pexi7e1:xi7eee",
+        "d1:md6:ut_pexi7e6:ut_pexi8eee", "d1:md6:ut_pexi256eee"
+    ]
+    for header in bad { assert (try parse_extension_handshake(ext_bytes(0, header))).is_err() }
+    let h = parse_extension_handshake(ext_bytes(0, "d1:pi65536e11:upload_onlyi2e1:xld1:ai1eee1:md3:fooi1e6:ut_pexi10eee"))?
+    assert h == ExtensionHandshake { ut_pex: .Some(10) }
+    let odd = parse_extension_handshake(ext_bytes(0, "d1:p3:bad11:upload_onlyi-1ee"))?
+    assert odd == ExtensionHandshake {}
+}

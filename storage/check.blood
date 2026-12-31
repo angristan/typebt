@@ -17,16 +17,59 @@ pub struct Check {
     priv bits: Vec<u8>
     priv cursor: u64 = 0
     priv scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv hash: torrent.PieceDigest = torrent.PieceDigest.new()
+    priv hashed: u64 = 0
+    priv confirmed: u64 = 0
+}
+
+// Charge per path as well as per component. One deeply nested path can
+// consume a whole batch; a syscall itself has no latency guarantee.
+priv const FILE_BATCH: u64 = 16
+priv const COMPONENT_BATCH: u64 = 128
+
+priv fn file_cost(m: torrent.Meta, i: u64) -> u64 {
+    if m.files[i].padding { return 1 }
+    let cost: u64 = if m.multi { 2 } else { 1 }
+    let path = m.files[i].path
+    for j in 0..path.len() {
+        if path.byte(j) == '/' { cost += 1 }
+    }
+    cost
+}
+
+priv fn batch_end(m: torrent.Meta, first: u64, limit: u64) -> u64 {
+    let end = first
+    let cost: u64 = 0
+    while end < m.files.len() && end - first < limit && cost < COMPONENT_BATCH {
+        cost += file_cost(m, end)
+        end += 1
+    }
+    end
+}
+
+/// Start without opening files. Pass the same inspected metadata to every
+/// advance, and discard this state on cancellation or failure.
+pub fn Check.begin(m: torrent.Meta) -> Check {
+    let count = m.piece_count()
+    Check {
+        report: Report { unchecked: count },
+        stamps: Vec.with_capacity(m.files.len()),
+        bits: Vec.filled((count + 7) / 8, 0)
+    }
+}
+
+priv fn collect_batch(mut c: Check, m: torrent.Meta, dir: std.os.DirFd)
+    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let first = c.stamps.len()
+    let end = batch_end(m, first, FILE_BATCH)
+    for i in first..end { c.stamps.push(file_stamp(m, dir, i)?) }
 }
 
 pub fn Check.start(m: torrent.Meta, dir: std.os.DirFd) -> Check
     needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
-    let count = m.piece_count()
-    Check {
-        report: Report { unchecked: count },
-        stamps: snapshot(m, dir)?,
-        bits: Vec.filled((count + 7) / 8, 0)
-    }
+    let c = Check.begin(m)
+    while c.stamps.len() < m.files.len() { collect_batch(mut c, m, dir)? }
+    move c
 }
 
 priv fn has_piece(bits: [u8], i: u64) -> bool {
@@ -37,21 +80,47 @@ priv fn mark(mut bits: Vec<u8>, i: u64) {
     bits[i / 8] = bits[i / 8] | (128 >> (i % 8)).to_u8()
 }
 
+/// Hash results only. Incremental callers must also wait for advance to return true.
 pub fn Check.complete(c: Check) -> bool {
     c.report.unchecked == 0 && c.report.failed == 0
 }
 
-/// Advance by one whole piece. No prefix of an interrupted hash is ever marked.
-pub fn Check.step(mut c: Check, m: torrent.Meta, dir: std.os.DirFd)
+priv fn span_budget(m: torrent.Meta, pos: u64, remaining: u64, files: u64) -> u64 fails { std.sys.IoError } {
+    let limit = std.num.min(CHUNK, remaining)
+    let length: u64 = 0
+    let cost: u64 = 0
+    for _ in 0..files {
+        let .Some(span) = m.span(pos + length, limit - length) else {
+            fail std.sys.io(.Invalid, "verification range")
+        }
+        length += span.length
+        cost += file_cost(m, span.file)
+        if length == limit || cost >= COMPONENT_BATCH { break }
+    }
+    length
+}
+
+// Bound both bytes and spans: a single 256 KiB range could otherwise open
+// every file in a torrent. Retain the piece digest state but no descriptor.
+priv fn hash_batch(mut c: Check, m: torrent.Meta, dir: std.os.DirFd)
     needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
     if c.report.unchecked == 0 { return }
+    if c.stamps.len() != m.files.len() { fail std.sys.io(.Invalid, "missing snapshot") }
     while c.cursor < m.piece_count() && has_piece(c.bits, c.cursor) { c.cursor += 1 }
     let i = c.cursor
     if i >= m.piece_count() { fail std.sys.io(.Invalid, "verification cursor") }
-    let good = verify_piece(m, dir, i, c.stamps, mut c.scratch)?
     let size = m.piece_size(i)
+    let pos = i * m.piece_length + c.hashed
+    let length = span_budget(m, pos, size - c.hashed, FILE_BATCH)?
+    c.scratch.clear()
+    append_range(m, dir, pos, length, c.stamps, mut c.scratch)?
+    c.hash.update(m, i, c.scratch)
+    c.hashed += length
+    c.report.bytes_read += length
+    if c.hashed != size { return }
+    let good = c.hash.finish(m, i)
+    c.hashed = 0
     c.report.unchecked -= 1
-    c.report.bytes_read += size
     c.cursor += 1
     if good {
         mark(mut c.bits, i)
@@ -63,14 +132,47 @@ pub fn Check.step(mut c: Check, m: torrent.Meta, dir: std.os.DirFd)
     }
 }
 
-pub fn Check.confirm(c: Check, m: torrent.Meta, dir: std.os.DirFd)
+/// Synchronous checkpoint callers advance by one complete piece.
+pub fn Check.step(mut c: Check, m: torrent.Meta, dir: std.os.DirFd)
     needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
-    let now = snapshot(m, dir)?
-    for i in 0..now.len() {
-        if now[i] != c.stamps[i] {
+    let before = c.report.unchecked
+    while before != 0 && c.report.unchecked == before { hash_batch(mut c, m, dir)? }
+}
+
+priv fn confirm_range(c: Check, m: torrent.Meta, dir: std.os.DirFd, first: u64, end: u64)
+    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    if c.stamps.len() != m.files.len() { fail std.sys.io(.Invalid, "missing snapshot") }
+    for i in first..end {
+        if file_stamp(m, dir, i)? != c.stamps[i] {
             fail std.sys.io(.Invalid, "${m.relative_path(i)} changed during verification")
         }
     }
+}
+
+pub fn Check.confirm(c: Check, m: torrent.Meta, dir: std.os.DirFd)
+    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    confirm_range(c, m, dir, 0, m.files.len())?
+}
+
+priv fn confirm_batch(mut c: Check, m: torrent.Meta, dir: std.os.DirFd) -> bool
+    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let end = batch_end(m, c.confirmed, FILE_BATCH)
+    confirm_range(c, m, dir, c.confirmed, end)?
+    c.confirmed = end
+    end == m.files.len()
+}
+
+/// Only true includes the final stamp checks; unchecked == 0 alone is not
+/// sufficient. Inspect report.failed before advertising any verified payload.
+pub fn Check.advance(mut c: Check, m: torrent.Meta, dir: std.os.DirFd) -> bool
+    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    if c.stamps.len() < m.files.len() {
+        collect_batch(mut c, m, dir)?
+        if c.stamps.len() < m.files.len() { return false }
+    }
+    hash_batch(mut c, m, dir)?
+    if c.report.unchecked != 0 { return false }
+    confirm_batch(mut c, m, dir)?
 }
 
 @derive(Copy, Eq)
@@ -90,12 +192,14 @@ priv fn check_all(mut c: Check, m: torrent.Meta, dir: std.os.DirFd, options: Opt
         save(c, m, path)?
     }
     let since_save: u64 = 0
+    let saved_bytes = c.report.bytes_read
     while c.report.unchecked > 0 && c.report.verified + c.report.failed < options.limit {
         c.step(m, dir)?
         since_save += 1
-        if !path.is_empty() && (since_save >= 256 || since_save * m.piece_length >= 64 * 1024 * 1024) {
+        if !path.is_empty() && (since_save >= 256 || c.report.bytes_read - saved_bytes >= 64 * 1024 * 1024) {
             save(c, m, path)?
             since_save = 0
+            saved_bytes = c.report.bytes_read
         }
     }
     c.confirm(m, dir)?
