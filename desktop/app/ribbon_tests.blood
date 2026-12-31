@@ -673,3 +673,89 @@ test "the file inspector distinguishes unavailable checkpoint observations from 
     assert decode(json.replace(r#","reused_bytes":100"#, "")).is_none()
     assert decode(json.replace(r#""reused_bytes":100"#, r#""reused_bytes":0"#)).is_none()
 }
+
+test "magnet imports require an explicit peer and retain only exact topics" {
+    let s = fixture()
+    update(mut s, .Open(.AddForm))
+    update(mut s, .Mode(false))
+    update(mut s, .Root("/files"))
+    update(mut s, .Metadata("magnet:?tr=untrusted"))
+    assert submit_import(mut s) is .Some(.Metadata)
+    let link = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+    update(mut s, .Metadata("$link&dn=untrusted&tr=ignored&ws=ignored"))
+    update(mut s, .Announce)
+    update(mut s, .WebSeed)
+    assert !s.announce && !s.web_seed && !s.pex && s.dht.is_empty()
+    for bad in ["", " ", "localhost:1", "127.0.0.1:01", "[::1]:0", "127.0.0.2:1"] {
+        update(mut s, .Connect(bad.clone()))
+        assert submit_import(mut s) is .Some(.Peer) && s.queued.is_none()
+    }
+    update(mut s, .Connect("[::1]:6881"))
+    update(mut s, .Pex)
+    update(mut s, .Dht("[::1]:6882"))
+    update(mut s, .Submit)
+    update(mut s, .Metadata("/files/another.torrent"))
+    let requests = std.sync.Channel.new<Request>(1)
+    defer requests.release()
+    let sink = requests.sink()
+    defer sink.release()
+    let replies = std.sync.Channel.new<Reply>(1)
+    defer replies.release()
+    assert pump(mut s, sink, replies, 9)
+    let assert .Ok(req) = requests.try_recv()
+    assert s.writing && s.notice.is_empty()
+    let assert .Ok(add) = try std.json.decode<Add>(req.body)
+    assert add.metadata == link && add.connect == "[::1]:6881" && !add.announce && !add.web_seed
+    assert add.pex && add.dht == "[::1]:6882" && add.mode == "download"
+    update(mut s, .Submit)
+    assert !pump(mut s, sink, replies, 10) && requests.try_recv().is_err()
+    update(mut s, .Cancel)
+    receive(mut s, .Failed("unexpected echo: $link"), 10)
+    assert s.panel is .AddForm && !s.notice.contains(link) && s.notice.contains("before retrying")
+    assert s.metadata.contains("untrusted") && s.queued.is_none() && !writable(s)
+    let snap = s.data.clone()
+    accept(mut s, move snap, 11)
+    assert writable(s) && s.queued.is_none()
+    update(mut s, .Submit)
+    assert s.queued.is_some()
+    update(mut s, .Cancel)
+    assert s.metadata.is_empty() && s.connect.is_empty() && s.queued.is_none()
+    for failure in ["The data path conflicts with daemon state.", "Session metadata budget reached.",
+        "Cannot save metadata.", "Could not confirm the session write.", "Cannot clear earlier verification state."] {
+        assert magnet_error(failure) == failure
+    }
+    assert magnet_error("Cannot save metadata. $link").contains("unconfirmed")
+    assert magnet_topics("$link&tr=ignored&%78t=urn%3Abtmh%3A1220abcd") == "$link&xt=urn%3Abtmh%3A1220abcd"
+}
+
+test "magnet form hides file-only discovery and keeps the submit row visible" {
+    let s = fixture()
+    update(mut s, .Open(.AddForm))
+    update(mut s, .Mode(false))
+    update(mut s, .Metadata("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"))
+    let scene = ui.Scene.open<Msg>(256, 960.0, 640.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let form = ui.key("root").child("main").child("inspector")
+    let options = form.child("options")
+    assert scene.rect_of(options.child("announce")).is_none()
+    assert scene.rect_of(options.child("web")).is_none()
+    assert scene.rect_of(options.child("pex")).is_some()
+    let assert .Some(submit) = scene.rect_of(form.child("submit").child("submit"))
+    assert submit.y + submit.h <= 640.0 && submit.x + submit.w <= 960.0
+    update(mut s, .Metadata("/data/new.torrent"))
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert scene.rect_of(options.child("announce")).is_some()
+    assert scene.rect_of(options.child("web")).is_some()
+}
+
+test "the complete encoded import body is bounded before dispatch" {
+    let s = fixture()
+    update(mut s, .Open(.AddForm))
+    update(mut s, .Metadata("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"))
+    update(mut s, .Connect("127.0.0.1:42"))
+    update(mut s, .Root("/${std.text.repeat("ø", 16400)}"))
+    assert submit_import(mut s) is .Some(.Root)
+    assert s.queued.is_none() && s.notice.contains("32 KiB")
+}

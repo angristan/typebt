@@ -37,8 +37,12 @@ function fixture(root){
   const metadata=`${root}/survey.torrent`;
   contents.set(metadata,encode({info}));
   for(const [path,bytes] of contents)fs.writeFileSync(path,bytes);
-  return {metadata,verify(){
-    for(const [path,bytes] of contents)assert.ok(fs.readFileSync(path).equals(bytes),'source changed');
+  const magnet='magnet:?xt=urn:btih:'+createHash('sha1').update(encode(info)).digest('hex');
+  return {metadata,magnet,verify(copy){
+    for(const [path,bytes] of contents){
+      if(copy&&path===metadata)continue;
+      assert.ok(fs.readFileSync(copy?copy+path.slice(root.length):path).equals(bytes),'payload changed');
+    }
   }};
 }
 async function start(root,hooks){
@@ -57,7 +61,7 @@ async function start(root,hooks){
     let origin;
     for await(const line of lines){
       if(/^control http:\/\/127\.0\.0\.1:\d+$/.test(line))origin=line.slice(8);
-      if(origin&&/^listening 127\.0\.0\.1:\d+$/.test(line))return origin;
+      if(origin&&/^listening 127\.0\.0\.1:\d+$/.test(line))return {origin,peer:line.slice(10)};
     }
     throw Error('Local daemon did not become ready');
   }finally{clearTimeout(timer)}
@@ -74,7 +78,7 @@ test('real daemon: operator lifecycle, file pagination, viewer and preserved sou
     }
   });
   const source=fixture(root);
-  const origin=await start(root,hooks);
+  const {origin}=await start(root,hooks);
   const browser=await chromium.launch();
   hooks.push(()=>browser.close());
   const page=await browser.newPage({viewport:{width:1280,height:800},colorScheme:'light'});
@@ -240,4 +244,91 @@ test('real daemon: operator lifecycle, file pagination, viewer and preserved sou
   assert.deepEqual(posts,['transfers','pause','resume','recheck','remove','transfers']);
   assert.equal(issues,0);
   source.verify();
+});
+
+test('real daemon: cancel a pending magnet, then verify a fresh download',async t=>{
+  const root=fs.realpathSync(fs.mkdtempSync('/tmp/typebt-magnet-'));
+  const original=`${root}/original`,copy=`${root}/copy`;
+  for(const path of [original,copy])fs.mkdirSync(path);
+  const hooks=[];
+  t.after(async()=>{
+    try{for(const stop of hooks.reverse())await stop()}
+    finally{fs.rmSync(root,{recursive:true,force:true})}
+  });
+  const source=fixture(original);
+  const seed=await start(original,hooks);
+  const receiver=await start(copy,hooks);
+  const auth=dir=>({Authorization:`Bearer ${fs.readFileSync(`${dir}/state/token`,'utf8').trim()}`});
+  const added=await fetch(`${seed.origin}/v1/transfers`,{
+    method:'POST',headers:{...auth(original),'Content-Type':'application/json'},
+    body:JSON.stringify({metadata:source.metadata,root:original,mode:'seed'})
+  });
+  assert.equal(added.status,200);
+  const browser=await chromium.launch();
+  hooks.push(()=>browser.close());
+  const page=await browser.newPage({viewport:{width:1080,height:800}});
+  const $=selector=>page.locator(selector);
+  page.setDefaultTimeout(7500);
+  let issues=0,writes=0;
+  page.on('pageerror',()=>issues++);
+  page.on('request',req=>{
+    const url=new URL(req.url());
+    if(url.origin!==receiver.origin||url.search||url.hash)issues++;
+    if(req.method()==='POST')writes++;
+  });
+  await page.goto(receiver.origin);
+  try{
+    await $('#auth input').fill(fs.readFileSync(`${copy}/state/token`,'utf8').trim());
+    await $('#auth .primary').click();
+    await $('#add:enabled').waitFor();
+  }catch{throw Error('Local credential entry failed')}
+  async function submit(peer){
+    await $('#add:enabled').click();
+    await $('[name=metadata]').fill(source.magnet);
+    await $('[name=root]').fill(copy);
+    await $('[name=mode]').selectOption('download');
+    await $('[name=connect]').fill(peer);
+    await $('#import .primary').click();
+  }
+  const silent=require('node:net').createServer();
+  const sockets=new Set();
+  const hello=new Promise(resolve=>silent.on('connection',socket=>{
+    sockets.add(socket);
+    socket.on('error',()=>{});
+    socket.on('close',()=>sockets.delete(socket));
+    socket.once('data',()=>resolve(socket));
+  }));
+  await new Promise((resolve,reject)=>silent.once('error',reject).listen(0,'127.0.0.1',resolve));
+  try{
+    await submit(`127.0.0.1:${silent.address().port}`);
+    await $('#import .primary:disabled').waitFor();
+    assert.equal(await $('#import .primary').innerText(),'Resolving…');
+    assert.ok(await $('[name=metadata]').isDisabled());
+    await page.getByText(/Fetching and verifying metadata/).waitFor();
+    const peer=await Promise.race([hello,require('node:timers/promises').setTimeout(2000,null,{ref:false})]);
+    assert.ok(peer,'no magnet handshake');
+    const closed=new Promise(resolve=>peer.once('close',()=>resolve(true)));
+    await page.keyboard.press('Escape');
+    await $('#dialog').waitFor({state:'hidden'});
+    assert.ok(await Promise.race([closed,require('node:timers/promises').setTimeout(1400,false,{ref:false})]),
+      'cancelling the POST did not promptly close the metadata peer');
+    await $('#notice').filter({hasText:'Stopped waiting'}).waitFor();
+    await $('#notice button').click();
+    await page.getByText('No transfers yet').waitFor();
+    assert.equal(fs.existsSync(`${copy}/state/session.json`),false);
+  }finally{
+    for(const socket of sockets)socket.destroy();
+    await new Promise(resolve=>silent.close(resolve));
+  }
+  const snapshot=await fetch(`${seed.origin}/v1/snapshot`,{headers:auth(original)});
+  assert.equal((await snapshot.json()).transfers[0].state,'seeding');
+  await submit(seed.peer);
+  await $('#notice').filter({hasText:'Torrent added'}).waitFor();
+  await $('#rows .status.seed').waitFor();
+  assert.equal(writes,2);
+  assert.equal(issues,0);
+  assert.ok(!fs.readFileSync(`${copy}/state/session.json`,'utf8').includes('magnet:'));
+  assert.ok(!await page.evaluate(()=>JSON.stringify(sessionStorage).includes('magnet:')));
+  source.verify();
+  source.verify(copy);
 });

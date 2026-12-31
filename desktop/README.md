@@ -23,17 +23,28 @@ Use the sidebar to switch themes for this session. The inspector
 shows the daemon's reason, peer and tracker details, and files in pages of
 128. Activity keeps up to 60 seconds of observations for the selection.
 Blank time before the first sample means there is no history. **Add torrent**
-takes absolute metadata and data paths inside the daemon's allowed root.
-Press **Ctrl/Cmd+Enter** to submit or **Escape** to cancel.
+takes an absolute torrent path or a magnet link. Use an absolute data
+directory. Both paths must be under the daemon's allowed root.
+Press **Ctrl/Cmd+Enter** to submit. **Escape** cancels the form before dispatch.
+
+For a public magnet link, enter the peer that serves its metadata in
+**Local peer**. The daemon fetches metadata over TCP for up to 12 seconds
+and uses its configured transport for the payload. The client sends only
+BTIH and BTMH identities from the link. Trackers and web seeds are off.
+If you enable peer exchange or enter a DHT node, the daemon waits until
+it verifies the metadata before using either. Closing the window cancels
+a pending lookup. A transfer already saved by the daemon stays in the
+session, so check the list before retrying an unconfirmed import.
 
 All discovery options start off. For public torrents, you can enter one
 local peer and one DHT bootstrap address. Each accepts `127.0.0.1:PORT` or
-`[::1]:PORT` (1–65535). The DHT node must match the daemon’s listening address family. In download mode,
+`[::1]:PORT` (1–65535). The DHT node and any µTP peer must match the address family of the
+daemon’s listener. In download mode,
 **HTTP seeds from torrent** permits loopback HTTP mirrors listed in the
-metadata. Changing the torrent file resets discovery options. Switching
+metadata. Changing the file or link resets discovery options. Switching
 to seed mode clears the HTTP option.
 
-For private torrents, enable trackers only and leave both addresses blank.
+For private torrents, use a torrent file, enable trackers only and leave both addresses blank.
 The daemon checks the metadata when it receives the import. **Discovery**
 shows tracker, peer exchange, DHT and web seed status for public transfers.
 **Remove** keeps the payload. Cancel withdraws a queued request until the client dispatches it.
@@ -46,7 +57,7 @@ the daemon has no measurement or omitted the field.
 
 ## Reproduce the offline Linux check
 
-Build the release daemon first (`scripts/check` from the repository root).
+Build the release daemon and CLI first (`scripts/offline` from the repository root).
 For x86-64 NixOS with the `dogrun` launcher, set three paths to existing,
 trusted inputs before invoking `desktop/tests/offline`:
 
@@ -93,8 +104,10 @@ the seed through a local HTTP tracker. A third download uses only HTTP byte
 ranges from a generated loopback mirror. A fourth discovers its peer through
 a local UDP DHT node. The harness pauses the lookup, sends a late reply and
 checks for 2.2 seconds that no UDP announce or TCP connection follows.
-After resume it checks the announce, counters and published bytes. All four
-downloads are compared byte for byte. Use a daemon with web seed and DHT support.
+After resume it checks the announce, counters and published bytes. A fifth
+download uses a magnet link and a live CLI seed. The test compares all five
+payloads byte for byte. Keep the matching CLI alongside the daemon, e.g.
+`build/typebt-magnet` alongside `build/typebtd-magnet`.
 
 The Python harness starts a fresh daemon, generates torrents and payloads,
 checks viewer write denial and removal safety, and connects a local peer
@@ -112,13 +125,13 @@ With `--review`, these 2640×1680 PNGs remain under `desktop/.tools/review/`:
 - `viewer.png`: read-only activity after the peer disconnects.
 
 For a daemon with µTP support, add `--utp-peers` to the offline command.
-For example, `desktop/tests/offline --review --utp-peers --daemon /workspace/build/typebtd-dht`
+For example, `desktop/tests/offline --review --utp-peers --daemon /workspace/build/typebtd-magnet`
 uses the specified binary inside Dogrun. A TCP reader and a second µTP
 seed connect to the same transfer. The harness saves `peers.png` at
 1320×840 and `compact-peers.png` at 960×640, both at 2× scale.
 
-The compact renders (960×640 at 2×) include the download form (`add.png`)
-and a fixed long private-torrent warning (`add-error.png`). The native action
+The compact renders (960×640 at 2×) include the download form (`add.png`),
+a simulated metadata lookup (`magnet.png`) and a fixed long private-torrent warning (`add-error.png`). The native action
 test also checks a real private import rejection. With native actions enabled,
 `dht.png` and `trackers.png` show Discovery for the DHT and web seed downloads.
 The test waits for live observations or the requested file page. Rates,

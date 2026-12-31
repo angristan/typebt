@@ -1,6 +1,8 @@
 namespace ribbon
 
 priv fn add_form(s: State, mut v: ui.View<Msg>) {
+    let magnet = is_magnet(s)
+    let peer = if magnet { "Local peer (required for magnets)" } else { "Local peer (optional)" }
     v.row("mode", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
         label(mut v, "Add torrent", 20.0, s.colors.ink, true)
         v.rect("space", ui.Box {})
@@ -9,9 +11,9 @@ priv fn add_form(s: State, mut v: ui.View<Msg>) {
     }
     v.row("paths", ui.Box { gap: 16.0 }) { mut v =>
         v.col("torrent", ui.Box { gap: 6.0 }) { mut v =>
-            label(mut v, "Torrent file", 13.0, s.colors.muted)
+            label(mut v, "Torrent file or magnet link", 13.0, s.colors.muted)
             field(s, mut v, "metadata", "/path/to/file.torrent", s.metadata, .Fill, { move p => Msg.Metadata(move p) })
-            v.describe_label("Torrent file")
+            v.describe_label("Torrent file or magnet link")
         }
         v.col("destination", ui.Box { gap: 6.0 }) { mut v =>
             label(mut v, "Data root", 13.0, s.colors.muted)
@@ -21,9 +23,9 @@ priv fn add_form(s: State, mut v: ui.View<Msg>) {
     }
     v.row("discovery", ui.Box { gap: 16.0, align: .End }) { mut v =>
         v.col("manual", ui.Box { gap: 6.0 }) { mut v =>
-            label(mut v, "Local peer (optional)", 13.0, s.colors.muted)
+            label(mut v, peer, 13.0, s.colors.muted)
             field(s, mut v, "peer", "127.0.0.1:PORT or [::1]:PORT", s.connect, .Fill, { move p => Msg.Connect(move p) })
-            v.describe_label("Local peer (optional)")
+            v.describe_label(peer)
         }
         v.col("bootstrap", ui.Box { gap: 6.0 }) { mut v =>
             label(mut v, "DHT bootstrap (optional)", 13.0, s.colors.muted)
@@ -33,13 +35,19 @@ priv fn add_form(s: State, mut v: ui.View<Msg>) {
     }
     v.row("options", ui.Box { gap: 8.0, align: .Center }) { mut v =>
         label(mut v, "Loopback only", 13.0, s.colors.muted)
-        discovery_toggle(s, mut v, "announce", "Trackers", s.announce, .Announce)
+        if !magnet { discovery_toggle(s, mut v, "announce", "Trackers", s.announce, .Announce) }
         discovery_toggle(s, mut v, "pex", "Peer exchange", s.pex, .Pex)
-        if !s.seed { discovery_toggle(s, mut v, "web", "HTTP seeds from torrent", s.web_seed, .WebSeed) }
+        if magnet { label(mut v, "DHT and peer exchange start after verification.", 13.0, s.colors.muted) }
+        else if !s.seed { discovery_toggle(s, mut v, "web", "HTTP seeds from torrent", s.web_seed, .WebSeed) }
     }
-    label(mut v, "Private torrents: turn on trackers only. Leave both addresses blank.", 13.0, s.colors.muted)
+    let policy = if magnet { "Public torrents only. Tracker hints and web seeds are ignored." }
+        else { "Private torrents: turn on trackers only. Leave both addresses blank." }
+    label(mut v, policy, 13.0, s.colors.muted)
     v.row("submit", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-        cell(mut v, "hint", "Use absolute paths under the allowed root.", 0.0, s.colors.muted)
+        let hint = if magnet && s.writing { "Fetching and verifying metadata over TCP… Up to 12 seconds." }
+            else if magnet { "TCP for metadata. Daemon settings for data." }
+            else { "Use absolute paths under the allowed root." }
+        cell(mut v, "hint", hint, 0.0, if magnet && s.writing { s.colors.down } else { s.colors.muted })
         if !s.writing { button(s, mut v, "cancel", "Cancel", .Cancel) }
         if writable(s) { button(s, mut v, "submit", if s.seed { "Add seed" } else { "Start download" }, .Submit, true) }
     }

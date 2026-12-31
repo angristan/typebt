@@ -196,7 +196,7 @@ def render(client, lab, directory, name, count=10):
     with png.open("rb") as stream:
         check(stream.read(8) == b"\x89PNG\r\n\x1a\n", "invalid PNG")
         stream.seek(16)
-        size = (1920, 1280) if name in ("compact-peers", "trackers", "add", "add-error") else (2640, 1680)
+        size = (1920, 1280) if name in ("compact-peers", "trackers", "add", "add-error", "magnet") else (2640, 1680)
         check(struct.unpack("!II", stream.read(8)) == size, "unexpected viewport")
     print(name + ": " + summary)
 
@@ -280,6 +280,32 @@ def dht_download(node, lab, digest):
           f"timeouts={row.get('dht_timeouts', 'unreported')}; paused UDP/TCP quiet for 2.2 s")
 
 
+@contextmanager
+def magnet_seed(binary, source):
+    name = "Magnet.bin"
+    digest = source.add(name, 4, stage_only=True)
+    args = [binary, "seed", source.data / (name + ".torrent"), source.data]
+    with subprocess.Popen(args, stdout=subprocess.PIPE, bufsize=0) as process:
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                deadline = time.monotonic() + 5
+                while selector.select(max(0, deadline - time.monotonic())):
+                    line = process.stdout.readline()
+                    check(line, "magnet seed exited before listening")
+                    match = re.fullmatch(rb"listening (127\.0\.0\.1:\d+)", line.strip())
+                    if match:
+                        yield digest, match[1].decode()
+                        return
+                raise TimeoutError("magnet seed startup timed out")
+        finally:
+            process.terminate()
+            try:
+                process.wait(5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+
+
 def discovery(binary, lab, directory, client):
     # Independent sources: manual peer, tracker, HTTP mirror and UDP DHT.
     source = directory / "source"
@@ -340,8 +366,18 @@ def discovery(binary, lab, directory, client):
             try:
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as node:
                     node.bind(("127.0.0.1", 0))
-                    native_actions(lab, directory, port, node.getsockname()[1])
-                    dht_download(node, lab, digest)
+                    cli = binary.with_name(binary.name.replace("typebtd", "typebt", 1))
+                    with magnet_seed(cli, seed) as (magnet, address):
+                        native_actions(lab, directory, port, node.getsockname()[1], magnet, address)
+                        dht_download(node, lab, digest)
+                        rows = lab.wait(lambda rows: any(r["id"] == magnet and r["state"] == "seeding"
+                                                         for r in rows))
+                        row = next(r for r in rows if r["id"] == magnet)
+                        check(row["pex"] and not row.get("dht") and not row.get("web_seed") and not row["tracker_count"]
+                              and row["verified_bytes"] == row["downloaded"] == 4 * BLOCK
+                              and (lab.data / "Magnet.bin").read_bytes() == DATA * 4, "magnet import mismatch")
+                        lab.request(f"transfers/{magnet}/remove", post=True)
+                        print("Desktop magnet: public metadata and 64 KiB from a real TCP seed verified")
                 rows = lab.wait(lambda rows: len(rows) == 4 and all(r["state"] == "seeding" for r in rows))
                 check({r["id"] for r in rows} == {manual, tracked, web, digest}, "unexpected download hashes")
                 for row in rows:
@@ -366,7 +402,7 @@ def discovery(binary, lab, directory, client):
                 thread.join()
 
 
-def native_actions(lab, directory, port, node_port):
+def native_actions(lab, directory, port, node_port, magnet, address):
     # Compile a test-only entry alongside the real reducer and HTTP transport.
     (directory / "state-alias").symlink_to(lab.state, target_is_directory=True)
     lab.add("Operator controls.bin", 2, stage_only=True)
@@ -384,6 +420,7 @@ def native_actions(lab, directory, port, node_port):
         ["blood", "--frozen", "test", "--engine", "native", "-k", "disposable Unix daemon"],
         cwd=workspace, check=True, timeout=90,
         env={**os.environ, "TYPEBT_TEST_DIR": str(directory), "TYPEBT_TEST_PEER": f"127.0.0.1:{port}",
+             "TYPEBT_TEST_HASH": magnet, "TYPEBT_TEST_SOURCE": address,
              "TYPEBT_TEST_DHT": f"127.0.0.1:{node_port}", "BLOOD_DB": str(directory / "db")},
     )
     check((lab.data / "Operator controls.bin").read_bytes() == DATA * 2, "native removal changed payload")
@@ -455,6 +492,7 @@ def exercise(client, lab, port, directory, peer_binary):
     render(client, lab, directory, "viewer")
     render(client, lab, directory, "add")
     render(client, lab, directory, "add-error")
+    render(client, lab, directory, "magnet")
     if peer_binary:
         with reader(port, first):
             peer_review(client, lab, directory, port, peer_binary)
@@ -488,7 +526,7 @@ def main():
         if args.review:
             review = DESKTOP / ".tools/review"
             review.mkdir(exist_ok=True)
-            names = ["activity", "dark", "files", "viewer", "add", "add-error"]
+            names = ["activity", "dark", "files", "viewer", "add", "add-error", "magnet"]
             if args.native_actions:
                 names.extend(["trackers", "dht"])
             if args.utp_peers:

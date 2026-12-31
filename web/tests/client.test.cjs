@@ -237,6 +237,91 @@ test('TypeBT local lab',async t=>{
     await $('[name=mode]').selectOption('download');
     assert.ok(!await mirror.isChecked());
   });
+  await example('a magnet requires a peer and resets every file-specific source',async(p,$,api)=>{
+    const magnet='magnet:?xt=urn:btih:'+'1b'.repeat(20)+'&dn=Elevation%20survey&tr=http%3A%2F%2F127.0.0.1%3A2';
+    const meta=$('[name=metadata]'),peer=$('[name=connect]'),node=$('[name=dht]');
+    const mirror=$('[name=web_seed]'),tracker=$('[name=announce]'),pex=$('[name=pex]');
+    await $('#add').click();
+    await meta.fill('/tmp/old.torrent');
+    await $('[name=root]').fill('/tmp/receiver');
+    await $('[name=mode]').selectOption('download');
+    await mirror.check();
+    await tracker.check();
+    await pex.check();
+    await peer.fill('127.0.0.1:6888');
+    await node.fill('127.0.0.1:7444');
+    await meta.fill(magnet);
+    for(const field of [mirror,tracker]){
+      assert.ok(await field.isHidden()&&await field.isDisabled());
+      assert.equal(await field.isChecked(),false);
+    }
+    assert.equal(await pex.isChecked(),false);
+    assert.equal(await node.inputValue(),'');
+    assert.equal(await peer.inputValue(),'');
+    await $('#import .primary').click();
+    assert.ok(await peer.evaluate(el=>el.required&&el===document.activeElement));
+    assert.equal(api.writes.length,0);
+    await $('[name=mode]').selectOption('seed');
+    await $('[name=mode]').selectOption('download');
+    assert.ok(await mirror.isDisabled());
+    await meta.fill('/tmp/new.torrent');
+    assert.ok(await tracker.isEnabled()&&await mirror.isEnabled());
+    assert.ok(!await peer.evaluate(el=>el.required));
+    await meta.fill(magnet+'&dn='+'ø'.repeat(16400));
+    await peer.fill('127.0.0.1:4444');
+    await $('#import .primary').click();
+    assert.match(await $('#import [role=alert]').innerText(),/32 KiB/);
+    assert.equal(api.writes.length,0);
+    await meta.fill('  '+magnet+'  ');
+    await peer.fill('[::1]:49160');
+    await node.fill('[::1]:6881');
+    await pex.check();
+    assert.equal(await $('#dialog').evaluate(el=>el.scrollWidth-el.clientWidth),0);
+    if(process.env.REVIEW){
+      await meta.evaluate(el=>el.scrollLeft=0);
+      await $('#dialog').screenshot({path:'build/web-review/magnet-narrow.png'});
+    }
+    api.error='The peer did not supply valid public metadata for this magnet link.';
+    await $('#import .primary').click();
+    await $('#import [role=alert]').waitFor();
+    assert.ok(await peer.isEnabled()&&await meta.isEnabled());
+    assert.ok(await tracker.isDisabled()&&await mirror.isDisabled());
+    assert.equal(await peer.inputValue(),'[::1]:49160');
+    assert.equal(await pex.isChecked(),true);
+    assert.deepEqual(api.writes,[['/v1/transfers',{
+      metadata:magnet.split('&')[0],root:'/tmp/receiver',mode:'download',connect:'[::1]:49160',
+      dht:'[::1]:6881',pex:true,announce:false,web_seed:false
+    }]]);
+    api.error=null;
+    await $('#import .primary:enabled').click();
+    await $('#notice').waitFor();
+    assert.equal(api.writes.length,2);
+    assert.ok(!await p.evaluate(()=>JSON.stringify(sessionStorage).includes('magnet:')));
+    assert.equal(p.url(),origin+'/');
+  },{width:320,height:680,n:0});
+  await example('only magnet identities reach the daemon, including conflicting and encoded topics',async(p,$,api)=>{
+    const topic='xt=urn:btih:'+'ab'.repeat(20);
+    const v2='xt=urn:btmh:1220'+'cd'.repeat(32);
+    const other='xt=urn:btih:'+'ef'.repeat(20);
+    await $('#add').click();
+    await $('[name=root]').fill('/tmp/data');
+    const submit=async uri=>{
+      await $('[name=metadata]').fill(uri);
+      await $('[name=connect]').fill('127.0.0.1:4444');
+      await $('#import .primary').click();
+    };
+    for(const bad of ['tr=ignored','%78t=urn%3Abtmh%3A1220abcd&'+topic,topic+'#ignored',
+                       topic+'&xt=%zz',topic+'&a=b'.repeat(128)]){
+      await submit('magnet:?'+bad);
+      assert.match(await $('#import [role=alert]').innerText(),/BTIH or BTMH/);
+      assert.equal(api.writes.length,0);
+    }
+    const encoded=v2.replace('xt=','%78%74=').replaceAll(':','%3a');
+    await submit(`magnet:?tr=&${topic}&${encoded}&dn=ignored&%74r=${'a'.repeat(4097)}&${other}&xt=urn:other:x`);
+    await $('#notice').waitFor();
+    assert.equal(api.writes.length,1);
+    assert.equal(api.writes[0][1].metadata,`magnet:?${topic}&${v2}&${other}`);
+  });
   await example('DHT requires a specific, valid node and displays verified observations',async(p,$,api)=>{
     await $('#add').click();
     const node=$('[name=dht]');

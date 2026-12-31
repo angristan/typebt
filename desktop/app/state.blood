@@ -158,6 +158,7 @@ priv fn accept(mut s: State, move snap: Snapshot, now: u64) {
     if snap.read_only {
         s.queued = .None
         clear_discovery(mut s)
+        if is_magnet(s) { s.metadata = "" }
         if s.panel is .AddForm || s.panel is .Confirm { s.panel = .Activity }
     }
     s.data = move snap
@@ -188,33 +189,92 @@ priv fn valid_peer(value: str) -> bool {
     port != 0 && (value == "127.0.0.1:$port" || value == "[::1]:$port")
 }
 
+// Preserve every exact topic, including hybrid and conflicting identities.
+// The daemon authenticates them. Drop display names and discovery hints.
+priv fn magnet_topics(uri: str) -> str {
+    if !uri.starts_with("magnet:?") || uri.len() > 32768 || uri.contains("#") { return "" }
+    let params = uri[8..].clone().split("&")
+    if params.len() > 128 { return "" }
+    let topics: Vec<str> = []
+    for param in params {
+        let .Ok(eq) = try param.find("=") else { continue }
+        let key = ""
+        if (try std.url.decode_component(param[..eq], mut key)).is_err() { return "" }
+        if key != "xt" { continue }
+        let topic = ""
+        if (try std.url.decode_component(param[eq + 1..], mut topic)).is_err() { return "" }
+        let lower = std.text.ascii_lower_str(topic)
+        if lower.starts_with("urn:btih:") || lower.starts_with("urn:btmh:") {
+            topics.push("xt=${param[eq + 1..]}")
+        }
+    }
+    if topics.is_empty() { return "" }
+    "magnet:?${std.text.join(topics, "&")}"
+}
+
+priv fn is_magnet(s: State) -> bool { s.metadata.starts_with("magnet:") }
+
+priv fn magnet_error(message: str) -> str {
+    // Don't display arbitrary daemon text that could include the submitted URI.
+    match message {
+        "Magnet peer timed out." | "Cannot connect to the magnet peer." => "Check the TCP peer address and retry. The peer must serve public metadata."
+        "The peer did not supply valid public metadata for this magnet link." => "Could not verify public metadata. Check the link or try another peer."
+        "Use a valid magnet link with a BTIH or BTMH identity." |
+        "Two magnet links are already resolving." |
+        "Choose a different loopback peer using the selected transport." |
+        "Use a different numeric loopback DHT node in the listener's address family." |
+        "Choose seed or download and an absolute path under the allowed data root." |
+        "The data directory is unavailable." |
+        "The data path conflicts with daemon state." |
+        "Session metadata budget reached." |
+        "Cannot prepare transfer." |
+        "Cannot clear earlier verification state." |
+        "Cannot save metadata." |
+        "Could not confirm the session write." |
+        "Restart the daemon to reload the saved session." |
+        "Session is full." |
+        "This torrent is already in the session." |
+        "The destination already exists. Use seed to verify existing files." |
+        "Token rejected. Check the token file." => message.clone()
+        _ => "Magnet import unconfirmed. Check the session before retrying."
+    }
+}
+
 @derive(Copy)
 priv enum InvalidField { Metadata, Root, Peer, Dht }
 
-priv fn validate_import(s: State) -> Option<InvalidField> {
-    if !s.metadata.starts_with("/") { return .Some(.Metadata) }
+priv fn validate_import(s: State, metadata: str) -> Option<InvalidField> {
+    if !metadata.starts_with("/") && !metadata.starts_with("magnet:?") { return .Some(.Metadata) }
     if !s.root.starts_with("/") { return .Some(.Root) }
-    if !valid_peer(s.connect.trim()) { return .Some(.Peer) }
+    let peer = s.connect.trim()
+    if (is_magnet(s) && peer.is_empty()) || !valid_peer(peer) { return .Some(.Peer) }
     if !valid_peer(s.dht.trim()) { return .Some(.Dht) }
     .None
 }
 
 priv fn submit_import(mut s: State) -> Option<InvalidField> {
     if !writable(s) || !(s.panel is .AddForm) { return .None }
-    if validate_import(s) is .Some(field) {
+    let magnet = is_magnet(s)
+    let metadata = if magnet { magnet_topics(s.metadata) } else { s.metadata.clone() }
+    if validate_import(s, metadata) is .Some(field) {
         s.notice = match field {
-            .Metadata => "Torrent file: enter an absolute path under the allowed root."
+            .Metadata => "Torrent file: enter an absolute path or a magnet link with a BTIH or BTMH identity."
             .Root => "Data root: enter an absolute path under the allowed root."
-            .Peer => "Local peer: use 127.0.0.1 or [::1] with a port from 1 to 65535."
+            .Peer => if magnet { "Magnet links require a TCP peer at 127.0.0.1:PORT or [::1]:PORT (1–65535)." }
+                else { "Local peer: use 127.0.0.1 or [::1] with a port from 1 to 65535." }
             .Dht => "DHT: enter one 127.0.0.1:PORT or [::1]:PORT address (1–65535)."
         }
         return .Some(field)
     }
     let body = std.json.encode(Add {
-        web_seed: !s.seed && s.web_seed, dht: s.dht.trim().clone()
-        connect: s.connect.trim().clone(), announce: s.announce, pex: s.pex
-        metadata: s.metadata.clone(), root: s.root.clone(), mode: if s.seed { "seed" } else { "download" }
+        web_seed: !magnet && !s.seed && s.web_seed, dht: s.dht.trim().clone()
+        connect: s.connect.trim().clone(), announce: !magnet && s.announce, pex: s.pex
+        metadata: move metadata, root: s.root.clone(), mode: if s.seed { "seed" } else { "download" }
     })
+    if body.len() > 32768 {
+        s.notice = "The import exceeds 32 KiB. Shorten the paths or link."
+        return .Some(if s.root.len() >= s.metadata.len() { InvalidField.Root } else { InvalidField.Metadata })
+    }
     s.notice = ""
     s.queued = .Some(Request { path: "transfers", body: move body })
     .None
@@ -261,7 +321,10 @@ priv fn update(mut s: State, move msg: Msg) {
     if msg is .Cancel {
         if s.writing { return }
         s.queued = .None
-        if s.panel is .AddForm { clear_discovery(mut s) }
+        if s.panel is .AddForm {
+            clear_discovery(mut s)
+            if is_magnet(s) { s.metadata = "" }
+        }
     } else if (s.queued.is_some() || s.writing) && s.panel is .AddForm { return }
     match move msg {
         .Theme => s.colors = if s.colors.dark { Palette {} } else { dark_palette() }
@@ -298,9 +361,9 @@ priv fn update(mut s: State, move msg: Msg) {
         }
         .Root(path) => s.root = move path
         .Connect(value) => s.connect = move value
-        .Announce => if s.panel is .AddForm && writable(s) { s.announce = !s.announce }
+        .Announce => if s.panel is .AddForm && writable(s) && !is_magnet(s) { s.announce = !s.announce }
         .Pex => if s.panel is .AddForm && writable(s) { s.pex = !s.pex }
-        .WebSeed => if s.panel is .AddForm && writable(s) && !s.seed { s.web_seed = !s.web_seed }
+        .WebSeed => if s.panel is .AddForm && writable(s) && !s.seed && !is_magnet(s) { s.web_seed = !s.web_seed }
         .Dht(addr) => if s.panel is .AddForm && !s.data.read_only { s.dht = move addr }
         .Mode(seed) => {
             s.seed = seed

@@ -100,7 +100,7 @@ async function poll(){
   timer=setTimeout(poll,Math.max(online?0:1000,1000-(performance.now()-start)));
 }
 // Serialize writes and discard in-flight reads. Never replay a mutation on timeout.
-async function mutate(action,t,body){
+async function mutate(action,t,body,cancel){
   if(pending||!online||readOnly!==false)return;
   const owner=session;
   const form=dialog.open?dialog.querySelector('[role=alert]'):null;
@@ -109,10 +109,12 @@ async function mutate(action,t,body){
   stopReading();
   pending=true;
   controls();
-  button.textContent='Working…';
+  button.textContent=cancel?'Resolving…':'Working…';
   if(form)form.textContent='';
   try{
-    await request(t?`transfers/${t.id}/${action}`:'transfers','POST',AbortSignal.timeout(30000),body);
+    const timeout=AbortSignal.timeout(30000);
+    const signal=cancel?AbortSignal.any([cancel,timeout]):timeout;
+    await request(t?`transfers/${t.id}/${action}`:'transfers','POST',signal,body);
     if(owner!==session)return;
     if(form?.isConnected)dialog.close();
     if(!t){filter='all';$('#q').value='';port.scrollTop=0}
@@ -120,7 +122,8 @@ async function mutate(action,t,body){
     announce(t?`${result[action]} · ${t.title}`:result[action]);
   }catch(error){
     if(owner!==session||expired(error))return;
-    const message=error instanceof ApiError?error.message:'No confirmation received. Check the session before trying again.';
+    const message=cancel?.aborted?'Stopped waiting for metadata. Check the session before retrying.':
+      error instanceof ApiError?error.message:'No confirmation received. Check the session before trying again.';
     if(form?.isConnected)form.textContent=message;
     else announce(message);
   }finally{

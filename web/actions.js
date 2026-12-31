@@ -182,51 +182,116 @@ function about(){
   if(!credential()||readOnly)input.focus();
 }
 dialog.addEventListener('close',()=>{if(!dialog.open)dialog.replaceChildren()});
+// Keep every supplied identity, including duplicates. The daemon must see
+// conflicting topics and reject them. Never forward a tracker URL or name.
+function magnetTopics(uri){
+  if(!uri.startsWith('magnet:?')||uri.includes('#'))return null;
+  const fields=uri.slice(8).split('&');
+  if(fields.length>128)return null;
+  const topics=[];
+  try{
+    for(const field of fields){
+      const eq=field.indexOf('=');
+      if(eq<0||decodeURIComponent(field.slice(0,eq))!=='xt')continue;
+      const topic=decodeURIComponent(field.slice(eq+1));
+      if(!/^urn:bt(?:ih|mh):/i.test(topic))continue;
+      if(!/^urn:(?:btih:(?:[0-9a-f]{40}|[a-z2-7]{32})|btmh:1220[0-9a-f]{64})$/i.test(topic))return null;
+      topics.push('xt='+topic);
+    }
+  }catch{return null}
+  return topics.length?'magnet:?'+topics.join('&'):null;
+}
 function add(){
   showDialog('Add torrent',`<p>Use absolute paths inside the allowed root.</p>
     <form id="import" autocomplete="off">
-      <label>Torrent file<input name="metadata" required spellcheck="false"></label>
-      <label>Data root<input name="root" required spellcheck="false"></label>
+      <label>Torrent path or magnet link<input name="metadata" required spellcheck="false" autocapitalize="off"></label>
+      <label>Data root<input name="root" required spellcheck="false" autocapitalize="off"></label>
       <label>Mode<select name="mode"><option value="seed">Seed existing files</option><option value="download">Download to disk</option></select></label>
       <div class="endpoints">
-        <label>Local peer (optional)<input name="connect" placeholder="127.0.0.1:PORT" spellcheck="false"></label>
+        <label><span id="peer-label">Local peer (optional)</span><input name="connect" placeholder="127.0.0.1:PORT" spellcheck="false" aria-describedby="source-hint"></label>
         <label>DHT node (optional)<input name="dht" placeholder="127.0.0.1:PORT" spellcheck="false"></label>
       </div>
       <label class="announce"><input name="announce" type="checkbox">Announce to loopback trackers</label>
       <label class="announce"><input name="pex" type="checkbox">Exchange peers with connected clients</label>
       <label class="announce" hidden><input name="web_seed" type="checkbox" disabled>Use HTTP web seeds from this torrent</label>
-      <p class="hint">Private torrents use trackers only. Leave both addresses blank.</p>
+      <p class="hint" id="source-hint" role="status">Private torrents use trackers only. Leave both addresses blank.</p>
       <p role="alert"></p>
       <div class="modal-end"><button type="button" class="control" data-close>Cancel</button><button class="primary" data-write>Add torrent</button></div>
     </form>`);
   const form=$('#import');
-  const {metadata,mode,web_seed:mirror}=form.elements;
+  const {metadata,mode,connect,announce:tracker,web_seed:mirror}=form.elements;
+  const peerLabel=$('#peer-label'),hint=$('#source-hint'),alert=form.querySelector('[role=alert]');
+  const fileHint=hint.textContent;
+  const magnet=()=>metadata.value.trim().startsWith('magnet:');
+  function sources(){
+    const link=magnet();
+    connect.required=link;
+    peerLabel.textContent=link?'Local peer (required)':'Local peer (optional)';
+    tracker.disabled=tracker.parentElement.hidden=link;
+    mirror.disabled=mirror.parentElement.hidden=link||mode.value!=='download';
+    hint.textContent=link?'Public torrents only. TypeBT verifies metadata from this TCP peer and ignores tracker hints.':fileHint;
+  }
   metadata.focus();
   mode.onchange=()=>{
     mirror.checked=false;
-    mirror.disabled=mirror.parentElement.hidden=mode.value!=='download';
+    sources();
   };
   metadata.oninput=()=>{
     for(const key of ['connect','dht'])form.elements[key].value='';
     for(const key of ['announce','pex','web_seed'])form.elements[key].checked=false;
-    $('#import [role=alert]').textContent='';
+    alert.textContent='';
+    sources();
   };
-  form.onsubmit=e=>{
+  form.onsubmit=async e=>{
     e.preventDefault();
+    if(pending)return;
     const body=Object.fromEntries(new FormData(form));
-    body.announce=form.elements.announce.checked;
+    const link=magnet();
+    if(link){
+      const uri=body.metadata.trim();
+      if(new TextEncoder().encode(uri).length>32768){
+        alert.textContent='The magnet link exceeds 32 KiB. Remove extra parameters.';
+        metadata.focus();
+        return;
+      }
+      body.metadata=magnetTopics(uri);
+      if(!body.metadata){
+        alert.textContent='Enter a magnet link with a valid BTIH or BTMH identity.';
+        metadata.focus();
+        return;
+      }
+    }
+    body.announce=!tracker.disabled&&tracker.checked;
     body.pex=form.elements.pex.checked;
     body.web_seed=!mirror.disabled&&mirror.checked;
     for(const key of ['connect','dht']){
       const port=/^(?:127\.0\.0\.1|\[::1\]):([1-9]\d{0,4})$/.exec(body[key]);
       if(body[key]&&(!port||Number(port[1])>65535)){
         const field=key==='connect'?'Local peer':'DHT node';
-        $('#import [role=alert]').textContent=`${field}: use 127.0.0.1 or [::1] and a port from 1 to 65535.`;
+        alert.textContent=`${field}: use 127.0.0.1 or [::1] and a port from 1 to 65535.`;
         form.elements[key].focus();
         return;
       }
     }
-    mutate('add',null,body);
+    if(new TextEncoder().encode(JSON.stringify(body)).length>32768){
+      alert.textContent='The import exceeds 32 KiB. Shorten the paths or remove extra magnet parameters.';
+      metadata.focus();
+      return;
+    }
+    if(!link)return mutate('add',null,body);
+    const controller=new AbortController();
+    const cancel=()=>{if(!dialog.open||!form.isConnected)controller.abort()};
+    dialog.addEventListener('close',cancel);
+    const fields=form.querySelectorAll('input:enabled,select:enabled');
+    for(const field of fields)field.disabled=true;
+    hint.textContent='Fetching and verifying metadata from the local peer…';
+    form.querySelector('[data-close]').focus({preventScroll:true});
+    try{await mutate('add',null,body,controller.signal)}
+    finally{
+      dialog.removeEventListener('close',cancel);
+      for(const field of fields)field.disabled=false;
+      if(form.isConnected&&dialog.open)sources();
+    }
   };
 }
 function actions(){
