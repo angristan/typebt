@@ -59,17 +59,15 @@ priv fn handle_fast(mut c: ChannelState, mut j: Job, mut pool: Pool,
             }
         }
         .Reject { block } => {
+            // Withdraw a rejected Allowed Fast grant before choosing which
+            // endgame participant can retry the missing block.
+            if c.fetch.choked { c.fetch.allowed.retain { i => i != block.index } }
             if c.fetch.racing.is_some() && c.fetch.pending.contains(block) {
                 reject_race(mut c.fetch, mut pool.endgames, block, now)?
             } else {
                 rejected_block(mut c.fetch, block, now)?
             }
-            // Respect a peer that retracts a grant under load. Outstanding
-            // replies are still owed; don't keep asking while choked.
-            if c.fetch.choked {
-                c.fetch.allowed.retain { i => i != block.index }
-                explicit_choke(mut c.fetch)?
-            }
+            if c.fetch.choked { explicit_choke(mut c.fetch)? }
         }
     }
 }

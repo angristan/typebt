@@ -146,3 +146,31 @@ test "two Fast rejects or a reject and EOF preserve the final block retry in eit
         assert pool.reserved == 0 && pool.slots == 0
     }
 }
+
+test "rejected Allowed Fast grants cannot win the endgame retry over an unchoked peer" {
+    for order in 0..4 {
+        let j = race_fixture()?
+        let pool = Pool {}
+        let a = ChannelState { token: 1, fast: true, rates: Rates { sampled: 1 } }
+        let b = ChannelState { token: 2, fast: true, rates: Rates { sampled: 1 } }
+        let block = race_peers(mut pool, mut a, mut b, j)
+        b.fetch.tx.clear()
+        if order >= 2 { std.mem.swap(mut a, mut b) }
+        b.fetch.choked = true
+        b.fetch.allowed.push(0)
+        let reject = wire.encode_fast(.Reject { block })
+        if order % 2 == 0 { handle_fast(mut a, mut j, mut pool, reject.view_range(4, reject.len()), SECOND)? }
+        handle_fast(mut b, mut j, mut pool, reject.view_range(4, reject.len()), SECOND)?
+        assert !permitted(b.fetch, 0)
+        if order % 2 != 0 { handle_fast(mut a, mut j, mut pool, reject.view_range(4, reject.len()), SECOND)? }
+        assert resume_race(mut b.fetch, mut pool.endgames)
+        assert resume_race(mut a.fetch, mut pool.endgames)
+        assert a.fetch.index == .Some(0) && a.fetch.received == 4 && a.fetch.retry.contains(block)
+        assert b.fetch.index.is_none() && b.fetch.racing.is_none() && b.fetch.retry.is_empty()
+        request_more(mut a, j, SECOND + SECOND / 4)
+        assert std.bytes.eq(a.fetch.tx, wire.encode(.Request(block)))
+        assert pool.reserved == 7 && pool.slots == 1
+        release_fetch(mut a.fetch, mut j, mut pool)
+        assert pool.reserved == 0 && pool.slots == 0
+    }
+}
