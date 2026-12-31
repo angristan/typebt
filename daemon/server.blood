@@ -4,6 +4,15 @@ priv const CLIENT_LIMIT: u64 = 16
 priv const CLIENT_TIMEOUT: u64 = 5_000_000_000
 priv const BACKLOG_LIMIT: u64 = 48 * 1024 * 1024
 
+// Keep room for one small reply per slot. A slow snapshot reader must not
+// turn a successful deferred import into a 503 after it has been committed.
+priv const SMALL_REPLY: u64 = 4096
+priv const BULK_LIMIT: u64 = BACKLOG_LIMIT - CLIENT_LIMIT * SMALL_REPLY
+
+priv fn fits_reply(queued: u64, size: u64) -> bool {
+    size <= SMALL_REPLY || queued + size <= BULK_LIMIT
+}
+
 priv linear struct Client {
     fd: std.os.Fd
     key: u64
@@ -12,6 +21,7 @@ priv linear struct Client {
     rx: std.bytes.Bytes = std.bytes.Bytes.new()
     offset: u64 = 0
     request: Option<Request> = .None
+    resolving: bool = false
     header: std.bytes.Bytes = std.bytes.Bytes.new()
     tx: std.bytes.Bytes = std.bytes.Bytes.new()
     sent: u64 = 0
@@ -28,6 +38,7 @@ priv linear struct Server {
     queued: u64 = 0
     sequence: u64 = 0
     clients: Vec<Client>
+    magnets: Vec<PendingMagnet>
 }
 
 priv fn open_server(mut e: session.Engine, state: str, bind: std.sys.SocketAddr, move keys: Credentials,
@@ -44,7 +55,7 @@ priv fn open_server(mut e: session.Engine, state: str, bind: std.sys.SocketAddr,
     e.watch(local, 1)?
     Server {
         listener: move listener, local_listener: move local, authority: move authority, keys: move keys, web: move web,
-        metrics, clients: Vec.new_linear<Client>()
+        metrics, clients: Vec.new_linear<Client>(), magnets: Vec.new_linear<PendingMagnet>()
     }
 }
 
@@ -55,7 +66,8 @@ priv fn close_client(move c: Client, mut e: session.Engine) needs { std.sys.Net,
 }
 
 priv fn close_server(move s: Server, mut e: session.Engine) needs { std.sys.Net, std.sys.Poll } {
-    let Server { listener, local_listener, clients, .. } = move s
+    let Server { listener, local_listener, clients, magnets, .. } = move s
+    for m in move magnets { close_magnet(move m, mut e) }
     for client in move clients { close_client(move client, mut e) }
     e.unwatch(local_listener)
     std.sys.Net.close_quiet(move local_listener)
@@ -104,9 +116,6 @@ priv fn route(mut s: Server, mut lib: Library, mut e: session.Engine,
             let observed = std.num.max(0, std.sys.Clock.wall().ns / 1_000_000).to_u64()
             return snapshot(e, request.access, s.sequence, observed)
         }
-    }
-    if path == "/v1/transfers" && request.post && request.json {
-        return import_transfer(mut lib, mut e, body)
     }
     let parts = path.split("/")
     if parts.len() == 5 && parts[1] == "v1" && parts[2] == "transfers" && control.transfer_id(parts[3]) {
@@ -157,31 +166,52 @@ priv fn read_request(mut c: Client, s: Server) -> bool
     nbytes == request.length
 }
 
+priv fn handle_request(c: Client, mut s: Server, mut lib: Library, mut e: session.Engine,
+    request: Request) -> Option<Reply>
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let body = c.rx.view_range(c.offset, c.rx.len())
+    if request.route == "/v1/transfers" && request.post && request.json {
+        let args = std.json.decode_bytes<control.Import>(body) catch {
+            std.json.Bad {} => return .Some(problem(400, "Invalid import fields."))
+        }
+        if args.metadata.starts_with("magnet:") { return start_magnet(mut s, lib, mut e, c.key, move args) }
+        return .Some(import_transfer(mut lib, mut e, move args))
+    }
+    .Some(route(mut s, mut lib, mut e, request, body))
+}
+
+priv fn queue_reply(mut c: Client, mut e: session.Engine, queued: u64, move reply: Reply)
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    c.header = response_header(reply)
+    if !fits_reply(queued, reply.body.len() + c.header.len()) {
+        reply = problem(503, "Too many pending responses.")
+        c.header = response_header(reply)
+    }
+    let Reply { body, .. } = move reply
+    c.tx = move body
+    e.writable(c.fd, c.key)?
+}
+
 priv fn serve(mut c: Client, mut s: Server, mut lib: Library, mut e: session.Engine) -> bool
     needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError } {
+    if c.resolving { return awaiting_reply(c.fd) }
     if c.header.is_empty() {
-        let reply = try {
+        let result = try {
             if !read_request(mut c, s)? { return true }
-            let .Some(request) = c.request else { return false }
-            if s.queued + 4096 > BACKLOG_LIMIT {
-                problem(503, "Too many pending responses.")
-            } else {
-                route(mut s, mut lib, mut e, request, c.rx.view_range(c.offset, c.rx.len()))
-            }
+            let .Some(request) = std.mem.replace(mut c.request, .None) else { return false }
+            handle_request(c, mut s, mut lib, mut e, request)
         } catch {
-            BadRequest { status } => problem(status, status_text(status))
+            BadRequest { status } => .Some(problem(status, status_text(status)))
             err => fail err
         }
         c.rx = std.bytes.Bytes.new()
-        c.request = .None
-        if s.queued + reply.body.len() + 512 > BACKLOG_LIMIT {
-            reply = problem(503, "Too many pending responses.")
+        let .Some(reply) = move result else {
+            c.resolving = true
+            c.expires = std.sys.Clock.now() + MAGNET_TIMEOUT
+            return true
         }
-        c.header = response_header(reply)
-        let Reply { body, .. } = move reply
-        c.tx = move body
-        e.writable(c.fd, c.key)?
+        queue_reply(mut c, mut e, s.queued, move reply)?
     }
     let n = try {
         if c.sent < c.header.len() {
@@ -229,4 +259,5 @@ priv fn process(mut s: Server, mut lib: Library, mut e: session.Engine)
         s.queued -= c.header.len() + c.tx.len()
         close_client(move c, mut e)
     }
+    progress_magnets(mut s, mut lib, mut e)?
 }

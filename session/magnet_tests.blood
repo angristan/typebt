@@ -44,3 +44,89 @@ test "magnet unrelated frame allowance is finite across both phases" {
     assert (try magnet_extra(mut budget)).is_err()
     assert budget.until == 123 && budget.bytes == 67108864
 }
+
+priv fn magnet_test_protocol() -> MagnetProtocol fails { torrent.Error } {
+    let link = torrent.parse_magnet("magnet:?xt=urn:btih:0000000000000000000000000000000000000000")?
+    MagnetProtocol {
+        swarm: link.info_hash, window: MagnetWindow {}, phase: .Negotiating(move link),
+        budget: MagnetBudget { until: 100, bytes: 6 }, deadline: 50, read: .Length, wanted: 4
+    }
+}
+
+test "magnet frame lengths reserve bytes once and noise never postpones negotiation" {
+    let p = magnet_test_protocol()?
+    let _ = magnet_received(mut p, [0, 0, 0, 0], 10)?
+    assert p.budget.frames == 8191 && magnet_until(p) == 50
+    let _ = magnet_received(mut p, [0, 0, 0, 2], 20)?
+    assert p.read == .Body && p.wanted == 2 && p.budget.bytes == 4
+    let _ = magnet_received(mut p, [20, 99], 30)?
+    assert p.read == .Length && p.wanted == 4 && p.budget.frames == 8190 && magnet_until(p) == 50
+    let oversized: Option<MagnetStep> = try magnet_received(mut p, [0, 0, 0, 5], 40)
+    assert oversized.is_none()
+}
+
+test "magnet negotiation queues a bounded window without extending the total deadline" {
+    let p = magnet_test_protocol()?
+    magnet_update(mut p, torrent.ExtensionHandshake { ut_metadata: .Some(8), metadata_size: .Some(81920) }, 10)?
+    assert p.window.count == 4 && p.window.next == 4 && !p.tx.is_empty()
+    assert magnet_until(p) == 100
+    p.budget.until = MAGNET_TOTAL
+    magnet_update(mut p, torrent.ExtensionHandshake { reqq: .Some(1) }, 20)?
+    assert magnet_until(p) == 10 + MAGNET_IO && p.window.count == 4
+}
+
+test "magnet control readiness sends only the handshake and silence expires" {
+    provide { std.sys.Host } {
+        let engine = Engine.open(std.sys.SocketAddr.localhost(0))?
+        defer { let _ = try engine.close() }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let link = torrent.parse_magnet("magnet:?xt=urn:btih:0000000000000000000000000000000000000000")?
+        let fetch = MagnetFetch.open(mut engine, 47, move link, address)?
+        defer fetch.close(mut engine)
+        let events: Vec<std.sys.PollEvent> = []
+        assert std.sys.Poll.wait(mut engine.poll, mut events, .Some(SECOND))? == 1
+        assert events[0].token.raw == (CONTROL | 47)
+        assert fetch.advance(mut engine)?.is_none()
+        assert fetch.protocol.read == .Handshake && fetch.protocol.rx.is_empty()
+        let deadline = fetch.protocol.deadline
+        assert !fetch.expired(deadline - 1) && fetch.expired(deadline)
+    }
+}
+
+
+test "a private import before the first writable event cancels the unsent magnet handshake" {
+    provide { std.sys.Host } {
+        let engine = Engine.open(std.sys.SocketAddr.localhost(0))?
+        defer { let _ = try engine.close() }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let src = "d8:announce1:a4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:123456789012345678907:privatei1eee"
+        let job = Job.new(torrent.inspect(src)?, "/", .Seed, .None)?
+        job.tracking = true
+        let link = torrent.parse_magnet("magnet:?xt=urn:btih:${job.id}")?
+        let fetch = MagnetFetch.open(mut engine, 47, move link, address)?
+        defer fetch.close(mut engine)
+        let events: Vec<std.sys.PollEvent> = []
+        assert std.sys.Poll.wait(mut engine.poll, mut events, .Some(SECOND))? == 1
+        let peer = std.sys.Net.accept_nonblocking(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        // The daemon processes file imports before pending control events.
+        engine.add(move job)?
+        let refused = try {
+            let _ = fetch.advance(mut engine)?
+            false
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => true
+            err => fail err
+        }
+        let bytes = std.bytes.Bytes.new()
+        let sent = std.sys.Net.recv_upto(peer, mut bytes, 68) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0
+            err => fail err
+        }
+        assert sent == 0 && refused
+    }
+}

@@ -90,6 +90,18 @@ priv fn index_job(mut ids: std.SecureMap<str, u64>, m: torrent.Meta, index: u64)
     if m.format == .Hybrid { ids.insert(std.enc.hex_str(m.v2_key()), index) }
 }
 
+/// An explicit magnet peer must never receive a known private swarm key.
+/// Check every supplied topic, including hybrid aliases, before connecting.
+pub fn Engine.has_magnet(engine: Engine, link: torrent.Magnet) -> bool {
+    if engine.by_id.get_cloned_str(std.enc.hex_str(link.info_hash)).is_some() { return true }
+    let .Some(alias) = link.alternate_key() else { return false }
+    engine.by_id.get_cloned_str(std.enc.hex_str(alias)).is_some()
+}
+
+pub fn Engine.accepts_target(engine: Engine, addr: std.sys.SocketAddr) -> bool {
+    allowed_peer(addr) && (engine.protocol == .Tcp || addr.family() == engine.bind.family())
+}
+
 pub fn Engine.can_add(engine: Engine, j: Job) -> bool {
     if j.web.phase != .Off && (j.mode != .Download || j.meta.private_torrent || j.meta.web_seeds.is_empty()) {
         return false
@@ -99,7 +111,7 @@ pub fn Engine.can_add(engine: Engine, j: Job) -> bool {
     }
     if j.meta.private_torrent && (!j.tracking || j.pex || j.target.is_some()) { return false }
     if j.tracking && j.meta.tiers.is_empty() && j.state != .Checking && j.state != .Paused { return false }
-    if engine.protocol == .Utp && j.target is .Some(target) && target.family() != engine.bind.family() { return false }
+    if j.target is .Some(target) && !engine.accepts_target(target) { return false }
     engine.jobs.len() < JOB_LIMIT && engine.next_generation <= std.u32.MAX.to_u64() &&
         j.cost <= METADATA_LIMIT - engine.metadata_bytes && available_id(engine, j.meta)
 }

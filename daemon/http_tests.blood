@@ -29,3 +29,17 @@ test "control messages reject ambiguous body length and unsupported framing" {
     for bad in cases { assert (try parse_head("$start$bad", "local", auth)).is_err() }
     assert parse_head("${start}Content-Length: 23", "local", auth)?.length == 23
 }
+
+test "full control backlog leaves room for pending admission replies" {
+    let success = ack()
+    let overload = problem(503, "Too many pending responses.")
+    let queued = BULK_LIMIT
+    assert fits_reply(0, BULK_LIMIT) && !fits_reply(1, BULK_LIMIT)
+    for _ in 0..CLIENT_LIMIT {
+        assert fits_reply(queued, response_header(success).len() + success.body.len())
+        assert fits_reply(queued, response_header(overload).len() + overload.body.len())
+        assert !fits_reply(queued, SMALL_REPLY + 1)
+        queued += SMALL_REPLY
+    }
+    assert queued == BACKLOG_LIMIT
+}

@@ -32,6 +32,7 @@ python3 -I -B tests/test_webseed.py build/typebtd build/typebt build/index.html
 python3 -I -B tests/test_dht.py build/typebtd build/typebt build/index.html
 python3 -I -B tests/test_trackers.py build/typebtd build/typebt build/index.html
 python3 -I -B tests/test_seed_resume.py build/typebtd build/typebt build/index.html
+python3 -I -B tests/test_daemon_magnet.py build/typebtd build/typebt build/index.html
 
 if [[ ${TYPEBT_BROWSER:-0} == 1 ]]; then
   TYPEBTD="$PWD/build/typebtd" node --test web/tests/*.test.cjs

@@ -44,12 +44,17 @@ priv fn dht_endpoint(address: std.sys.SocketAddr, bind: std.sys.SocketAddr) -> b
     allowed_peer(address) && address.family() == bind.family() && address != bind
 }
 
-pub fn Job.use_dht(mut j: Job, target: str, bind: std.sys.SocketAddr) fails { std.sys.IoError } {
+pub fn dht_target(target: str, bind: std.sys.SocketAddr) -> std.sys.SocketAddr fails { std.sys.IoError } {
     let addr = endpoint(target, false)?
-    if j.meta.private_torrent || target != addr.text() || !dht_endpoint(addr, bind) {
-        fail std.sys.io(.Denied, "DHT requires a public transfer and a distinct loopback node in the listener family")
+    if target != addr.text() || !dht_endpoint(addr, bind) {
+        fail std.sys.io(.Denied, "DHT requires a distinct loopback node in the listener family")
     }
-    j.dht.bootstrap = .Some(addr)
+    addr
+}
+
+pub fn Job.use_dht(mut j: Job, target: str, bind: std.sys.SocketAddr) fails { std.sys.IoError } {
+    if j.meta.private_torrent { fail std.sys.io(.Denied, "DHT requires a public transfer") }
+    j.dht.bootstrap = .Some(dht_target(target, bind)?)
     j.dht.phase = if j.state == .Paused { DhtPhase.Paused } else { DhtPhase.Waiting }
 }
 

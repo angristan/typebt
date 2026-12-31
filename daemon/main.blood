@@ -76,10 +76,20 @@ priv fn run(config: Config)
             std.sys.IoError { .. } => std.sys.Stdio.eprintln("typebtd: local socket cleanup failed")
         }
     }
+    // Remove control descriptors before waiting for stopped announces. Pending
+    // magnet peers and unread control replies must not wake the draining poller.
+    run_control(config.state, mut lib, mut engine, signals, move server)?
+    engine.drain(2_000_000_000)?
+}
+
+priv fn run_control(state: str, mut lib: Library, mut engine: session.Engine,
+    signals: std.sys.SignalWatcher, move server: Server)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Signals, storage.PublishPosix }
+    fails { std.sys.IoError } {
     defer close_server(move server, mut engine)
-    durable("${config.state}/endpoint", "${server.authority}\n")?
+    durable("$state/endpoint", "${server.authority}\n")?
     defer {
-        std.sys.Fs.remove("${config.state}/endpoint") catch {
+        std.sys.Fs.remove("$state/endpoint") catch {
             std.sys.IoError { .. } => std.sys.Stdio.eprintln("typebtd: endpoint cleanup failed")
         }
     }
@@ -89,7 +99,6 @@ priv fn run(config: Config)
         engine.tick(if busy { 0 } else { 200_000_000 })?
         process(mut server, mut lib, mut engine)?
     }
-    engine.drain(2_000_000_000)?
 }
 
 pub fn main() -> u8 {

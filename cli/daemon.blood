@@ -9,14 +9,15 @@ priv struct Command {
     body: str = ""
 }
 
-priv fn command(args: [str]) -> Command needs { std.sys.Fs } fails { Usage, std.sys.IoError } {
+priv fn command(args: [str]) -> Command needs { std.sys.Fs, std.sys.Stdio } fails { Usage, std.sys.IoError } {
     let cmd = Command { path: "/v1/snapshot" }
     let i: u64 = 1
     let add = args[0] == "add"
     let opts = control.Import { metadata: "", root: "", mode: "seed" }
     if add {
         if args.len() < 3 { fail Usage {} }
-        opts.metadata = std.sys.Fs.resolve(args[1])?
+        if args[1].starts_with("magnet:") { fail std.sys.io(.Invalid, "read the magnet from stdin with add -") }
+        if args[1] != "-" { opts.metadata = std.sys.Fs.resolve(args[1])? }
         opts.root = std.sys.Fs.resolve(args[2])?
         i = 3
         cmd.path = "/v1/transfers"
@@ -55,7 +56,15 @@ priv fn command(args: [str]) -> Command needs { std.sys.Fs } fails { Usage, std.
         i += 1
     }
     if cmd.state.is_empty() { fail Usage {} }
-    if add { cmd.body = std.json.encode(opts) }
+    if add {
+        if args[1] == "-" {
+            if opts.announce || opts.web_seed || opts.connect.is_empty() { fail Usage {} }
+            opts.metadata = magnet_input()?
+            if !opts.metadata.starts_with("magnet:?") { fail std.sys.io(.Invalid, "expected a magnet link on stdin") }
+        }
+        cmd.body = std.json.encode(opts)
+        if cmd.body.len() > 32768 { fail std.sys.io(.Invalid, "transfer request exceeds 32 KiB") }
+    }
     cmd
 }
 

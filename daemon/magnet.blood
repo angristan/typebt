@@ -1,0 +1,124 @@
+namespace typebtd
+
+// Each resolution owns a bounded metadata assembly and one TCP socket.
+// Keep the HTTP request open until the normal durable import completes.
+priv const MAGNET_LIMIT: u64 = 2
+priv const MAGNET_TIMEOUT: u64 = 15_000_000_000
+
+priv linear struct PendingMagnet {
+    key: u64
+    client: u64
+    args: control.Import
+    fetch: session.MagnetFetch
+}
+
+priv fn close_magnet(move m: PendingMagnet, mut e: session.Engine) needs { std.sys.Net, std.sys.Poll } {
+    let PendingMagnet { fetch, .. } = move m
+    fetch.close(mut e)
+}
+
+priv fn start_magnet(mut s: Server, lib: Library, mut e: session.Engine,
+    key: u64, move args: control.Import) -> Option<Reply>
+    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if args.announce || args.web_seed {
+        return .Some(problem(400, "Magnet links cannot supply trusted trackers or web seeds."))
+    }
+    if !permitted(lib, args.root) || (try mode(args.mode)).is_err() {
+        return .Some(problem(400, "Choose seed or download and an absolute path under the allowed data root."))
+    }
+    let dir = storage.open_root(args.root) catch {
+        std.sys.IoError {} => return .Some(problem(400, "The data directory is unavailable."))
+    }
+    dir.close_quiet()
+    let peer = session.endpoint(args.connect, false) catch {
+        std.sys.IoError {} => return .Some(problem(400, "Magnet links require a numeric loopback peer and port."))
+    }
+    if args.connect != peer.text() || peer == e.bind || !e.accepts_target(peer) {
+        return .Some(problem(400, "Choose a different loopback peer using the selected transport."))
+    }
+    if !args.dht.is_empty() && (try session.dht_target(args.dht, e.bind)).is_err() {
+        return .Some(problem(400, "Use a different numeric loopback DHT node in the listener's address family."))
+    }
+    let link = torrent.parse_magnet(args.metadata) catch {
+        torrent.Error {} => return .Some(problem(400, "Use a valid magnet link with a BTIH or BTMH identity."))
+    }
+    if e.has_magnet(link) { return .Some(problem(409, "This torrent is already in the session.")) }
+    if lib.manifest.transfers.len() >= LIBRARY_LIMIT { return .Some(problem(409, "Session is full.")) }
+    if s.magnets.len() >= MAGNET_LIMIT { return .Some(problem(503, "Two magnet links are already resolving.")) }
+    // A magnet's display name and tracker hints are untrusted. Keep only the
+    // identity constraints and operator-selected endpoints during resolution.
+    link.trackers = []
+    args.metadata = ""
+    let token = s.next
+    s.next += 1
+    let fetch = session.MagnetFetch.open(mut e, token, move link, peer) catch {
+        std.sys.IoError {} => return .Some(problem(400, "Cannot connect to the magnet peer."))
+    }
+    s.magnets.push_linear(PendingMagnet { key: token, client: key, args: move args, fetch: move fetch })
+    .None
+}
+
+priv fn pending_client(s: Server, client: u64) -> Option<u64> {
+    for i in 0..s.clients.len() {
+        if s.clients[i].key == client && s.clients[i].resolving { return .Some(i) }
+    }
+    .None
+}
+
+// Process client disconnects first. A pending request accepts no further
+// input; EOF or pipelined data revokes it, even on a coalesced poll turn.
+priv fn awaiting_reply(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    let probe = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(fd, mut probe, 1) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return true
+        std.sys.IoError {} => return false
+    }
+    false
+}
+
+priv fn resolve_magnet(mut m: PendingMagnet, mut lib: Library, mut e: session.Engine,
+    fd: std.os.Fd) -> Option<Reply>
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if m.fetch.expired(std.sys.Clock.now()) { return .Some(problem(503, "Magnet peer timed out.")) }
+    let result = m.fetch.advance(mut e) catch {
+        std.sys.IoError { kind: .Exists, .. } => return .Some(problem(409, "This torrent is already in the session."))
+        std.sys.IoError { kind: .TimedOut, .. } => return .Some(problem(503, "Magnet peer timed out."))
+        std.sys.IoError {} | torrent.Error {} => return .Some(problem(400, "The peer did not supply valid public metadata for this magnet link."))
+    }
+    let .Some(bytes) = move result else { return .None }
+    if !awaiting_reply(fd) { return .Some(problem(400, "Magnet import canceled.")) }
+    // The destination or library may have changed while awaiting metadata.
+    .Some(import_bytes(mut lib, mut e, m.args.clone(), bytes))
+}
+
+priv fn progress_magnets(mut s: Server, mut lib: Library, mut e: session.Engine)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError } {
+    let i = s.magnets.len()
+    while i > 0 {
+        i -= 1
+        let .Some(pos) = pending_client(s, s.magnets[i].client) else {
+            let item = s.magnets.swap_remove(i) catch { std.NotFound {} => continue }
+            close_magnet(move item, mut e)
+            continue
+        }
+        if !e.notifications.contains(s.magnets[i].key) && !s.magnets[i].fetch.expired(std.sys.Clock.now()) {
+            continue
+        }
+        let result = resolve_magnet(mut s.magnets[i], mut lib, mut e, s.clients[pos].fd)
+        let .Some(reply) = move result else { continue }
+        let item = s.magnets.swap_remove(i) catch { std.NotFound {} => continue }
+        close_magnet(move item, mut e)
+        if lib.unconfirmed { fail std.sys.io(.Invalid, "cannot confirm state directory sync; reload required") }
+        s.clients[pos].resolving = false
+        s.clients[pos].expires = std.sys.Clock.now() + CLIENT_TIMEOUT
+        queue_reply(mut s.clients[pos], mut e, s.queued, move reply) catch {
+            std.sys.IoError {} => {
+                let c = s.clients.swap_remove(pos) catch { std.NotFound {} => continue }
+                close_client(move c, mut e)
+                continue
+            }
+        }
+        s.queued += s.clients[pos].header.len() + s.clients[pos].tx.len()
+    }
+}

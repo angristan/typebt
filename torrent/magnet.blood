@@ -10,6 +10,11 @@ pub struct Magnet {
     pub trackers: Vec<str> = []
 }
 
+/// When a BTMH selects the initial swarm, a BTIH is still a constraint.
+pub fn Magnet.alternate_key(m: Magnet) -> Option<[u8; 20]> {
+    if m.v2.is_some() { m.v1 } else { .None }
+}
+
 priv fn wire_key(hash: [u8; 32]) -> [u8; 20] {
     let key: [u8; 20] = [0; 20]
     for i in 0..20 { key[i] = hash[i] }

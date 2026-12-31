@@ -66,7 +66,8 @@ pub fn request(state: str, op: Operation, path: str, body: str) -> Response
     if !body.is_empty() { tx.push_str("Content-Type: application/json\r\n") }
     tx.push_str("Content-Length: ${body.len()}\r\n\r\n")
     tx.push_str(body)
-    let deadline = std.sys.Clock.now() + 5_000_000_000
+    // A magnet import can include a second connection for hybrid layers.
+    let deadline = std.sys.Clock.now() + if op == .Write && path == "/v1/transfers" { 20_000_000_000 } else { 5_000_000_000 }
     let poll = std.sys.Poll.open()?
     defer { let _ = try std.sys.Poll.close(mut poll) }
     let token = std.sys.Token { raw: 1 }

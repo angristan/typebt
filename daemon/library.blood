@@ -1,15 +1,19 @@
 namespace typebtd
 
-priv fn import_transfer(mut lib: Library, mut e: session.Engine, body: [u8]) -> Reply
+priv fn import_transfer(mut lib: Library, mut e: session.Engine, move args: control.Import) -> Reply
     needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let args = std.json.decode_bytes<control.Import>(body) catch { std.json.Bad { .. } => return problem(400, "Invalid import fields.") }
     if !permitted(lib, args.metadata) || !permitted(lib, args.root) {
         return problem(400, "Use absolute paths under the allowed data root.")
     }
+    let bytes = storage.read_metadata(args.metadata) catch { std.sys.IoError { .. } => return problem(400, "Cannot read the torrent file.") }
+    import_bytes(mut lib, mut e, move args, bytes)
+}
+
+priv fn import_bytes(mut lib: Library, mut e: session.Engine, move args: control.Import, bytes: [u8]) -> Reply
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if lib.manifest.transfers.len() >= LIBRARY_LIMIT { return problem(409, "Session is full.") }
     let kind = mode(args.mode) catch { std.sys.IoError { .. } => return problem(400, "Choose seed or download.") }
     let addr = target(args.connect) catch { std.sys.IoError { .. } => return problem(400, "Use a numeric loopback peer and port.") }
-    let bytes = storage.read_metadata(args.metadata) catch { std.sys.IoError { .. } => return problem(400, "Cannot read the torrent file.") }
     let meta = torrent.inspect_with(bytes, torrent.InspectOptions { web_seeds: args.web_seed }) catch {
         torrent.Error { reason, .. } => return problem(400, "Invalid metadata: $reason.")
     }
