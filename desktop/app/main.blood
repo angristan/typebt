@@ -52,6 +52,18 @@ priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
     let main = ui.key("root").child("main")
     if msg is .Find { cmds.focus(main.child("toolbar").child("query")) }
     if msg is .Open(.AddForm) { cmds.focus(main.child("inspector").child("paths").child("torrent").child("metadata")) }
+    if msg is .Submit {
+        if submit_import(mut s) is .Some(field) {
+            let form = main.child("inspector")
+            cmds.focus(match field {
+                .Metadata => form.child("paths").child("torrent").child("metadata")
+                .Root => form.child("paths").child("destination").child("data")
+                .Peer => form.child("discovery").child("manual").child("peer")
+                .Dht => form.child("discovery").child("bootstrap").child("dht")
+            })
+        }
+        return cmds
+    }
     if msg is .Cancel { cmds.focus(ui.Id.none()) }
     update(mut s, move msg)
     cmds
@@ -109,12 +121,13 @@ priv fn reveal(mut scene: ui.Scene<Msg>, selected: str) -> bool {
 }
 
 @derive(Copy)
-priv enum Capture { None, Activity, Files, Dark, Add, Trackers, Peers, CompactPeers }
+priv enum Capture { None, Activity, Files, Dark, Add, AddError, Trackers, Peers, CompactPeers }
 
 priv fn run(move target: Endpoint, path: str, viewer: bool, capture: Capture) -> u8
     needs { ui.WindowHost, std.sys.Stdio, std.sys.Threads, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let peers = capture is .Peers || capture is .CompactPeers
-    let compact = capture is .CompactPeers || capture is .Add || capture is .Trackers
+    let add = capture is .Add || capture is .AddError
+    let compact = capture is .CompactPeers || add || capture is .Trackers
     let width: f32 = if compact { 960.0 } else { 1320.0 }
     let height: f32 = if compact { 640.0 } else { 840.0 }
     let window = ui.Window.open(width, height, "TypeBT · Transfers", .Light,
@@ -147,7 +160,16 @@ priv fn run(move target: Endpoint, path: str, viewer: bool, capture: Capture) ->
         let now = std.sys.Clock.now()
         if pump(mut s, requests, replies, now) {
             if peers && s.online && !(s.panel is .Peers) { update(mut s, .Open(.Peers)) }
-            if capture is .Add && writable(s) && !(s.panel is .AddForm) { update(mut s, .Open(.AddForm)) }
+            if add && writable(s) && !(s.panel is .AddForm) {
+                update(mut s, .Open(.AddForm))
+                update(mut s, .Mode(false))
+                if capture is .AddError {
+                    update(mut s, .Metadata("/data/private.torrent"))
+                    update(mut s, .Root("/data"))
+                    update(mut s, .Pex)
+                    s.notice = "Private transfers require tracker discovery only. Clear the peer and DHT node, and disable peer exchange and web seeds."
+                }
+            }
             if capture is .Trackers && s.online && !(s.panel is .Trackers) { update(mut s, .Open(.Trackers)) }
             if capture is .Files && s.online && !(s.panel is .Files) { update(mut s, .Open(.Files)) }
             scene.invalidate()
@@ -168,7 +190,7 @@ priv fn run(move target: Endpoint, path: str, viewer: bool, capture: Capture) ->
             if now - started > 10_000_000_000 || !s.page_error.is_empty() { break }
             let ready = if capture is .Files {
                 !s.selected.is_empty() && s.fetching.is_none() && !need_page(s)
-            } else if capture is .Add { s.panel is .AddForm }
+            } else if add { s.panel is .AddForm }
             else if capture is .Trackers { s.panel is .Trackers && !s.selected.is_empty() }
             else if peers { s.panel is .Peers && !s.selected.is_empty() }
             else { s.history.len() >= 3 || s.data.transfers.is_empty() }
@@ -207,6 +229,7 @@ pub fn main() -> u8 {
                 "--dark" => .Dark
                 "--trackers" => .Trackers
                 "--add" => .Add
+                "--add-error" => .AddError
                 _ => return 1
             }
         } else if render { .Activity } else { .None }

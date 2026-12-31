@@ -16,6 +16,8 @@ priv enum Msg {
     Connect(str)
     Announce
     Pex
+    WebSeed
+    Dht(str)
     Mode(bool)
     Page(u64)
     Submit
@@ -49,6 +51,8 @@ priv struct State {
     connect: str = ""
     announce: bool = false
     pex: bool = false
+    web_seed: bool = false
+    dht: str = ""
     seed: bool = true
     viewer: bool = false
     online: bool = false
@@ -184,10 +188,44 @@ priv fn valid_peer(value: str) -> bool {
     port != 0 && (value == "127.0.0.1:$port" || value == "[::1]:$port")
 }
 
+@derive(Copy)
+priv enum InvalidField { Metadata, Root, Peer, Dht }
+
+priv fn validate_import(s: State) -> Option<InvalidField> {
+    if !s.metadata.starts_with("/") { return .Some(.Metadata) }
+    if !s.root.starts_with("/") { return .Some(.Root) }
+    if !valid_peer(s.connect.trim()) { return .Some(.Peer) }
+    if !valid_peer(s.dht.trim()) { return .Some(.Dht) }
+    .None
+}
+
+priv fn submit_import(mut s: State) -> Option<InvalidField> {
+    if !writable(s) || !(s.panel is .AddForm) { return .None }
+    if validate_import(s) is .Some(field) {
+        s.notice = match field {
+            .Metadata => "Torrent file: enter an absolute path under the allowed root."
+            .Root => "Data root: enter an absolute path under the allowed root."
+            .Peer => "Local peer: use 127.0.0.1 or [::1] with a port from 1 to 65535."
+            .Dht => "DHT: enter one 127.0.0.1:PORT or [::1]:PORT address (1–65535)."
+        }
+        return .Some(field)
+    }
+    let body = std.json.encode(Add {
+        web_seed: !s.seed && s.web_seed, dht: s.dht.trim().clone()
+        connect: s.connect.trim().clone(), announce: s.announce, pex: s.pex
+        metadata: s.metadata.clone(), root: s.root.clone(), mode: if s.seed { "seed" } else { "download" }
+    })
+    s.notice = ""
+    s.queued = .Some(Request { path: "transfers", body: move body })
+    .None
+}
+
 priv fn clear_discovery(mut s: State) {
     s.connect = ""
     s.announce = false
     s.pex = false
+    s.web_seed = false
+    s.dht = ""
 }
 
 priv struct PageRequest {
@@ -251,28 +289,24 @@ priv fn update(mut s: State, move msg: Msg) {
             s.panel = move p
             s.notice = ""
         }
-        .Metadata(path) => s.metadata = move path
+        .Metadata(path) => {
+            if path != s.metadata {
+                clear_discovery(mut s)
+                s.notice = ""
+            }
+            s.metadata = move path
+        }
         .Root(path) => s.root = move path
         .Connect(value) => s.connect = move value
         .Announce => if s.panel is .AddForm && writable(s) { s.announce = !s.announce }
         .Pex => if s.panel is .AddForm && writable(s) { s.pex = !s.pex }
-        .Mode(seed) => s.seed = seed
-        .Submit => {
-            if !writable(s) || !(s.panel is .AddForm) { return }
-            if !s.metadata.starts_with("/") || !s.root.starts_with("/") {
-                s.notice = "Use absolute paths for both the torrent file and the data root."
-                return
-            }
-            if !valid_peer(s.connect.trim()) {
-                s.notice = "Use 127.0.0.1 or [::1] with a port from 1 to 65535."
-                return
-            }
-            let body = std.json.encode(Add {
-                connect: s.connect.trim().clone(), announce: s.announce, pex: s.pex
-                metadata: s.metadata.clone(), root: s.root.clone(), mode: if s.seed { "seed" } else { "download" }
-            })
-            s.queued = .Some(Request { path: "transfers", body: move body })
+        .WebSeed => if s.panel is .AddForm && writable(s) && !s.seed { s.web_seed = !s.web_seed }
+        .Dht(addr) => if s.panel is .AddForm && !s.data.read_only { s.dht = move addr }
+        .Mode(seed) => {
+            s.seed = seed
+            if seed { s.web_seed = false }
         }
+        .Submit => { let _ = submit_import(mut s) }
         .Change(id, action) => {
             if !writable(s) || s.selected != id { return }
             if action == "remove" {

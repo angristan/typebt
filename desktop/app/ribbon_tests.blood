@@ -84,7 +84,7 @@ test "add body is encoded once and action requests cannot overlap" {
     let .Some(req) = s.queued else { assert false; return }
     assert req.path == "transfers"
     let .Ok(add) = try std.json.decode<Add>(req.body) else { assert false; return }
-    assert !add.pex && add.mode == "download" && add.connect.is_empty() && add.metadata == s.metadata && add.root == "/files"
+    assert !add.pex && !add.web_seed && add.dht.is_empty() && add.mode == "download" && add.connect.is_empty() && add.metadata == s.metadata && add.root == "/files"
 }
 
 test "empty preview and file pages respect selection and total file count" {
@@ -354,11 +354,16 @@ test "discovery controls fit the minimum window and announce requires a click" {
     let form = ui.key("root").child("main").child("inspector")
     let discovery = form.child("discovery")
     let .Some(peer) = scene.rect_of(discovery.child("manual").child("peer")) else { assert false; return }
-    let options = discovery.child("tracker").child("options")
+    let .Some(dht) = scene.rect_of(discovery.child("bootstrap").child("dht")) else { assert false; return }
+    assert scene.a11y.speak(discovery.child("manual").child("peer")).starts_with("Local peer (optional),")
+    assert scene.a11y.speak(discovery.child("bootstrap").child("dht")).starts_with("DHT bootstrap (optional),")
+    let options = form.child("options")
+    assert scene.rect_of(options.child("web")).is_none()
     let .Some(pex) = scene.rect_of(options.child("pex")) else { assert false; return }
     let .Some(toggle) = scene.rect_of(options.child("announce")) else { assert false; return }
     let .Some(submit) = scene.rect_of(form.child("submit").child("submit")) else { assert false; return }
-    assert peer.x + peer.w <= toggle.x && toggle.x + toggle.w <= pex.x && pex.x + pex.w <= 960.0
+    assert peer.x + peer.w <= dht.x && dht.x + dht.w <= 960.0 && dht.y + dht.h <= toggle.y
+    assert toggle.x + toggle.w <= pex.x && pex.x + pex.w <= 960.0
     assert toggle.y + toggle.h <= submit.y && submit.y + submit.h <= 640.0
     let x = toggle.x + 5.0
     let y = toggle.y + 5.0
@@ -370,6 +375,17 @@ test "discovery controls fit the minimum window and announce requires a click" {
     scene.input_with(mut s, .Down { x: current.x + 5.0, y }, draw, on)
     scene.input_with(mut s, .Up { x: current.x + 5.0, y }, draw, on)
     assert s.announce && s.pex
+    update(mut s, .Mode(false))
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let .Some(web) = scene.rect_of(options.child("web")) else { assert false; return }
+    assert web.x + web.w <= 960.0 && web.y + web.h < submit.y
+    scene.input_with(mut s, .Down { x: web.x + 5.0, y: web.y + 5.0 }, draw, on)
+    scene.input_with(mut s, .Up { x: web.x + 5.0, y: web.y + 5.0 }, draw, on)
+    assert s.web_seed
+    update(mut s, .Dht("[::1]:2"))
+    update(mut s, .Cancel)
+    assert !s.web_seed && s.dht.is_empty()
 }
 
 test "peer signals preserve missing values, measured zeroes and transport scope" {
@@ -397,6 +413,14 @@ test "peer signals preserve missing values, measured zeroes and transport scope"
     peer.unchoked = .Some(false)
     peer.pending = .Some(0)
     assert peer_link(peer) == "TCP · v1" && peer_signal(peer).is_empty()
+    assert peer_source(peer).is_empty()
+    peer.direction = "outbound"
+    peer.source = "dht"
+    assert peer_source(peer) == "DHT"
+    peer.source = "tracker"
+    assert peer_source(peer) == "Tracker"
+    peer.source = "newer"
+    assert peer_source(peer).is_empty()
     assert peer_slot(peer) == "Choked" && peer_queue(peer) == "0 pending"
 }
 
@@ -482,9 +506,154 @@ test "tracker inspector distinguishes legacy, disabled, active and private PEX" 
     let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
     let panel = ui.key("root").child("main").child("inspector").child("trackers-${s.selected}").child("discovery")
     let .Some(left) = scene.rect_of(panel.child("trackers")) else { assert false; return }
-    let counts = panel.child("pex").child("counts")
-    let .Some(first) = scene.rect_of(counts.child("Received")) else { assert false; return }
-    let .Some(last) = scene.rect_of(counts.child("Dials")) else { assert false; return }
-    assert left.x + left.w <= first.x && first.x + first.w <= last.x
-    assert last.x + last.w <= 960.0 && last.y + last.h <= 640.0
+    let .Some(counts) = scene.rect_of(panel.child("pex").child("facts")) else { assert false; return }
+    assert left.y + left.h <= counts.y && counts.x + counts.w <= 960.0
+}
+
+test "public import accepts one loopback bootstrap and only downloads use HTTP mirrors" {
+    let s = fixture()
+    update(mut s, .Open(.AddForm))
+    update(mut s, .Metadata("/files/map.torrent"))
+    update(mut s, .Root("/files"))
+    assert !s.web_seed && s.dht.is_empty()
+    update(mut s, .WebSeed)
+    assert !s.web_seed
+    for invalid in ["localhost:1", "127.0.0.1:0", "[::1]:65536", "127.0.0.1:1,127.0.0.1:2", "192.0.2.1:80"] {
+        update(mut s, .Dht(invalid.clone()))
+        update(mut s, .Submit)
+        assert s.queued.is_none() && s.notice.starts_with("DHT:")
+    }
+    update(mut s, .Dht(" [::1]:6881 "))
+    update(mut s, .Submit)
+    let .Some(seed) = std.mem.replace(mut s.queued, .None) else { assert false; return }
+    let .Ok(first) = try std.json.decode<Add>(seed.body) else { assert false; return }
+    assert first.dht == "[::1]:6881" && !first.web_seed && first.mode == "seed"
+    update(mut s, .Mode(false))
+    update(mut s, .WebSeed)
+    update(mut s, .Mode(true))
+    assert !s.web_seed
+    update(mut s, .Mode(false))
+    update(mut s, .WebSeed)
+    update(mut s, .Dht("127.0.0.1:65535"))
+    let scene = ui.Scene.open<Msg>(256, 960.0, 640.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let node = ui.key("root").child("main").child("inspector").child("discovery").child("bootstrap").child("dht")
+    let .Some(box) = scene.rect_of(node) else { assert false; return }
+    scene.input_with(mut s, .Down { x: box.x + 5.0, y: box.y + 5.0 }, draw, on)
+    scene.input_with(mut s, .Up { x: box.x + 5.0, y: box.y + 5.0 }, draw, on)
+    assert scene.focused() == node
+    // Linux sends Super as bit 3 and Ctrl as bit 0 in Blood host events.
+    let enter = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 8, a: ui.engine.HOST_KEY_ENTER, b: 0, t_ns: 1 }
+    let _ = ui.engine.dispatch_host_event_with(enter, mut scene, mut s, draw, on)
+    assert s.queued.is_none() && scene.focused() == node
+    enter.mods = 1
+    enter.t_ns = 2
+    assert ui.engine.dispatch_host_event_with(enter, mut scene, mut s, draw, on)
+    let .Some(download) = std.mem.replace(mut s.queued, .None) else { assert false; return }
+    let .Ok(second) = try std.json.decode<Add>(download.body) else { assert false; return }
+    assert second.dht == "127.0.0.1:65535" && second.web_seed && !second.pex && !second.announce
+    s.writing = true
+    receive(mut s, .Failed("Private torrents require trackers only."), 11)
+    assert s.panel is .AddForm && s.notice.starts_with("Private") && s.web_seed
+    update(mut s, .Metadata("/files/another.torrent"))
+    assert !s.web_seed && s.dht.is_empty()
+    update(mut s, .Cancel)
+    assert !s.web_seed && s.dht.is_empty()
+}
+
+test "compact discovery renders daemon status and counters, private transfers stay tracker only" {
+    let s = fixture()
+    let prefix = r#""private_torrent":false"#
+    let extra = r#""private_torrent":false,"dht":true,"dht_queries":10,"dht_replies":6,"dht_dials":3,"dht_status":"Waiting for replies","web_seed":true,"web_seed_mirrors":2,"web_seed_requests":14,"web_seed_failures":1,"web_seed_bytes":16384,"web_seed_status":"All mirrors failed verification""#
+    let .Some(data) = decode(example().replace(prefix, extra)) else { assert false; return }
+    accept(mut s, move data, 11)
+    let t = s.data.transfers[0].clone()
+    assert t.dht && t.dht_queries == 10 && t.dht_replies == 6 && t.dht_dials == 3 && t.dht_status == "Waiting for replies"
+    assert dht_facts(t) == "10 queries · 6 replies · 3 dials"
+    t.dht_timeouts = .Some(1)
+    assert dht_facts(t) == "10 queries · 6 replies · 3 dials · 1 timeout"
+    t.dht_dials = 1
+    t.dht_timeouts = .Some(0)
+    assert dht_facts(t) == "10 queries · 6 replies · 1 dial · 0 timeouts"
+    assert t.web_seed && t.web_seed_status == "All mirrors failed verification"
+    assert web_facts(t) == "2 mirrors · 14 requests · 1 failure · 16.0 KiB"
+    s.data.read_only = true
+    update(mut s, .Open(.AddForm))
+    update(mut s, .Dht("127.0.0.1:1"))
+    update(mut s, .WebSeed)
+    assert s.dht.is_empty() && !s.web_seed && !writable(s)
+    update(mut s, .Open(.Trackers))
+    let panel = ui.key("root").child("main").child("inspector").child("trackers-${t.id}").child("discovery")
+    for private in [false, true] {
+        s.data.transfers[0].private_torrent = private
+        let scene = ui.Scene.open<Msg>(256, 960.0, 640.0)
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+        assert scene.rect_of(panel.child("trackers")).is_some()
+        assert scene.rect_of(panel.child("dht")).is_some() == !private
+        assert scene.rect_of(panel.child("web")).is_some() == !private
+        if !private {
+            let .Some(web) = scene.rect_of(panel.child("web")) else { assert false; return }
+            assert web.y + web.h <= 640.0 && web.x + web.w <= 960.0
+        }
+    }
+}
+
+test "primary Enter focuses the first invalid import field and reports that field" {
+    let s = fixture()
+    update(mut s, .Open(.AddForm))
+    update(mut s, .Metadata("relative.torrent"))
+    update(mut s, .Root("relative"))
+    update(mut s, .Connect("bad peer"))
+    update(mut s, .Dht("bad node"))
+    let scene = ui.Scene.open<Msg>(256, 960.0, 640.0)
+    let shell = ui.FakeShell {}
+    let form = ui.key("root").child("main").child("inspector")
+    let fields = [
+        form.child("paths").child("torrent").child("metadata"),
+        form.child("paths").child("destination").child("data"),
+        form.child("discovery").child("manual").child("peer"),
+        form.child("discovery").child("bootstrap").child("dht")
+    ]
+    let labels = ["Torrent file:", "Data root:", "Local peer:", "DHT:"]
+    for i in 0..4 {
+        scene.invalidate()
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+        scene.input_with(mut s, .Key { key: .Enter, mods: ui.engine.mac_mods(1) }, draw, on)
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+        assert s.queued.is_none() && s.notice.starts_with(labels[i])
+        assert scene.focused() == fields[i]
+        if i == 0 { update(mut s, .Metadata("/data/file.torrent")) }
+        if i == 1 {
+            update(mut s, .Root("/data"))
+            update(mut s, .Connect("bad peer"))
+            update(mut s, .Dht("bad node"))
+        }
+        if i == 2 { update(mut s, .Connect("")) }
+    }
+}
+
+test "private discovery policy wraps beside Dismiss without hiding import actions" {
+    let s = fixture()
+    update(mut s, .Open(.AddForm))
+    s.writing = true
+    receive(mut s, .Failed("Private transfers require tracker discovery only. Clear the peer and DHT node, and disable peer exchange and web seeds."), 11)
+    let snap = s.data.clone()
+    accept(mut s, move snap, 12)
+    let scene = ui.Scene.open<Msg>(256, 960.0, 640.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let main = ui.key("root").child("main")
+    let notice = main.child("notice")
+    let .Some(text) = scene.rect_of(notice.child("message")) else { assert false; return }
+    let .Some(close) = scene.rect_of(notice.child("close")) else { assert false; return }
+    let .Some(bar) = scene.rect_of(notice) else { assert false; return }
+    let .Some(submit) = scene.rect_of(main.child("inspector").child("submit").child("submit")) else { assert false; return }
+    assert text.h > 20.0 && text.y + text.h <= bar.y + bar.h
+    assert text.x + text.w <= close.x && close.x + close.w <= 960.0
+    assert submit.y + submit.h <= 640.0
+    scene.input_with(mut s, .Down { x: close.x + 5.0, y: close.y + 5.0 }, draw, on)
+    scene.input_with(mut s, .Up { x: close.x + 5.0, y: close.y + 5.0 }, draw, on)
+    assert s.notice.is_empty() && s.panel is .AddForm
 }

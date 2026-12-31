@@ -48,24 +48,62 @@ test "disposable Unix daemon accepts desktop commands and preserves the payload"
         assert std.sys.Fs.exists("$dir/data/Operator controls.bin") ?? false
 
         let .Some(peer) = std.sys.Env.var("TYPEBT_TEST_PEER") else { assert false; return }
+        let .Some(node) = std.sys.Env.var("TYPEBT_TEST_DHT") else { assert false; return }
         accept(mut state, move after, 4)
-        for name in ["Manual.bin", "Tracked.bin"] {
+        update(mut state, .Open(.AddForm))
+        update(mut state, .Metadata("$dir/data/Private.bin.torrent"))
+        update(mut state, .Root("$dir/data"))
+        update(mut state, .Mode(false))
+        update(mut state, .Pex)
+        update(mut state, .Submit)
+        let .Some(private_req) = std.mem.replace(mut state.queued, .None) else { assert false; return }
+        let .Ok(.Failed(policy)) = try exchange(target, path, private_req, input) else { assert false; return }
+        assert policy.contains("Private") && policy.contains("tracker")
+        state.writing = true
+        receive(mut state, .Failed(policy.clone()), 4)
+        assert state.notice == policy && state.panel is .AddForm && state.pex
+        update(mut state, .Metadata("$dir/data/Manual.bin.torrent"))
+        assert state.notice.is_empty() && !state.pex
+        update(mut state, .Cancel)
+        let .Ok(.Data(clean)) = try exchange(target, path, Request {}, input) else { assert false; return }
+        assert clean.transfers.is_empty()
+        accept(mut state, move clean, 5)
+        for name in ["Manual.bin", "Tracked.bin", "Web.bin", "DHT.bin"] {
             update(mut state, .Open(.AddForm))
             update(mut state, .Metadata("$dir/data/$name.torrent"))
             update(mut state, .Root("$dir/data"))
             update(mut state, .Mode(false))
             if name == "Manual.bin" {
+                // This torrent lists no mirror. Keep the form editable on rejection.
+                update(mut state, .WebSeed)
+                update(mut state, .Submit)
+                let .Some(bad) = std.mem.replace(mut state.queued, .None) else { assert false; return }
+                let .Ok(.Failed(reason)) = try exchange(target, path, bad, input) else { assert false; return }
+                assert reason.contains("Web seeds")
+                update(mut state, .WebSeed)
                 update(mut state, .Connect(peer.clone()))
                 if supports_pex { update(mut state, .Pex) }
             }
-            else { update(mut state, .Announce) }
+            else if name == "Tracked.bin" { update(mut state, .Announce) }
+            else if name == "Web.bin" { update(mut state, .WebSeed) }
+            else { update(mut state, .Dht(node.clone())) }
             update(mut state, .Submit)
             let .Some(req) = std.mem.replace(mut state.queued, .None) else { assert false; return }
             let .Ok(.Accepted) = try exchange(target, path, req, input) else { assert false; return }
             state.writing = true
             receive(mut state, .Accepted, 5)
-            assert !state.pex
+            assert !state.pex && !state.web_seed && state.dht.is_empty()
             let .Ok(.Data(live)) = try exchange(target, path, Request {}, input) else { assert false; return }
+            if name == "Web.bin" {
+                assert live.transfers.len() == 3
+                for t in live.transfers {
+                    if t.name == name { assert t.web_seed && t.web_seed_mirrors == 1 }
+                }
+            }
+            for t in live.transfers {
+                assert t.dht == (t.name == "DHT.bin")
+                if t.dht { assert !t.dht_status.is_empty() && !t.web_seed && t.tracker_count == 0 }
+            }
             if supports_pex {
                 for t in live.transfers { assert t.pex == .Some(t.name == "Manual.bin") }
             }

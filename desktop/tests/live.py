@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import selectors
 import shutil
 import socket
@@ -92,7 +93,7 @@ class Lab:
         metadata = self.data / (name + ".torrent")
         metadata.write_bytes(encode({"info": info}))
         if stage_only:
-            return
+            return hashlib.sha1(encode(info)).hexdigest()
         self.request("transfers", post=True, body={
             "metadata": str(metadata), "root": str(self.data), "mode": mode, "connect": "",
         })
@@ -177,7 +178,7 @@ def reader(port, info_hash):
                 raise errors[0]
 
 
-def render(client, lab, directory, name):
+def render(client, lab, directory, name, count=10):
     viewer = name in ("viewer", "files", "trackers")
     role = "--viewer" if viewer else "--state"
     png = directory / (name + ".png")
@@ -185,7 +186,7 @@ def render(client, lab, directory, name):
     if name not in ("activity", "viewer"):
         args.append("--" + name)
     result = subprocess.run(args, timeout=20, stderr=subprocess.PIPE, text=True)
-    summary = f"captured transfers=10 read_only={str(viewer).lower()}"
+    summary = f"captured transfers={count} read_only={str(viewer).lower()}"
     if name in ("peers", "compact-peers"):
         summary += " peers=2"
     if name == "files":
@@ -195,20 +196,99 @@ def render(client, lab, directory, name):
     with png.open("rb") as stream:
         check(stream.read(8) == b"\x89PNG\r\n\x1a\n", "invalid PNG")
         stream.seek(16)
-        size = (1920, 1280) if name in ("compact-peers", "trackers", "add") else (2640, 1680)
+        size = (1920, 1280) if name in ("compact-peers", "trackers", "add", "add-error") else (2640, 1680)
         check(struct.unpack("!II", stream.read(8)) == size, "unexpected viewport")
     print(name + ": " + summary)
 
 
-def discovery(binary, lab, directory):
-    # Two distinct hashes and two independent discovery paths. Only the
-    # loopback tracker gives the downloader the endpoint for Tracked.bin.
+def dht_download(node, lab, digest):
+    """Script the daemon's read-only KRPC exchange on private loopback."""
+    route = f"transfers/{digest}"
+    target = bytes.fromhex(digest)
+    token = b"desktop"
+    node_id = hashlib.sha1(b"desktop fixture").digest()
+    node.settimeout(5)
+
+    def transfer(rows):
+        return next(r for r in rows if r["id"] == digest)
+
+    def query(method):
+        raw, sender = node.recvfrom(1501)
+        # Match the entire bencoded query, leaving only the binary IDs variable.
+        ids = re.fullmatch(rb"d1:ad2:id20:(.{20}).*1:t12:(.{12})1:y1:qe", raw, re.S)
+        check(ids and sender == ("127.0.0.1", transfer(lab.snapshot())["listen_port"]),
+              "unexpected DHT query or sender")
+        identity, tx = ids.groups()
+        args = {"id": identity, "info_hash": target}
+        if method == "get_peers":
+            args["want"] = ["n4"]
+        else:
+            args.update(port=sender[1], token=token)
+        check(raw == encode({"a": args, "q": method, "ro": 1, "t": tx, "y": "q"}),
+              f"invalid {method} query")
+        return tx, sender
+
+    def reply(request, **fields):
+        tx, sender = request
+        node.sendto(encode({"t": tx, "y": "r", "r": {"id": node_id, **fields}}), sender)
+
+    pending = query("get_peers")
+    lab.request(route + "/pause", post=True)
+    paused = transfer(lab.wait(lambda rows: transfer(rows)["state"] == "paused"))
+    check(paused["dht_status"] == "Discovery paused", "DHT did not pause")
+    # A late reply must trigger neither an announce nor a peer connection.
+    with socket.create_server(("127.0.0.1", 0)) as listener, selectors.DefaultSelector() as events:
+        events.register(listener, selectors.EVENT_READ)
+        events.register(node, selectors.EVENT_READ)
+        contact = socket.inet_aton("127.0.0.1") + struct.pack("!H", listener.getsockname()[1])
+        reply(pending, token=token, values=[contact])
+        check(not events.select(2.2), "DHT contact while paused")
+    keys = ("dht_queries", "dht_replies", "dht_dials", "dht_timeouts")
+    after = transfer(lab.snapshot(viewer=True))
+    check(after["state"] == "paused" and all(after.get(k) == paused.get(k) for k in keys),
+          "DHT counters changed while paused")
+    lab.request(route + "/resume", post=True)
+    # Hold the peer handshake until the daemon has processed the announce.
+    # A fast loopback download can otherwise finish during the lookup.
+    with socket.create_server(("127.0.0.1", 0)) as source:
+        source.settimeout(5)
+        contact = socket.inet_aton("127.0.0.1") + struct.pack("!H", source.getsockname()[1])
+        reply(query("get_peers"), token=token, values=[contact])
+        reply(query("announce_peer"))
+        lab.wait(lambda rows: transfer(rows)["dht_status"] == "Announce confirmed")
+        with source.accept()[0] as peer, peer.makefile("rb") as stream:
+            peer.settimeout(5)
+            hello = b"\x13BitTorrent protocol" + bytes(8) + target
+            check(stream.read(68)[28:48] == target, "DHT peer requested another torrent")
+            peer.sendall(hello + b"-TB0001-dht-seed-001" + struct.pack("!IBBIB", 2, 5, 0xf0, 1, 1))
+            served = set()
+            while len(served) < 4:
+                size, = struct.unpack("!I", stream.read(4))
+                check(size <= 64, "unexpected DHT peer message")
+                message = stream.read(size)
+                if message[:1] != b"\x06":
+                    continue
+                index, offset, length = struct.unpack("!III", message[1:])
+                check(index < 4 and offset == 0 and length == BLOCK, "unexpected block request")
+                peer.sendall(struct.pack("!IBII", 9 + BLOCK, 7, index, offset) + DATA)
+                served.add(index)
+            row = transfer(lab.wait(lambda rows: transfer(rows)["state"] == "seeding"))
+    check(row["dht"] and row["dht_status"] == "Announce confirmed"
+          and [row[k] for k in keys[:3]] == [3, 2, 1]
+          and row.get("dht_timeouts", 0) == 0, "unexpected DHT accounting")
+    print(f"DHT: {row['dht_status']}, 3 queries, 2 replies, 1 dial, "
+          f"timeouts={row.get('dht_timeouts', 'unreported')}; paused UDP/TCP quiet for 2.2 s")
+
+
+def discovery(binary, lab, directory, client):
+    # Independent sources: manual peer, tracker, HTTP mirror and UDP DHT.
     source = directory / "source"
     source.mkdir()
     seed = Lab(source)
     with daemon(binary, seed) as port:
         manual = seed.add("Manual.bin", 4)
         tracked = seed.add("Tracked.bin", 4)
+        digest = lab.add("DHT.bin", 4, mode="download", stage_only=True)
         seed.wait(lambda rows: len(rows) == 2 and all(r["state"] == "seeding" for r in rows))
         shutil.copyfile(seed.data / "Manual.bin.torrent", lab.data / "Manual.bin.torrent")
         peers = socket.inet_aton("127.0.0.1") + struct.pack("!H", port)
@@ -217,9 +297,31 @@ def discovery(binary, lab, directory):
             def log_message(self, *args):
                 pass
 
+            protocol_version = "HTTP/1.1"
+            timeout = 5
+
             def do_GET(self):
-                body = encode({"interval": 60, "peers": peers})
-                self.send_response(200)
+                if self.path == "/Web.bin":
+                    chunk = self.headers.get("Range", "")
+                    match = re.fullmatch(r"bytes=(\d+)-(\d+)", chunk)
+                    if not match:
+                        self.send_error(416)
+                        return
+                    start, end = map(int, match.groups())
+                    data = DATA * 4
+                    if not 0 <= start <= end < len(data):
+                        self.send_error(416)
+                        return
+                    body = data[start:end + 1]
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+                elif self.path.startswith("/announce?"):
+                    body = encode({"interval": 60, "peers": peers})
+                    self.send_response(200)
+                else:
+                    self.send_error(404)
+                    return
+                self.send_header("Connection", "close")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -228,26 +330,51 @@ def discovery(binary, lab, directory):
             url = f"http://127.0.0.1:{server.server_port}/announce"
             raw = (seed.data / "Tracked.bin.torrent").read_bytes()
             (lab.data / "Tracked.bin.torrent").write_bytes(b"d8:announce" + encode(url) + raw[1:])
+            info = {"name": "Web.bin", "length": 4 * BLOCK, "piece length": BLOCK,
+                    "pieces": hashlib.sha1(DATA).digest() * 4}
+            web = hashlib.sha1(encode(info)).hexdigest()
+            mirror = f"http://127.0.0.1:{server.server_port}/Web.bin"
+            (lab.data / "Web.bin.torrent").write_bytes(encode({"info": info, "url-list": mirror}))
             thread = threading.Thread(target=server.serve_forever, args=(0.05,))
             thread.start()
             try:
-                native_actions(lab, directory, port)
-                rows = lab.wait(lambda rows: len(rows) == 2 and all(r["state"] == "seeding" for r in rows))
-                check({r["id"] for r in rows} == {manual, tracked}, "unexpected download hashes")
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as node:
+                    node.bind(("127.0.0.1", 0))
+                    native_actions(lab, directory, port, node.getsockname()[1])
+                    dht_download(node, lab, digest)
+                rows = lab.wait(lambda rows: len(rows) == 4 and all(r["state"] == "seeding" for r in rows))
+                check({r["id"] for r in rows} == {manual, tracked, web, digest}, "unexpected download hashes")
                 for row in rows:
                     check(row["verified_bytes"] == row["downloaded"] == 4 * BLOCK, "incomplete download")
                     check((row["tracker_success"] > 0) == (row["id"] == tracked), "wrong discovery path")
                     check((lab.data / row["name"]).read_bytes() == DATA * 4, "published data mismatch")
-                    lab.request(f"transfers/{row['id']}/remove", post=True)
-                print("Desktop imports: direct peer and tracker downloads verified and published")
+                    if row["id"] == web:
+                        check(row["web_seed_bytes"] == 4 * BLOCK and row["web_seed_requests"] > 0
+                              and row["web_seed_failures"] == 0, "web seed accounting mismatch")
+                    elif row["id"] != digest:
+                        lab.request(f"transfers/{row['id']}/remove", post=True)
+                check(lab.snapshot(viewer=True)[0]["id"] == digest, "unexpected Discovery selection")
+                render(client, lab, directory, "trackers", count=2)
+                (directory / "trackers.png").rename(directory / "dht.png")
+                lab.request(f"transfers/{digest}/remove", post=True)
+                lab.wait(lambda rows: len(rows) == 1 and rows[0]["id"] == web)
+                render(client, lab, directory, "trackers", count=1)
+                lab.request(f"transfers/{web}/remove", post=True)
+                print("Desktop imports: direct peer, tracker, HTTP web seed and DHT (64 KiB each) verified and published")
             finally:
                 server.shutdown()
                 thread.join()
 
-def native_actions(lab, directory, port):
+
+def native_actions(lab, directory, port, node_port):
     # Compile a test-only entry alongside the real reducer and HTTP transport.
     (directory / "state-alias").symlink_to(lab.state, target_is_directory=True)
     lab.add("Operator controls.bin", 2, stage_only=True)
+    private_info = {"name": "Private.bin", "length": BLOCK, "piece length": BLOCK,
+                    "pieces": hashlib.sha1(DATA).digest(), "private": 1}
+    (lab.data / "Private.bin.torrent").write_bytes(encode({
+        "info": private_info, "announce": "http://127.0.0.1:1/announce",
+    }))
     workspace = directory / "check"
     shutil.copytree(DESKTOP / "app", workspace / "app")
     for name in ("package.lock", "workspace.blood"):
@@ -256,7 +383,8 @@ def native_actions(lab, directory, port):
     subprocess.run(
         ["blood", "--frozen", "test", "--engine", "native", "-k", "disposable Unix daemon"],
         cwd=workspace, check=True, timeout=90,
-        env={**os.environ, "TYPEBT_TEST_DIR": str(directory), "TYPEBT_TEST_PEER": f"127.0.0.1:{port}", "BLOOD_DB": str(directory / "db")},
+        env={**os.environ, "TYPEBT_TEST_DIR": str(directory), "TYPEBT_TEST_PEER": f"127.0.0.1:{port}",
+             "TYPEBT_TEST_DHT": f"127.0.0.1:{node_port}", "BLOOD_DB": str(directory / "db")},
     )
     check((lab.data / "Operator controls.bin").read_bytes() == DATA * 2, "native removal changed payload")
 
@@ -319,7 +447,7 @@ def exercise(client, lab, port, directory, peer_binary):
     lab.wait(lambda rows: not rows[0]["peer_list"])
     render(client, lab, directory, "viewer")
     render(client, lab, directory, "add")
-    render(client, lab, directory, "trackers")
+    render(client, lab, directory, "add-error")
     if peer_binary:
         with reader(port, first):
             peer_review(client, lab, directory, port, peer_binary)
@@ -347,13 +475,15 @@ def main():
         binary = args.daemon.resolve()
         if args.native_actions:
             with daemon(binary, lab):
-                discovery(binary, lab, directory)
+                discovery(binary, lab, directory, args.client.resolve())
         with daemon(binary, lab, utp=args.utp_peers) as port:
             exercise(args.client.resolve(), lab, port, directory, binary if args.utp_peers else None)
         if args.review:
             review = DESKTOP / ".tools/review"
             review.mkdir(exist_ok=True)
-            names = ["activity", "dark", "files", "viewer"]
+            names = ["activity", "dark", "files", "viewer", "add", "add-error"]
+            if args.native_actions:
+                names.extend(["trackers", "dht"])
             if args.utp_peers:
                 names.extend(["peers", "compact-peers"])
             for name in names:

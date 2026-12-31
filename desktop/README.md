@@ -24,10 +24,19 @@ shows the daemon's reason, peer and tracker details, and files in pages of
 128. Activity keeps up to 60 seconds of observations for the selection.
 Blank time before the first sample means there is no history. **Add torrent**
 takes absolute metadata and data paths inside the daemon's allowed root.
-For direct discovery, enter `127.0.0.1:PORT` or `[::1]:PORT` (1–65535).
-Tracker announcements are off by default. Private torrents require loopback
-tracker discovery and a blank peer field. **Remove** keeps the payload.
-Cancel withdraws a queued request until the client dispatches it.
+Press **Ctrl/Cmd+Enter** to submit or **Escape** to cancel.
+
+All discovery options start off. For public torrents, you can enter one
+local peer and one DHT bootstrap address. Each accepts `127.0.0.1:PORT` or
+`[::1]:PORT` (1–65535). The DHT node must match the daemon’s listening address family. In download mode,
+**HTTP seeds from torrent** permits loopback HTTP mirrors listed in the
+metadata. Changing the torrent file resets discovery options. Switching
+to seed mode clears the HTTP option.
+
+For private torrents, enable trackers only and leave both addresses blank.
+The daemon checks the metadata when it receives the import. **Discovery**
+shows tracker, peer exchange, DHT and web seed status for public transfers.
+**Remove** keeps the payload. Cancel withdraws a queued request until the client dispatches it.
 
 **Peers** shows transport and BitTorrent version for each connection.
 Interest, upload slots and pending requests describe what this peer wants
@@ -80,8 +89,12 @@ temporary copy of the desktop sources. That test drives the desktop reducer
 and transport through add, pause, resume, recheck, remove and a viewer read.
 It also rejects a symlinked state directory. A second disposable daemon
 seeds two generated downloads. One uses a direct peer and one discovers
-the seed through a local HTTP tracker. The harness verifies both published
-files byte for byte.
+the seed through a local HTTP tracker. A third download uses only HTTP byte
+ranges from a generated loopback mirror. A fourth discovers its peer through
+a local UDP DHT node. The harness pauses the lookup, sends a late reply and
+checks for 2.2 seconds that no UDP announce or TCP connection follows.
+After resume it checks the announce, counters and published bytes. All four
+downloads are compared byte for byte. Use a daemon with web seed and DHT support.
 
 The Python harness starts a fresh daemon, generates torrents and payloads,
 checks viewer write denial and removal safety, and connects a local peer
@@ -99,12 +112,15 @@ With `--review`, these 2640×1680 PNGs remain under `desktop/.tools/review/`:
 - `viewer.png`: read-only activity after the peer disconnects.
 
 For a daemon with µTP support, add `--utp-peers` to the offline command.
-For example, `desktop/tests/offline --review --utp-peers --daemon /workspace/build/typebtd-utp`
+For example, `desktop/tests/offline --review --utp-peers --daemon /workspace/build/typebtd-dht`
 uses the specified binary inside Dogrun. A TCP reader and a second µTP
 seed connect to the same transfer. The harness saves `peers.png` at
 1320×840 and `compact-peers.png` at 960×640, both at 2× scale.
 
-The harness also renders the add form and discards that image.
+The compact renders (960×640 at 2×) include the download form (`add.png`)
+and a fixed long private-torrent warning (`add-error.png`). The native action
+test also checks a real private import rejection. With native actions enabled,
+`dht.png` and `trackers.png` show Discovery for the DHT and web seed downloads.
 The test waits for live observations or the requested file page. Rates,
 timings and progress at pause can vary. Omit `--review` to discard new
 captures. Keep the binary and PNGs out of Git.

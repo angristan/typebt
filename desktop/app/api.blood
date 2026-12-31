@@ -8,6 +8,8 @@ priv struct Add {
     connect: str = ""
     announce: bool = false
     pex: bool = false
+    web_seed: bool = false
+    dht: str = ""
 }
 
 priv struct Request {

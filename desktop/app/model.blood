@@ -4,6 +4,7 @@ namespace ribbon
 priv struct Peer {
     address: str
     direction: str
+    source: str = ""
     transport: str = ""
     protocol: str = ""
     unchoked: Option<bool> = .None
@@ -56,6 +57,18 @@ priv struct Transfer {
     pex_received: u64 = 0
     pex_sent: u64 = 0
     pex_dials: u64 = 0
+    web_seed: bool = false
+    web_seed_mirrors: u64 = 0
+    web_seed_requests: u64 = 0
+    web_seed_failures: u64 = 0
+    web_seed_bytes: u64 = 0
+    web_seed_status: str = ""
+    dht: bool = false
+    dht_queries: u64 = 0
+    dht_replies: u64 = 0
+    dht_dials: u64 = 0
+    dht_timeouts: Option<u64> = .None
+    dht_status: str = ""
     peer_list: Vec<Peer>
     file_count: u64
     files_deferred: bool = false
@@ -105,6 +118,7 @@ priv fn decode(body: str) -> Option<Snapshot> {
     let ids = Set.new<str>()
     for t in snap.transfers {
         if t.files_deferred && !t.files.is_empty() { return .None }
+        if t.private_torrent && (t.dht || t.web_seed || t.pex == .Some(true)) { return .None }
         if t.files.len() > t.file_count || (t.id.len() != 40 && t.id.len() != 64) || !hex(t.id) || !ids.insert(t.id.clone()) || t.verified_bytes > t.size ||
             t.verified_pieces > t.pieces || title(t.state).is_empty() || t.state == "all" { return .None }
         for p in t.peer_list {

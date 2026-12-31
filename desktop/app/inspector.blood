@@ -11,26 +11,33 @@ priv fn add_form(s: State, mut v: ui.View<Msg>) {
         v.col("torrent", ui.Box { gap: 6.0 }) { mut v =>
             label(mut v, "Torrent file", 13.0, s.colors.muted)
             field(s, mut v, "metadata", "/path/to/file.torrent", s.metadata, .Fill, { move p => Msg.Metadata(move p) })
+            v.describe_label("Torrent file")
         }
         v.col("destination", ui.Box { gap: 6.0 }) { mut v =>
             label(mut v, "Data root", 13.0, s.colors.muted)
             field(s, mut v, "data", "/path/to/directory", s.root, .Fill, { move p => Msg.Root(move p) })
+            v.describe_label("Data root")
         }
     }
     v.row("discovery", ui.Box { gap: 16.0, align: .End }) { mut v =>
         v.col("manual", ui.Box { gap: 6.0 }) { mut v =>
             label(mut v, "Local peer (optional)", 13.0, s.colors.muted)
             field(s, mut v, "peer", "127.0.0.1:PORT or [::1]:PORT", s.connect, .Fill, { move p => Msg.Connect(move p) })
+            v.describe_label("Local peer (optional)")
         }
-        v.col("tracker", ui.Box { gap: 6.0 }) { mut v =>
-            label(mut v, "Loopback discovery", 13.0, s.colors.muted)
-            v.row("options", ui.Box { gap: 8.0 }) { mut v =>
-                discovery_toggle(s, mut v, "announce", "Trackers", s.announce, .Announce)
-                discovery_toggle(s, mut v, "pex", "Peer exchange", s.pex, .Pex)
-            }
+        v.col("bootstrap", ui.Box { gap: 6.0 }) { mut v =>
+            label(mut v, "DHT bootstrap (optional)", 13.0, s.colors.muted)
+            field(s, mut v, "dht", "127.0.0.1:PORT or [::1]:PORT", s.dht, .Fill, { move p => Msg.Dht(move p) })
+            v.describe_label("DHT bootstrap (optional)")
         }
     }
-    label(mut v, "Private torrents: enable trackers only. Leave the peer blank and peer exchange (PEX) off.", 13.0, s.colors.muted)
+    v.row("options", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        label(mut v, "Loopback only", 13.0, s.colors.muted)
+        discovery_toggle(s, mut v, "announce", "Trackers", s.announce, .Announce)
+        discovery_toggle(s, mut v, "pex", "Peer exchange", s.pex, .Pex)
+        if !s.seed { discovery_toggle(s, mut v, "web", "HTTP seeds from torrent", s.web_seed, .WebSeed) }
+    }
+    label(mut v, "Private torrents: turn on trackers only. Leave both addresses blank.", 13.0, s.colors.muted)
     v.row("submit", ui.Box { gap: 10.0, align: .Center }) { mut v =>
         cell(mut v, "hint", "Use absolute paths under the allowed root.", 0.0, s.colors.muted)
         if !s.writing { button(s, mut v, "cancel", "Cancel", .Cancel) }
@@ -55,31 +62,61 @@ priv fn pex_status(t: Transfer) -> str {
     if enabled { "Enabled" } else { "Off" }
 }
 
+priv struct DiscoveryRow {
+    name: str
+    status: str
+    facts: str
+}
+
+priv fn discovery_row(s: State, mut v: ui.View<Msg>, key: str, row: DiscoveryRow) {
+    v.row(key, ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        cell(mut v, "name", row.name, 142.0, s.colors.ink, 14.0, true)
+        let style = v.style(ui.Style { color: .Some(rgb(s.colors.ink)), font: font(13.0, false) })
+        v.text_box("status", row.status, .Fill, .Hug, style)
+        let secondary = v.style(ui.Style { color: .Some(rgb(s.colors.muted)), font: font(13.0, false) })
+        v.text_box("facts", row.facts, .fixed(if v.width() < 1140.0 { 334.0 } else { 444.0 }), .Hug, secondary)
+    }
+}
+
+priv fn dht_facts(t: Transfer) -> str {
+    if !t.dht { return "" }
+    let queries = if t.dht_queries == 1 { "1 query" } else { "${t.dht_queries} queries" }
+    let replies = if t.dht_replies == 1 { "1 reply" } else { "${t.dht_replies} replies" }
+    let dials = if t.dht_dials == 1 { "1 dial" } else { "${t.dht_dials} dials" }
+    let summary = "$queries · $replies · $dials"
+    let .Some(n) = t.dht_timeouts else { return summary }
+    if n == 1 { "$summary · 1 timeout" } else { "$summary · $n timeouts" }
+}
+
+priv fn web_facts(t: Transfer) -> str {
+    let mirrors = if t.web_seed_mirrors == 1 { "1 mirror" } else { "${t.web_seed_mirrors} mirrors" }
+    let requests = if t.web_seed_requests == 1 { "1 request" } else { "${t.web_seed_requests} requests" }
+    let failures = if t.web_seed_failures == 1 { "1 failure" } else { "${t.web_seed_failures} failures" }
+    "$mirrors · $requests · $failures · ${bytes(t.web_seed_bytes)}"
+}
+
 priv fn discovery_details(s: State, t: Transfer, mut v: ui.View<Msg>) {
-    v.row("discovery", ui.Box { gap: 24.0 }) { mut v =>
-        v.col("trackers", ui.Box { gap: 8.0 }) { mut v =>
-            label(mut v, "Trackers", 16.0, s.colors.ink, true)
-            label(mut v, if t.tracker_status.is_empty() { "Status unavailable" } else { t.tracker_status.clone() }, 14.0, s.colors.ink)
-            let count = if t.tracker_count == 1 { "1 tracker" } else { "${t.tracker_count} trackers" }
-            label(mut v, "$count listed   ·   Listen port ${t.listen_port}", 13.0, s.colors.muted)
-            label(mut v, if t.private_torrent { "Private torrent" } else { "Public torrent" }, 13.0, s.colors.muted)
-        }
-        v.col("pex", ui.Box { gap: 8.0 }) { mut v =>
-            label(mut v, "Peer exchange (PEX)", 16.0, s.colors.ink, true)
-            let active = t.pex == .Some(true) && !t.private_torrent
-            label(mut v, pex_status(t), 14.0, if active { s.colors.up } else { s.colors.muted }, active)
-            if t.pex.is_some() && !t.private_torrent {
-                v.row("counts", ui.Box { gap: 12.0 }) { mut v =>
-                    let labels = ["Received", "Sent", "Dials"]
-                    let counts = [t.pex_received, t.pex_sent, t.pex_dials]
-                    for i in 0..3 {
-                        v.col(labels[i], ui.Box { gap: 4.0 }) { mut v =>
-                            label(mut v, labels[i], 13.0, s.colors.muted)
-                            label(mut v, "${counts[i]}", 14.0, s.colors.ink, true)
-                        }
-                    }
-                }
-            }
+    v.col("discovery", ui.Box { gap: 9.0 }) { mut v =>
+        let status = if t.tracker_status.is_empty() { "Status unavailable" }
+        else if t.tracker_status == "Discovery off" { "Off" }
+        else { t.tracker_status.clone() }
+        let count = if t.tracker_count == 1 { "1 tracker" } else { "${t.tracker_count} trackers" }
+        let scope = if t.private_torrent { "Private" } else { "Public" }
+        discovery_row(s, mut v, "trackers", DiscoveryRow { name: "Trackers", status, facts: "$scope · $count · Port ${t.listen_port}" })
+        if t.private_torrent {
+            label(mut v, "Private torrent · tracker discovery only", 13.0, s.colors.muted)
+        } else {
+            rule(s, mut v, "pex-line")
+            let exchange = if t.pex.is_some() { "${t.pex_received} received · ${t.pex_sent} sent · ${t.pex_dials} dials" } else { "" }
+            discovery_row(s, mut v, "pex", DiscoveryRow { name: "Peer exchange", status: pex_status(t), facts: move exchange })
+            rule(s, mut v, "dht-line")
+            let dht = if !t.dht { "Off" } else if t.dht_status.is_empty() { "Enabled" } else { t.dht_status.clone() }
+            discovery_row(s, mut v, "dht", DiscoveryRow { name: "DHT", status: move dht, facts: dht_facts(t) })
+            rule(s, mut v, "web-line")
+            let web = if !t.web_seed { "Off" } else if t.web_seed_status.is_empty() { "Enabled" } else { t.web_seed_status.clone() }
+            discovery_row(s, mut v, "web", DiscoveryRow {
+                name: "HTTP web seeds", status: move web, facts: if t.web_seed { web_facts(t) } else { "" }
+            })
         }
     }
 }
@@ -179,7 +216,7 @@ priv fn detail(s: State, t: Transfer, mut v: ui.View<Msg>) {
     v.row("tabs", ui.Box { gap: 24.0 }) { mut v =>
         tab(s, mut v, "Activity", s.panel is .Activity, .Activity)
         tab(s, mut v, "Peers", s.panel is .Peers, .Peers)
-        tab(s, mut v, "Trackers", s.panel is .Trackers, .Trackers)
+        tab(s, mut v, "Discovery", s.panel is .Trackers, .Trackers)
         tab(s, mut v, "Files", s.panel is .Files, .Files)
     }
     if s.panel is .Files { file_header(s, t, mut v) }
@@ -202,7 +239,7 @@ priv fn detail(s: State, t: Transfer, mut v: ui.View<Msg>) {
 priv fn inspector(s: State, mut v: ui.View<Msg>) {
     if s.selected.is_empty() && !(s.panel is .AddForm) { return }
     rule(s, mut v, "split")
-    v.col("inspector", ui.Box { h: .fixed(306.0), pad: ui.Insets.xy(24.0, 18.0), gap: if s.panel is .AddForm { 12.0 } else { 16.0 } }) { mut v =>
+    v.col("inspector", ui.Box { h: .fixed(if s.panel is .AddForm { 326.0 } else { 306.0 }), pad: ui.Insets.xy(24.0, 18.0), gap: if s.panel is .AddForm { 9.0 } else { 16.0 } }) { mut v =>
         if s.panel is .AddForm { add_form(s, mut v) }
         else {
             for t in s.data.transfers { if t.id == s.selected { detail(s, t, mut v) } }
@@ -237,6 +274,17 @@ priv fn file_rows(s: State, entries: [Entry], mut v: ui.View<Msg>) {
             if f.padding { label(mut v, "Padding   ", 13.0, s.colors.muted) }
             label(mut v, bytes(f.length), 13.0, s.colors.muted)
         }
+    }
+}
+
+priv fn peer_source(p: Peer) -> str {
+    if p.direction != "outbound" { return "" }
+    match p.source {
+        "pex" => "PEX"
+        "tracker" => "Tracker"
+        "dht" => "DHT"
+        "direct" => "Direct"
+        _ => ""
     }
 }
 
@@ -301,6 +349,8 @@ priv fn peer_rows(s: State, t: Transfer, mut v: ui.View<Msg>) {
             v.row("metrics", ui.Box { gap: 16.0, align: .Center }) { mut v =>
                 let totals = "Sent ${bytes(p.uploaded)}   ·   Received ${bytes(p.downloaded)}"
                 cell(mut v, "totals", totals, 268.0, s.colors.muted, 12.0)
+                let source = peer_source(p)
+                if !source.is_empty() { cell(mut v, "source", source, 60.0, s.colors.muted, 12.0) }
                 if p.transport == "utp" {
                     cell(mut v, "signal", peer_signal(p), 0.0, s.colors.muted, 12.0)
                 }
