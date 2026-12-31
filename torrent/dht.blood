@@ -1,0 +1,246 @@
+namespace torrent
+
+// BEP 32's datagram ceiling applies before parsing or copying any fields.
+// The peer scanner also limits nesting to 16 and the token count to 512.
+pub const DHT_LIMIT: u64 = 1024
+pub const DHT_TRANSACTION_LIMIT: u64 = 32
+pub const DHT_TOKEN_LIMIT: u64 = 128
+pub const DHT_NODE_LIMIT: u64 = 37
+pub const DHT_PEER_LIMIT: u64 = 128
+priv const DHT_VERSION_LIMIT: u64 = 32
+
+/// Both false means no recognized preference. Transport family selection
+/// and all decisions about untrusted contacts belong to the caller.
+@derive(Copy, Eq)
+pub struct DhtWant {
+    pub ipv4: bool = false
+    pub ipv6: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum DhtMethod {
+    Ping
+    FindNode { target: [u8; 20] }
+    GetPeers { info_hash: [u8; 20] }
+    AnnouncePeer { info_hash: [u8; 20], port: u16, implied_port: bool }
+    Unknown
+}
+
+/// Unknown is receive-only (reply with 204). Token is required only for
+/// announce_peer. When implied_port is set, use the datagram source port.
+pub struct DhtQuery {
+    pub transaction: Vec<u8>
+    pub id: [u8; 20]
+    pub method: DhtMethod
+    pub want: DhtWant = DhtWant {}
+    pub token: Vec<u8> = []
+    pub read_only: bool = false
+    pub version: Vec<u8> = []
+}
+
+@derive(Copy, Eq)
+pub struct DhtNode {
+    pub id: [u8; 20]
+    pub address: std.sys.SocketAddr
+}
+
+/// families records nodes/nodes6 presence, including empty strings. When
+/// encoding, nonempty node lists imply their families automatically.
+pub struct DhtReply {
+    pub id: [u8; 20]
+    pub nodes: Vec<DhtNode> = []
+    pub families: DhtWant = DhtWant {}
+    pub values: Vec<std.sys.SocketAddr> = []
+    pub has_values: bool = false
+    pub token: Vec<u8> = []
+    pub version: Vec<u8> = []
+}
+
+/// A remote error is returned only after matching the transaction. Never
+/// retain or interpolate peer-supplied error text, which can echo a token.
+pub enum DhtResult {
+    Reply(DhtReply)
+    Error { code: u16 }
+}
+
+priv fn dht_packet(src: [u8]) -> Index fails { Error } {
+    if src.len() > DHT_LIMIT || src.is_empty() || src[0] != 'd' { fail invalid(0, "invalid KRPC packet") }
+    let tree = Index {}
+    let pos: u64 = 0
+    peer_scan(mut tree, src, mut pos, 0)?
+    if pos != src.len() { fail invalid(pos, "trailing KRPC bytes") }
+    tree
+}
+
+// Unlike metainfo, peer dictionaries do not require sorted keys. peer_scan
+// already rejected duplicates at every depth, including unknown extensions.
+priv fn dht_field(tree: Index, src: [u8], parent: u64, key: str) -> Option<u64> {
+    let end = tree.tokens[parent].next.to_u64()
+    let pos = parent + 1
+    while pos < end {
+        if std.bytes.eq(raw(src, tree.tokens[pos]), key) { return .Some(pos + 1) }
+        pos = tree.tokens[pos + 1].next.to_u64()
+    }
+    .None
+}
+
+priv fn dht_key(tree: Index, src: [u8], parent: u64, key: str) -> u64 fails { Error } {
+    dht_field(tree, src, parent, key) ?? fail invalid(0, "missing KRPC $key")
+}
+
+priv fn dht_bytes(tree: Index, src: [u8], parent: u64, key: str) -> [u8] from { src } fails { Error } {
+    string_value(tree, src, dht_key(tree, src, parent, key)?)?
+}
+
+priv fn dht_copy_id(bytes: [u8]) -> [u8; 20] {
+    let id: [u8; 20] = [0; 20]
+    for i in 0..20 { id[i] = bytes[i] }
+    id
+}
+
+priv fn dht_id(tree: Index, src: [u8], parent: u64, key: str) -> [u8; 20] fails { Error } {
+    let bytes = dht_bytes(tree, src, parent, key)?
+    if bytes.len() != 20 { fail invalid(0, "invalid KRPC $key length") }
+    dht_copy_id(bytes)
+}
+
+priv fn dht_flag(tree: Index, src: [u8], parent: u64, key: str) -> bool fails { Error } {
+    let .Some(pos) = dht_field(tree, src, parent, key) else { return false }
+    let n = unsigned(tree, src, pos)?
+    if n > 1 { fail invalid(0, "invalid KRPC $key flag") }
+    n == 1
+}
+
+priv fn dht_transaction(bytes: [u8]) fails { Error } {
+    if bytes.is_empty() || bytes.len() > DHT_TRANSACTION_LIMIT { fail invalid(0, "invalid KRPC transaction") }
+}
+
+priv fn dht_token(bytes: [u8]) fails { Error } {
+    if bytes.is_empty() || bytes.len() > DHT_TOKEN_LIMIT { fail invalid(0, "invalid KRPC token") }
+}
+
+priv fn dht_version(tree: Index, src: [u8]) -> Vec<u8> fails { Error } {
+    let .Some(pos) = peer_field(tree, src, "v") else { return [] }
+    let value = string_value(tree, src, pos)?
+    if value.len() > DHT_VERSION_LIMIT { fail invalid(0, "oversized KRPC version") }
+    value.to_vec()
+}
+
+priv fn dht_want(tree: Index, src: [u8], args: u64) -> DhtWant fails { Error } {
+    let want = DhtWant {}
+    let .Some(pos) = dht_field(tree, src, args, "want") else { return want }
+    let end = expect(tree, pos, .List)?.next.to_u64()
+    if pos + 1 == end { fail invalid(0, "empty DHT want") }
+    for i in pos + 1..end {
+        let item = string_value(tree, src, i)?
+        if std.bytes.eq(item, "n4") { want.ipv4 = true }
+        if std.bytes.eq(item, "n6") { want.ipv6 = true }
+    }
+    want
+}
+
+pub fn parse_dht_query(src: [u8]) -> DhtQuery fails { Error } {
+    let tree = dht_packet(src)?
+    if !std.bytes.eq(dht_bytes(tree, src, 0, "y")?, "q") ||
+        peer_field(tree, src, "r").is_some() || peer_field(tree, src, "e").is_some() {
+        fail invalid(0, "expected KRPC query")
+    }
+    let t = dht_bytes(tree, src, 0, "t")?
+    dht_transaction(t)?
+    let name = dht_bytes(tree, src, 0, "q")?
+    if name.is_empty() { fail invalid(0, "missing KRPC method") }
+    let args = dht_key(tree, src, 0, "a")?
+    let _ = expect(tree, args, .Dict)?
+    let q = DhtQuery {
+        transaction: t.to_vec(), id: dht_id(tree, src, args, "id")?, method: .Unknown,
+        version: dht_version(tree, src)?, read_only: dht_flag(tree, src, 0, "ro")?
+    }
+    if std.bytes.eq(name, "ping") {
+        q.method = .Ping
+    } else if std.bytes.eq(name, "find_node") {
+        q.method = .FindNode { target: dht_id(tree, src, args, "target")? }
+        q.want = dht_want(tree, src, args)?
+    } else if std.bytes.eq(name, "get_peers") {
+        q.method = .GetPeers { info_hash: dht_id(tree, src, args, "info_hash")? }
+        q.want = dht_want(tree, src, args)?
+    } else if std.bytes.eq(name, "announce_peer") {
+        let implied_port = dht_flag(tree, src, args, "implied_port")?
+        // Preserve valid ports for round trips. With implied_port the
+        // datagram source is authoritative, even if "port" is unusable.
+        let port: u64 = 0
+        if dht_field(tree, src, args, "port") is .Some(pos) {
+            let value = unsigned(tree, src, pos) ?? 0
+            if value <= 65535 { port = value }
+        }
+        if !implied_port && port == 0 { fail invalid(0, "invalid DHT announce port") }
+        let token = dht_bytes(tree, src, args, "token")?
+        dht_token(token)?
+        q.token = token.to_vec()
+        q.method = .AnnouncePeer { info_hash: dht_id(tree, src, args, "info_hash")?, port: port.to_u16(), implied_port }
+    }
+    q
+}
+
+priv fn dht_string(mut out: std.bytes.Bytes, value: [u8]) {
+    out.push_u64(value.len())
+    out.push_byte(':')
+    out.push_bytes(value)
+}
+
+priv fn dht_finish(move out: std.bytes.Bytes, transaction: [u8], version: [u8], kind: u8) -> Vec<u8> fails { Error } {
+    dht_transaction(transaction)?
+    if version.len() > DHT_VERSION_LIMIT { fail invalid(0, "oversized KRPC version") }
+    out.push_str("1:t")
+    dht_string(mut out, transaction)
+    if !version.is_empty() {
+        out.push_str("1:v")
+        dht_string(mut out, version)
+    }
+    out.push_str("1:y1:")
+    out.push_byte(kind)
+    out.push_byte('e')
+    if out.len() > DHT_LIMIT { fail invalid(0, "oversized KRPC packet") }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn dht_query(q: DhtQuery) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("d1:ad2:id20:")
+    out.push_bytes(q.id)
+    let name = match q.method {
+        .Ping => "ping"
+        .FindNode { target } => {
+            out.push_str("6:target20:")
+            out.push_bytes(target)
+            "find_node"
+        }
+        .GetPeers { info_hash } => {
+            out.push_str("9:info_hash20:")
+            out.push_bytes(info_hash)
+            "get_peers"
+        }
+        .AnnouncePeer { info_hash, port, implied_port } => {
+            dht_token(q.token)?
+            if implied_port { out.push_str("12:implied_porti1e") }
+            else if port == 0 { fail invalid(0, "invalid DHT announce port") }
+            out.push_str("9:info_hash20:")
+            out.push_bytes(info_hash)
+            out.push_str("4:porti${port}e5:token")
+            dht_string(mut out, q.token)
+            "announce_peer"
+        }
+        .Unknown => fail invalid(0, "unsupported KRPC method")
+    }
+    if name != "announce_peer" && !q.token.is_empty() { fail invalid(0, "unexpected KRPC token") }
+    if q.want.ipv4 || q.want.ipv6 {
+        if name != "find_node" && name != "get_peers" { fail invalid(0, "unexpected DHT want") }
+        out.push_str("4:wantl")
+        if q.want.ipv4 { out.push_str("2:n4") }
+        if q.want.ipv6 { out.push_str("2:n6") }
+        out.push_byte('e')
+    }
+    out.push_str("e1:q")
+    dht_string(mut out, name)
+    if q.read_only { out.push_str("2:roi1e") }
+    dht_finish(move out, q.transaction, q.version, 'q')?
+}

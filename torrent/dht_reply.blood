@@ -1,0 +1,168 @@
+namespace torrent
+
+// Only fixed-width records reach this helper. The codec does not decide
+// whether a returned address is safe, reachable, or eligible for use.
+priv fn dht_address(bytes: [u8]) -> std.sys.SocketAddr fails { Error } {
+    if bytes.len() != 6 && bytes.len() != 18 { fail invalid(0, "invalid DHT contact width") }
+    let port = std.bytes.load_u16_be(bytes, bytes.len() - 2)
+    if port == 0 { fail invalid(0, "zero DHT contact port") }
+    if bytes.len() == 6 {
+        return std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(bytes, 0)), port)
+    }
+    let ip: [u8; 16] = [0; 16]
+    for i in 0..16 { ip[i] = bytes[i] }
+    std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(ip), port)
+}
+
+priv fn dht_nodes(tree: Index, src: [u8], r: u64, key: str, width: u64, mut reply: DhtReply)
+    -> bool fails { Error } {
+    let .Some(pos) = dht_field(tree, src, r, key) else { return false }
+    let bytes = string_value(tree, src, pos)?
+    if bytes.len() % width != 0 || bytes.len() / width > DHT_NODE_LIMIT - reply.nodes.len() {
+        fail invalid(0, "invalid compact DHT nodes")
+    }
+    for i in 0..bytes.len() / width {
+        let start = i * width
+        let id = dht_copy_id(bytes[start..start + 20])
+        let address = dht_address(bytes[start + 20..start + width])?
+        reply.nodes.push(DhtNode { id, address })
+    }
+    true
+}
+
+priv fn dht_shape(method: DhtMethod, nodes: bool, values: bool, token: [u8]) fails { Error } {
+    match method {
+        .Ping | .AnnouncePeer { .. } => {
+            if nodes || values || !token.is_empty() { fail invalid(0, "unexpected KRPC result fields") }
+        }
+        .FindNode { .. } => {
+            if !nodes || values || !token.is_empty() { fail invalid(0, "invalid find_node result") }
+        }
+        .GetPeers { .. } => {
+            dht_token(token)?
+            if !nodes && !values { fail invalid(0, "missing get_peers contacts") }
+        }
+        .Unknown => fail invalid(0, "unknown KRPC response method")
+    }
+}
+
+/// Correlate transaction and expected method before returning any contacts.
+/// KRPC does not echo the method, sender endpoint or lookup target. The caller
+/// must separately match the datagram source and its outstanding transaction.
+pub fn parse_dht_reply(src: [u8], transaction: [u8], method: DhtMethod) -> DhtResult fails { Error } {
+    dht_transaction(transaction)?
+    let tree = dht_packet(src)?
+    if !std.bytes.eq(dht_bytes(tree, src, 0, "t")?, transaction) { fail invalid(0, "unmatched KRPC transaction") }
+    if peer_field(tree, src, "a").is_some() || peer_field(tree, src, "q").is_some() {
+        fail invalid(0, "unexpected KRPC query fields")
+    }
+    let kind = dht_bytes(tree, src, 0, "y")?
+    if std.bytes.eq(kind, "e") {
+        if peer_field(tree, src, "r").is_some() { fail invalid(0, "ambiguous KRPC error") }
+        let e = dht_key(tree, src, 0, "e")?
+        if expect(tree, e, .List)?.next.to_u64() != e + 3 { fail invalid(0, "invalid KRPC error") }
+        let code = unsigned(tree, src, e + 1)?
+        let _ = expect(tree, e + 2, .String)?
+        if code > 65535 { fail invalid(0, "invalid KRPC error code") }
+        return .Error { code: code.to_u16() }
+    }
+    if !std.bytes.eq(kind, "r") || peer_field(tree, src, "e").is_some() {
+        fail invalid(0, "expected KRPC response")
+    }
+    let r = dht_key(tree, src, 0, "r")?
+    let _ = expect(tree, r, .Dict)?
+    let reply = DhtReply { id: dht_id(tree, src, r, "id")?, version: dht_version(tree, src)? }
+    let v4 = dht_nodes(tree, src, r, "nodes", 26, mut reply)?
+    let v6 = dht_nodes(tree, src, r, "nodes6", 38, mut reply)?
+    reply.families = DhtWant { ipv4: v4, ipv6: v6 }
+    if dht_field(tree, src, r, "token") is .Some(pos) {
+        let token = string_value(tree, src, pos)?
+        dht_token(token)?
+        reply.token = token.to_vec()
+    }
+    let peers = dht_field(tree, src, r, "values")
+    dht_shape(method, v4 || v6, peers.is_some(), reply.token)?
+    if peers is .Some(pos) {
+        reply.has_values = true
+        let end = expect(tree, pos, .List)?.next.to_u64()
+        if end - pos - 1 > DHT_PEER_LIMIT { fail invalid(0, "too many DHT peers") }
+        for i in pos + 1..end {
+            reply.values.push(dht_address(string_value(tree, src, i)?)?)
+        }
+    }
+    .Reply(move reply)
+}
+
+priv fn dht_compact(mut out: std.bytes.Bytes, address: std.sys.SocketAddr) fails { Error } {
+    if address.port() == 0 || address.scope_id() != 0 { fail invalid(0, "invalid DHT contact") }
+    match address.ip() {
+        .V4(ip) => out.push_u32_be(ip.bits())
+        .V6(ip) => out.push_bytes(ip.octets())
+    }
+    out.push_u16_be(address.port())
+}
+
+/// Provide values of the request's transport family. Both node families
+/// may be present alongside values. Mixed peer lists are receive-only.
+pub fn dht_reply(transaction: [u8], method: DhtMethod, reply: DhtReply) -> Vec<u8> fails { Error } {
+    if reply.nodes.len() > DHT_NODE_LIMIT || reply.values.len() > DHT_PEER_LIMIT {
+        fail invalid(0, "too many DHT contacts")
+    }
+    let v4 = std.bytes.Bytes.new()
+    let v6 = std.bytes.Bytes.new()
+    for node in reply.nodes {
+        if node.address.is_v4() {
+            v4.push_bytes(node.id)
+            dht_compact(mut v4, node.address)?
+        } else {
+            v6.push_bytes(node.id)
+            dht_compact(mut v6, node.address)?
+        }
+    }
+    let nodes = reply.families.ipv4 || !v4.is_empty()
+    let nodes6 = reply.families.ipv6 || !v6.is_empty()
+    let values = reply.has_values || !reply.values.is_empty()
+    dht_shape(method, nodes || nodes6, values, reply.token)?
+    let out = std.bytes.Bytes.new()
+    out.push_str("d1:rd2:id20:")
+    out.push_bytes(reply.id)
+    if nodes {
+        out.push_str("5:nodes")
+        dht_string(mut out, v4)
+    }
+    if nodes6 {
+        out.push_str("6:nodes6")
+        dht_string(mut out, v6)
+    }
+    if !reply.token.is_empty() {
+        out.push_str("5:token")
+        dht_string(mut out, reply.token)
+    }
+    if values {
+        out.push_str("6:valuesl")
+        for peer in reply.values {
+            if peer.family() != reply.values[0].family() { fail invalid(0, "mixed outgoing DHT peer families") }
+            out.push_str(if peer.is_v4() { "6:" } else { "18:" })
+            dht_compact(mut out, peer)?
+        }
+        out.push_byte('e')
+    }
+    out.push_byte('e')
+    dht_finish(move out, transaction, reply.version, 'r')?
+}
+
+/// Emit only fixed local descriptions. Never reflect a remote diagnostic.
+pub fn dht_error(transaction: [u8], code: u16) -> Vec<u8> fails { Error } {
+    let text = match code {
+        201 => "Generic Error"
+        202 => "Server Error"
+        203 => "Protocol Error"
+        204 => "Method Unknown"
+        _ => fail invalid(0, "unsupported KRPC error code")
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("d1:eli${code}e")
+    dht_string(mut out, text)
+    out.push_byte('e')
+    dht_finish(move out, transaction, b"", 'e')?
+}
