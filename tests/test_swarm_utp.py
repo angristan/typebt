@@ -38,17 +38,27 @@ class Peer(Wire):
     def send(self, data):
         for offset in range(0, len(data), 1200):
             self.emit(DATA, data[offset:offset + 1200])
+        # Four 16 KiB replies plus their frame headers exceed the 64 KiB
+        # receive window by 52 bytes. This in-order peer has no retransmit
+        # queue, so wait for each block's cumulative ACK before the next.
+        if len(data) > 1200:
+            while self.receive_packet() != self.seq - 1:
+                pass
+
+    def receive_packet(self):
+        self.arm()
+        kind, cid, seq, ack, body = packet(self.sock.recv(65535))
+        check(cid == 60 and kind in (DATA, STATE), "unexpected µTP packet")
+        if kind == DATA:
+            if seq == (self.ack + 1) & 65535:
+                self.pending.extend(body)
+                self.ack = seq
+            self.emit(STATE)
+        return ack
 
     def read(self, length):
         while len(self.pending) < length:
-            self.arm()
-            kind, cid, seq, _, body = packet(self.sock.recv(65535))
-            check(cid == 60 and kind in (DATA, STATE), "unexpected µTP packet")
-            if kind == DATA:
-                if seq == (self.ack + 1) & 65535:
-                    self.pending.extend(body)
-                    self.ack = seq
-                self.emit(STATE)
+            self.receive_packet()
         data = bytes(self.pending[:length])
         del self.pending[:length]
         return data
