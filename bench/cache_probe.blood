@@ -1,0 +1,119 @@
+namespace session
+
+priv const PROBE_BASE: u64 = 1 << 32
+priv const PROBE_SIZE: u64 = 16384
+
+// Keep the cache-specific operations together. If promotion returns a slot,
+// borrow that slot directly, as the candidate's sender does.
+priv fn probe_hit(mut pool: Pool, key: u64, touch: bool) -> u64 fails { std.sys.IoError } {
+    if touch && !promote(mut pool, key) { fail std.sys.io(.Invalid, "promotion miss") }
+    let .Some(page) = pool.pages.get_view(key) else { fail std.sys.io(.Invalid, "lookup miss") }
+    std.bytes.load_u64_be(page.view_of(), 0)
+}
+
+priv fn probe_check(pool: Pool, order: [u64]) fails { std.sys.IoError } {
+    if pool.pages.len() != order.len() || pool.bytes != order.len() * PROBE_SIZE ||
+        pool.reading != 0 || pool.reserved != 0 || !pool.leaves.is_empty() {
+        fail std.sys.io(.Invalid, "cache accounting")
+    }
+    let keys = pool.pages.keys()
+    for i in 0..order.len() {
+        if keys[i] != order[i] { fail std.sys.io(.Invalid, "LRU order") }
+        let .Some(page) = pool.pages.get_view(keys[i]) else { fail std.sys.io(.Invalid, "lost page") }
+        if page.len() != PROBE_SIZE || std.bytes.load_u64_be(page.view_of(), 0) != keys[i] {
+            fail std.sys.io(.Invalid, "page content")
+        }
+    }
+}
+
+priv fn probe_loop(mut pool: Pool, trace: [u64], touch: bool, count: u64) fails { std.sys.IoError } {
+    for i in 0..count {
+        let key = trace[i % trace.len()].black_box()
+        let tag = probe_hit(mut pool, key, touch)?
+        if tag.black_box() != key { fail std.sys.io(.Invalid, "wrong page") }
+    }
+}
+
+// Derive oldest-first order from last-use positions, independently of the
+// cache. One complete cycle covers every key in each rotating trace.
+priv fn probe_order(initial: [u64], trace: [u64], rotating: bool, hits: u64) -> Vec<u64> {
+    if !rotating { return initial.to_vec() }
+    let end = trace.len() + hits % trace.len()
+    let last: Vec<u64> = Vec.filled(initial.len(), 0)
+    for i in 0..end {
+        let key = trace[i % trace.len()]
+        last[key - PROBE_BASE] = i
+    }
+    let order: Vec<u64> = []
+    for i in 0..end {
+        let key = trace[i % trace.len()]
+        if last[key - PROBE_BASE] == i { order.push(key) }
+    }
+    move order
+}
+
+priv fn probe_case(n: u64, pattern: u64, touch: bool) -> str fails { std.sys.IoError } {
+    let pool = Pool {}
+    let initial: Vec<u64> = []
+    for i in 0..n {
+        let key = PROBE_BASE + i
+        let data = std.bytes.Bytes.with_capacity(PROBE_SIZE)
+        data.push_u64_be(key)
+        data.resize(PROBE_SIZE, 0)
+        insert_page(mut pool, key, move data, .None)
+        initial.push(key)
+    }
+    let trace = initial.clone()
+    if pattern == 1 {
+        let seed: u64 = 42
+        let left = n
+        while left > 1 {
+            seed = (seed * 16807) % 2147483647
+            trace.swap(left - 1, seed % left)
+            left -= 1
+        }
+    } else if pattern == 2 {
+        for i in 0..n { trace[i] = initial[n - 1] }
+    } else if pattern == 3 {
+        // Interleave a forward reader with one revisiting recent and older
+        // pieces. The first revisit after a cycle touches a middle page.
+        let gaps: [u64; 4] = [2, 3, n / 2, 1]
+        trace.clear()
+        for i in 0..n {
+            let gap = gaps[i % gaps.len()] % n
+            trace.push(initial[(i + n - gap) % n])
+            trace.push(initial[i])
+        }
+    }
+    let warmup: u64 = 32768
+    let hits: u64 = 262145
+    let rotating = touch && n > 1 && pattern != 2
+    let before = probe_order(initial, trace, rotating, warmup)
+    let after = probe_order(initial, trace, rotating, hits)
+    if rotating && before[n - 1] == after[n - 1] { fail std.sys.io(.Invalid, "unchanged newest page") }
+    probe_loop(mut pool, trace, touch, warmup)?
+    probe_check(pool, before)?
+    let allocs = std.perf.heap_allocs()
+    let bytes = std.perf.heap_bytes()
+    let copies = std.perf.buffer_copies()
+    let start = std.perf.now_ns()
+    probe_loop(mut pool, trace, touch, hits)?
+    let elapsed = std.perf.now_ns() - start
+    let a = std.perf.heap_allocs() - allocs
+    let b = std.perf.heap_bytes() - bytes
+    let c = std.perf.buffer_copies() - copies
+    probe_check(pool, after)?
+    "$n $pattern $touch $hits $elapsed $a $b $c\n"
+}
+
+pub fn cache_probe(reverse: bool) -> str fails { std.sys.IoError } {
+    let sizes: [u64; 4] = [1, 16, 64, 8192]
+    let output = ""
+    for n in sizes {
+        for pattern in 0..4 {
+            output.push(probe_case(n, pattern, reverse)?)
+            output.push(probe_case(n, pattern, !reverse)?)
+        }
+    }
+    move output
+}
