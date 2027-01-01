@@ -78,6 +78,7 @@ test('TypeBT local lab',async t=>{
         if(url.pathname==='/v1/limits'&&api.limitWrite)return api.limitWrite(route);
         if(api.holdWrite)await api.holdWrite;
         if(url.pathname.endsWith('/priority')&&api.edit)return api.edit(route,req.postDataJSON());
+        if(url.pathname.endsWith('/labels')&&api.labelWrite)return api.labelWrite(route);
         if(api.error)return route.fulfill({status:400,json:{ok:false,error:api.error}});
         if(url.pathname.endsWith('/pause'))api.items[0].state='paused';
         if(url.pathname.endsWith('/resume')&&!api.delayResume)api.items[0].state='seeding';
@@ -100,6 +101,331 @@ test('TypeBT local lab',async t=>{
     await p.evaluate(async()=>{stopReading();await poll();stopReading()});
     assert.equal(api.since,since);
   }
+  const labelled={transfer_labels:true};
+  await example('labels validate capabilities, Unicode and delta rows atomically; legacy search remains literal',async(p,$,api)=>{
+    const row=api.items[0];
+    row.name='label:home';
+    await tick(p,api,null,{});
+    await $('#q').fill('label:home');
+    assert.equal(await $('#matches').innerText(),'1');
+    assert.equal(await $('.labels').count(),0);
+    await $('#q').fill('');
+    const good={...row,action_version:a,labels:['日本語','😎'.repeat(12),'A','a']};
+    const full={...labelled,cursor:a,transfer_count:1,paused_import:true,transfers:[good]};
+    const delta={...full,base_cursor:a,cursor:b};
+    for(const invalid of [
+      {transfer_labels:undefined},{transfer_labels:false},{transfer_labels:'true'},
+      {transfers:[row]},{transfers:[{...good,action_version:undefined}]},
+      ...[null,'x',[0],[''],['a','a'],['a,b'],['😎'.repeat(13)],['\u2000x'],['x\u00a0'],['\ud800'],
+        ...['\x00','\x1f','\x7f','\x9f','\u061c','\u200e','\u200f','\u2028','\u202e','\u2066','\u2069','\ufeff']
+          .map(c=>['x'+c+'y'])].map(labels=>({transfers:[{...good,labels}]}))
+    ]){
+      await tick(p,api,null,full);
+      await tick(p,api,a,{...delta,...invalid});
+      assert.ok(await $('#add').isDisabled());
+      assert.equal(await $('.labels bdi').first().innerText(),'日本語');
+    }
+    await tick(p,api,null,{transfers:[good]});
+    assert.ok(await $('#add').isDisabled());
+    await tick(p,api,null,{});
+    assert.equal(await $('.labels').count(),0);
+    assert.ok(await $('#add').isEnabled());
+  },{n:1});
+  await example('label search preserves exact case, unlabelled, sort, scroll, focus and viewer access',async(p,$,api)=>{
+    api.items.forEach((row,i)=>Object.assign(row,{action_version:a,labels:i%2?['Work notes']:['work']}));
+    api.items[0].labels=[];
+    await tick(p,api,null,labelled);
+    await $('[data-sort=title]').click();
+    for(const [text,total] of [['  label:  Work notes ',50],['label:WORK',0],['label: work',49],
+      ['LABEL:work',0],['label: ',1],['NoTe',50],['Lab 0',1],['OrK',99]]){
+      await $('#q').fill(text);
+      assert.equal(await $('#matches').innerText(),String(total));
+    }
+    await p.evaluate(()=>{port.scrollTop=42*50;renderWindow(true);choose(data[54].id)});
+    const before=await p.evaluate(()=>[selected,port.scrollTop,document.activeElement.title]);
+    const full={...labelled,cursor:a,paused_import:true,transfer_count:100};
+    await tick(p,api,null,full);
+    await p.evaluate(()=>window.previousWindow=lastWindow);
+    const changed={...api.items[54],labels:['Workshop'],action_version:b};
+    await tick(p,api,a,{...full,cursor:b,base_cursor:a,transfers:[changed]});
+    assert.equal(await p.evaluate(()=>lastWindow===window.previousWindow),true);
+    assert.deepEqual(await p.evaluate(()=>[selected,port.scrollTop,document.activeElement.title]),before);
+    assert.equal(await $('.labels bdi').innerText(),'Workshop');
+    await $('#edit-labels').click();
+    api.snapshot=labelled;
+    await p.evaluate(hash=>location.hash=hash,'token='+viewer);
+    await $('#viewer').waitFor();
+    assert.equal(await $('#label-editor').count(),0);
+    await $('#q').fill('label:Work notes');
+    assert.equal(await $('#matches').innerText(),'50');
+    assert.equal(await $('.labels bdi').innerText(),'Work notes');
+    assert.equal(await $('#edit-labels').count(),0);
+    assert.deepEqual(api.writes,[]);
+  },{n:100});
+  for(const width of [320,1280])await example(`labels editor: keyboard, layout and clear at ${width}`,async(p,$,api)=>{
+    const row=api.items[0],small=width===320;
+    const target=small?'.record':'#rows tr';
+    const height=async()=>(await $(target).first().boundingBox()).height;
+    const before=await height();
+    Object.assign(row,{action_version:a,labels:['Research','À vérifier','2026 archive']});
+    await tick(p,api,null,labelled);
+    assert.equal(await height(),before);
+    if(small)await $('.record').first().press('Enter');
+    const edit=$('#edit-labels'),field=$('#label-editor textarea');
+    const capture=async name=>{
+      assert.equal(await p.evaluate(()=>[document.documentElement,$('#panel'),dialog].every(e=>e.scrollWidth<=e.clientWidth)),true);
+      if(process.env.REVIEW)await p.screenshot({path:`build/web-review/labels-${name}-${width}.png`});
+    };
+    assert.equal(await $('.labels>span').evaluate(e=>e.clientHeight<=parseFloat(getComputedStyle(e).lineHeight)+1),true);
+    await capture('activity');
+    await edit.press('Enter');
+    assert.equal(await field.evaluate(e=>e===document.activeElement),true);
+    assert.equal(await field.inputValue(),row.labels.join(', '));
+    await capture('edit');
+    await field.press('Escape');
+    assert.equal(await edit.evaluate(e=>e===document.activeElement),true);
+    await edit.press('Enter');
+    await field.press('Enter');
+    assert.deepEqual(api.writes,[]);
+    await edit.press('Enter');
+    for(const value of ['a,,b','x, x','x,'.repeat(8)+'z','🤔'.repeat(13),'a\nb','x\u2067',' x','x\u2000']){
+      await field.fill(value);
+      await field.press('Enter');
+      assert.ok(await $('#label-editor [role=alert]').innerText());
+    }
+    assert.deepEqual(api.writes,[]);
+    const labels=[hostile,'X','x','é'.repeat(24),'Z'.repeat(48)];
+    await field.fill(labels.join(', '));
+    await field.press('Enter');
+    await $('#notice').getByText(/Labels saved/).waitFor();
+    await $('#add:enabled').waitFor({state:'attached'});
+    assert.deepEqual(api.writes,[[`/v1/transfers/${row.id}/labels`,{labels,version:a}]]);
+    assert.deepEqual(await $('.labels bdi').allTextContents(),row.labels);
+    assert.equal(await edit.getAttribute('aria-disabled'),'true');
+    assert.ok(await $('#act').isDisabled());
+    Object.assign(row,{labels,action_version:b});
+    await tick(p,api,null,labelled);
+    assert.ok(await $('#act').isEnabled());
+    assert.deepEqual(await $('.labels bdi').allTextContents(),labels);
+    assert.equal(await $('#x').count(),0);
+    await capture('long');
+    await edit.press('Enter');
+    await field.fill('');
+    await $('#label-editor [data-write]').click();
+    await $('#notice').getByText(/Labels cleared/).waitFor();
+    assert.deepEqual(api.writes[1],[`/v1/transfers/${row.id}/labels`,{labels:[],version:b}]);
+    await $('#add:enabled').waitFor({state:'attached'});
+    Object.assign(row,{labels:[],action_version:c});
+    await tick(p,api,null,labelled);
+    assert.equal(await $('.labels em').innerText(),'No labels');
+    assert.equal(await $('.labels bdi').count(),0);
+    await capture('empty');
+  },{width,height:width===320?640:800,n:1});
+  await example('label removal from exact results keeps search and restores keyboard focus',async(p,$,api)=>{
+    for(const row of api.items)Object.assign(row,{action_version:a,labels:['Work']});
+    await tick(p,api,null,labelled);
+    await $('#q').fill('label:Work');
+    await $('#edit-labels').press('Enter');
+    api.labelWrite=route=>{
+      Object.assign(api.items[0],{action_version:b,labels:[]});
+      return route.fulfill({json:{ok:true}});
+    };
+    await $('#label-editor textarea').fill('');
+    await $('#label-editor textarea').press('Enter');
+    await $('#inspector').waitFor({state:'hidden'});
+    assert.equal(await $('#q').inputValue(),'label:Work');
+    assert.equal(await $('#matches').innerText(),'1');
+    assert.equal(await p.evaluate(()=>document.activeElement.closest('[data-row]')?.dataset.row),api.items[1].id);
+    assert.deepEqual(api.writes,[[`/v1/transfers/${api.items[0].id}/labels`,{version:a,labels:[]}]]);
+  },{n:2});
+  await example('label draft survives failures; stale retries and replacement selections are blocked',async(p,$,api)=>{
+    const row=api.items[0];
+    Object.assign(row,{action_version:a,labels:['Old']});
+    Object.assign(api.items[1],{action_version:a,labels:['Other']});
+    await tick(p,api,null,labelled);
+    const edit=$('#edit-labels'),field=$('#label-editor textarea'),save=$('#label-editor [data-write]');
+    await edit.click();
+    await field.fill('Keep me');
+    api.offline=true;
+    await tick(p,api,null,labelled);
+    assert.ok(await save.isDisabled());
+    assert.equal(await field.inputValue(),'Keep me');
+    api.offline=false;
+    await tick(p,api,null,labelled);
+    api.error='Try later';
+    await save.click();
+    await $('#label-editor [role=alert]').getByText('Try later').waitFor();
+    await $('#label-editor [data-write]:enabled').waitFor();
+    assert.equal(await field.inputValue(),'Keep me');
+    assert.ok(await field.evaluate(e=>e===document.activeElement));
+    api.error=null;
+    api.labelWrite=route=>route.fulfill({status:409,body:''});
+    await field.press('Enter');
+    await $('#label-editor [role=alert]').getByText(/not saved/).waitFor();
+    await $('#add:enabled').waitFor();
+    await field.press('Enter');
+    assert.ok(await save.isDisabled());
+    assert.equal(await field.inputValue(),'Keep me');
+    await field.press('Escape');
+    assert.equal(await edit.getAttribute('aria-disabled'),'true');
+    assert.ok(await $('#act').isDisabled());
+    row.action_version=b;
+    await tick(p,api,null,labelled);
+    assert.ok(await $('#act').isEnabled());
+    await edit.click();
+    row.action_version=c;
+    await tick(p,api,null,labelled);
+    assert.ok(await save.isDisabled());
+    await field.press('Escape');
+    await edit.click();
+    api.items.shift();
+    await tick(p,api,null,labelled);
+    assert.ok(await save.isDisabled());
+    await field.press('Enter');
+    await field.press('Escape');
+    assert.ok(await $('#inspector').isHidden());
+    await $('#rows button').first().press('Enter');
+    assert.equal(await $('.labels bdi').innerText(),'Other');
+    assert.equal(api.writes.length,2);
+  },{n:2});
+  await example('label separators, literal empty hints, Unicode search and a 202 keep the full draft',async(p,$,api)=>{
+    const row=api.items[0];
+    Object.assign(row,{action_version:a,labels:['None','No labels','Été à Tokyo']});
+    await tick(p,api,null,labelled);
+    for(const text of ['label:None','label:No labels','TÉ À tO']){
+      await $('#q').fill(text);
+      assert.equal(await $('#matches').innerText(),'1');
+      assert.deepEqual(await $('.labels bdi').allTextContents(),row.labels);
+      assert.equal(await $('.labels em').count(),0);
+    }
+    await $('#q').fill('label:');
+    assert.equal(await $('#matches').innerText(),'0');
+    await $('#q').fill('');
+    await $('#edit-labels').click();
+    const field=$('#label-editor textarea');
+    const labels=Array.from({length:8},(_,i)=>'é'.repeat(23)+'0'+i);
+    const limit=labels.join(', ');
+    assert.equal(Buffer.byteLength(limit),398);
+    for(const invalid of [' left , right','left , right ','left\u00a0, right','left ,\u2000right',limit.replace(', ',' , ')]){
+      await field.fill(invalid);
+      await field.press('Enter');
+      assert.ok(await $('#label-editor [role=alert]').innerText());
+    }
+    assert.deepEqual(api.writes,[]);
+    api.labelWrite=route=>route.fulfill({status:202,json:{ok:true}});
+    for(const [text,expected] of [['one , two,three ,four',['one','two','three','four']],[limit,labels]]){
+      await field.fill(text);
+      await field.press('Enter');
+      await $('#label-editor [role=alert]').getByText(/No confirmation/).waitFor();
+      await $('#label-editor [data-write]:enabled').waitFor();
+      assert.equal(await field.inputValue(),text);
+      assert.ok(await field.evaluate(e=>document.activeElement===e));
+      assert.ok(await $('#notice').isHidden());
+      assert.deepEqual(await $('.labels bdi').allTextContents(),row.labels);
+      assert.deepEqual(api.writes.at(-1),[`/v1/transfers/${row.id}/labels`,{version:a,labels:expected}]);
+    }
+    assert.equal(api.writes.length,2);
+  },{n:1});
+  await example('label draft stays stale through A → B → A and recovers focus when a filter loses its last match',async(p,$,api)=>{
+    const row=api.items[0];
+    Object.assign(row,{action_version:a,labels:['Keep']});
+    await tick(p,api,null,labelled);
+    await $('#q').fill('label:Keep');
+    const edit=$('#edit-labels'),field=$('#label-editor textarea'),save=$('#label-editor [data-write]');
+    await edit.click();
+    await field.fill('Draft');
+    for(const version of [b,a]){
+      row.action_version=version;
+      await tick(p,api,null,labelled);
+      assert.ok(await save.isDisabled());
+      assert.equal(await field.inputValue(),'Draft');
+      await field.press('Enter');
+    }
+    await field.press('Escape');
+    await edit.click();
+    await field.fill('Another draft');
+    Object.assign(row,{action_version:c,labels:[]});
+    await tick(p,api,null,labelled);
+    assert.ok(await save.isDisabled());
+    assert.equal(await field.inputValue(),'Another draft');
+    await field.press('Escape');
+    await $('#clear:focus').waitFor();
+    assert.equal(await $('#q').inputValue(),'label:Keep');
+    await p.keyboard.press('Enter');
+    await $('#rows button:focus').waitFor();
+    assert.deepEqual(api.writes,[]);
+  },{n:1});
+  await example('10k transfers with eight 48-byte labels: search, idle, filtered scroll and edit delta',async(p)=>{
+    const result=await p.evaluate(row=>{
+      stopReading();
+      const key=i=>i.toString(16).padStart(16,'0');
+      const transfers=Array.from({length:10000},(_,i)=>({
+        ...row,id:(i+1).toString(16).padStart(40,'0'),name:`Image ${i}`,action_version:key(0),
+        labels:Array.from({length:8},(_,j)=>{
+          const suffix=j<7?'Index':i%2?'Archive':'Current';
+          return `É${i}-${j}`.padEnd(47-suffix.length,'x')+suffix;
+        })
+      }));
+      const full={read_only:false,paused_import:true,transfer_labels:true,transfer_count:transfers.length};
+      const times={};
+      // Browser CPU plus synchronous layout; exclude fixture generation, wire and paint.
+      function measure(name,fn){
+        const start=performance.now();
+        fn();
+        void document.body.offsetHeight;
+        (times[name]??=[]).push(Math.round((performance.now()-start)*10)/10);
+      }
+      measure('full',()=>{
+        accept({...full,sequence:1,observed_ms:1000,cursor:key(1),transfers},null);
+        render();
+      });
+      const search=value=>{
+        $('#q').value=value;
+        $('#q').dispatchEvent(new Event('input'));
+        return shown.length;
+      };
+      const counts=[];
+      for(let i=0;i<5;i++){
+        measure('miss',()=>counts.push(search('missing')));
+        measure('last',()=>counts.push(search('ARCHIVE')));
+      }
+      const delta=rows=>{
+        accept({...full,sequence:sequence+1,observed_ms:observed+1000,base_cursor:cursor,
+          cursor:key(sequence+1),elapsed_ms:1000,transfers:rows},cursor);
+        render();
+      };
+      // A miss hides the inspector; settle the restored viewport before polling.
+      renderWindow(true);
+      const initial=lastWindow;
+      for(let i=0;i<5;i++)measure('idle',()=>delta([]));
+      const idleStable=initial===lastWindow;
+      for(let i=1;i<=5;i++)measure('scroll',()=>{
+        port.scrollTop=800*i*rowHeight();
+        renderWindow();
+      });
+      const target=shown[4001];
+      choose(target.id);
+      const top=port.scrollTop;
+      renderWindow(true);
+      const before=lastWindow;
+      const labels=target.labels.slice();
+      labels[0]='Revised'.padEnd(48,'x');
+      measure('edit',()=>delta([{...target,labels,action_version:key(1)}]));
+      return {counts,times,idleStable,editStable:lastWindow===before,top,after:port.scrollTop,
+        rows:$$('#rows [data-row]').length,selected,focus:document.activeElement.closest('[data-row]')?.dataset.row,
+        label:$('.labels bdi').textContent,bytes:data[0].labels.map(s=>utf8.encode(s).length)};
+    },fixture(2));
+    console.log('10k labels, ms:',JSON.stringify(result.times));
+    assert.deepEqual(result.bytes,Array(8).fill(48));
+    assert.deepEqual(result.counts,Array(5).fill([0,5000]).flat());
+    assert.ok(result.idleStable);
+    assert.ok(result.editStable);
+    assert.ok(result.top>160000&&result.top===result.after);
+    assert.ok(result.rows>0&&result.rows<60);
+    assert.equal(result.selected,(8004).toString(16).padStart(40,'0'));
+    assert.equal(result.focus,result.selected);
+    assert.equal(result.label,'Revised'.padEnd(48,'x'));
+  },{n:0});
   const caps={upload_kib_s:64,download_kib_s:4096,version:'0123456789abcdef'};
   const point=(age_ms,values={})=>({age_ms,elapsed_ms:1000,peers:0,interested:0,unchoked:0,
     requests:0,uploaded:0,downloaded:0,up_rate:0,down_rate:0,pending:0,pending_bytes:0,
@@ -814,7 +1140,7 @@ test('TypeBT local lab',async t=>{
     row.name='Replacement import';
     await $('#rows').filter({hasText:row.name}).waitFor();
     await $('#confirm').click();
-    await $('#dialog [role=alert]').filter({hasText:'Files changed'}).waitFor();
+    await $('#dialog [role=alert]').filter({hasText:'Transfer changed'}).waitFor();
     assert.equal(api.writes.length,2);
   },{n:1});
   await example('required piece progress, sharing and the Complete filter',async(p,$,api)=>{
@@ -868,7 +1194,7 @@ test('TypeBT local lab',async t=>{
     await $('.files [role=alert]').waitFor();
     assert.equal(await $('.file-rows select').count(),0);
     await $('#recheck').click();
-    await $('#dialog [role=alert]').filter({hasText:'Files changed'}).waitFor();
+    await $('#dialog [role=alert]').filter({hasText:'Transfer changed'}).waitFor();
     await p.keyboard.press('Escape');
     reply.selection=row.selection;
     reply.can_select_files=row.can_select_files=undefined;

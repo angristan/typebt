@@ -426,7 +426,7 @@ priv fn detail(s: State, t: Transfer, mut v: ui.View<Msg>) {
     let priorities = s.panel is .Files && (t.priority_version.is_some() || t.selection.is_some())
     v.row("title", ui.Box { gap: 9.0, align: .Center, h: if priorities { .fixed(34.0) } else { .Hug } }) { mut v =>
         cell(mut v, "title", t.name, 0.0, s.colors.ink, 16.0, true)
-        if writable(s) && !(s.panel is .Confirm) {
+        if transfer_writable(s) && !(s.panel is .Confirm) {
             let paused = t.state == "paused"
             button(s, mut v, "toggle", if paused { "Resume" } else { "Pause" },
                 .Change(t.id.clone(), if paused { "resume" } else { "pause" }))
@@ -440,7 +440,7 @@ priv fn detail(s: State, t: Transfer, mut v: ui.View<Msg>) {
         label(mut v, "Files on disk will be kept.", 14.0, s.colors.ink)
         v.row("confirm", ui.Box { gap: 10.0 }) { mut v =>
             if !s.writing { button(s, mut v, "cancel", "Cancel", .Cancel) }
-            if writable(s) && t.id == id { button(s, mut v, "remove", "Remove entry", .Change(id.clone(), "remove"), true) }
+            if transfer_writable(s) && t.id == id { button(s, mut v, "remove", "Remove entry", .Change(id.clone(), "remove"), true) }
         }
         return
     }
@@ -449,6 +449,7 @@ priv fn detail(s: State, t: Transfer, mut v: ui.View<Msg>) {
         tab(s, mut v, "Peers", s.panel is .Peers, .Peers)
         tab(s, mut v, "Discovery", s.panel is .Trackers, .Trackers)
         tab(s, mut v, "Files", s.panel is .Files, .Files)
+        if t.labels.is_set() { label_summary(s, t, mut v) }
     }
     if s.panel is .Files { file_header(s, t, mut v) }
     let gap: f32 = if priorities { 4.0 } else if s.panel is .Files { if writable(s) { 7.0 } else { 11.0 } } else if s.panel is .Activity && t.io.is_some() { 3.0 } else { 8.0 }
@@ -462,7 +463,7 @@ priv fn detail(s: State, t: Transfer, mut v: ui.View<Msg>) {
             .Peers => peer_rows(s, t, mut v)
             .Trackers => discovery_details(s, t, mut v)
             .Files => files(s, t, mut v)
-            .AddForm | .Limits | .Confirm => ()
+            .AddForm | .Limits | .Labels | .Confirm => ()
         }
     }
 }
@@ -481,8 +482,12 @@ priv fn inspector(s: State, mut v: ui.View<Msg>) {
     v.col("inspector", ui.Box { h: .fixed(height), pad: ui.Insets.xy(24.0, 18.0), gap }) { mut v =>
         if s.panel is .AddForm { add_form(s, mut v) }
         else if s.panel is .Limits { limits_form(s, mut v) }
+        else if s.panel is .Labels { labels_form(s, mut v) }
         else {
-            for t in s.data.transfers { if t.id == s.selected { detail(s, t, mut v) } }
+            for t in s.data.transfers {
+                if t.id != s.selected { continue }
+                detail(s, t, mut v)
+            }
         }
     }
 }
@@ -559,6 +564,7 @@ priv fn files(s: State, t: Transfer, mut v: ui.View<Msg>) {
 
 priv fn file_rows(s: State, t: Transfer, entries: [Entry], mut v: ui.View<Msg>) {
     let width: f32 = if t.can_select_files { 241.0 } else { 184.0 }
+    let editable = transfer_writable(s)
     for i in 0..entries.len() {
         let f = entries[i]
         let height: ui.Sizing = if t.priority_version.is_some() { .fixed(28.0) } else { .Hug }
@@ -566,11 +572,11 @@ priv fn file_rows(s: State, t: Transfer, entries: [Entry], mut v: ui.View<Msg>) 
             cell(mut v, "path", f.path, 0.0, if f.skipped { s.colors.muted } else { s.colors.ink })
             if f.padding { label(mut v, "Padding", 13.0, s.colors.muted) }
             label(mut v, bytes(f.length), 13.0, s.colors.muted)
-            if f.skipped && (!t.can_select_files || !writable(s)) {
+            if f.skipped && (!t.can_select_files || !editable) {
                 cell(mut v, "skipped", "Skipped", if t.priority_version.is_some() { width } else { 68.0 }, s.colors.muted)
             } else if t.priority_version is .Some(version) {
                 if f.priority is .Some(priority) {
-                    if writable(s) { priority_buttons(s, mut v, f, s.offset + i, version, priority, t.can_select_files) }
+                    if editable { priority_buttons(s, mut v, f, s.offset + i, version, priority, t.can_select_files) }
                     else { cell(mut v, "priority", "Priority: $priority", width, s.colors.muted) }
                 } else { v.rect("blank", ui.Box { w: .fixed(width) }) }
             }

@@ -86,7 +86,7 @@ priv fn change(mut lib: Library, mut e: session.Engine, id: str, action: str, ex
     // Compare before saving, invalidating a checkpoint or claiming a stage.
     // Another operator might have edited or replaced this paused import.
     if !expected.is_empty() && e.jobs[index].action_version != expected {
-        return problem(409, "Files changed. Review the current selection before continuing.")
+        return problem(409, "Transfer changed. Review it before continuing.")
     }
     let prior = lib.manifest.transfers[index].paused
     if action == "remove" {

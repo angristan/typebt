@@ -264,6 +264,12 @@ def history_recovery(client, lab, directory):
                     # The history request must still reach the worker.
                     time.sleep(1.05)
                 payload = dict(snapshot, observed_ms=now, cursor=f"{len(paths):016x}")
+                if name == "label-conflict" and len(paths) == 2:
+                    replacement = dict(row, labels=["Archive", "Reviewed"],
+                                       action_version=f"{int(row['action_version'], 16) ^ 1:016x}")
+                    if "priority_version" in replacement:
+                        replacement["priority_version"] = replacement["action_version"]
+                    payload.update(transfers=[replacement] + snapshot["transfers"][1:])
             elif self.path == route:
                 if paths.count(route) == 1:
                     # No headers: the history deadline must release the worker.
@@ -307,6 +313,27 @@ def history_recovery(client, lab, directory):
                       all(p.startswith("/v1/snapshot") for p in paths[::2]),
                       "expected one selected history request per snapshot")
                 check(png.is_file(), f"missing {name} capture")
+            # Script both roles against the same snapshot, including on daemons
+            # that predate labels. These captures must never submit a write.
+            snapshot["transfer_labels"] = True
+            for i, transfer in enumerate(snapshot["transfers"]):
+                transfer["labels"] = ["Research", "North Sea", "Été"] if i == 0 else []
+            for name in ("labels", "compact-labels", "label-conflict"):
+                snapshot["read_only"] = name == "labels"
+                png = directory / (name + ".png")
+                paths.clear()
+                args = [client, url, token, "--headless-render", png, "--" + name]
+                result = subprocess.run(args, timeout=15, stderr=subprocess.PIPE, text=True)
+                summary = f"captured transfers={len(snapshot['transfers'])} read_only={str(snapshot['read_only']).lower()}"
+                expected = ["/v1/snapshot"]
+                if name == "label-conflict":
+                    expected.append("/v1/snapshot?since=0000000000000001")
+                check(result.returncode == 0 and summary in result.stderr.splitlines() and paths == expected,
+                      f"{name}: expected label inspector without writes")
+                with png.open("rb") as stream:
+                    stream.seek(16)
+                    size = (2640, 1680) if name == "labels" else (1920, 1280)
+                    check(struct.unpack("!II", stream.read(8)) == size, "unexpected labels viewport")
         finally:
             server.shutdown()
             thread.join()
@@ -744,9 +771,11 @@ def main():
         binary = args.daemon.resolve()
         if args.native_actions:
             with daemon(binary, lab):
-                supports_limits = "limits" in lab.request("snapshot")
+                capabilities = lab.request("snapshot")
                 discovery(binary, lab, directory, args.client.resolve())
-                if supports_limits:
+                if capabilities.get("transfer_labels"):
+                    print("Desktop labels: operator edits, rotation, delta, viewer read, 403 and stale 409 verified")
+                if "limits" in capabilities:
                     saved = lab.request("snapshot", viewer=True)["limits"]
                     check((saved["upload_kib_s"], saved["download_kib_s"]) == (4096, 16384),
                           "desktop limits did not survive the transfer actions")
@@ -776,7 +805,9 @@ def main():
         if args.review:
             review = DESKTOP / ".tools/review"
             review.mkdir(exist_ok=True)
-            names = ["history", "compact-activity", "activity", "dark", "files", "viewer", "add", "add-error", "magnet", "limits", "priorities", "sharing"]
+            names = ["labels", "compact-labels", "label-conflict", "history", "compact-activity",
+                     "activity", "dark", "files", "viewer", "add", "add-error", "magnet", "limits",
+                     "priorities", "sharing"]
             if args.native_actions:
                 names.extend(["trackers", "dht"])
             if args.utp_peers:

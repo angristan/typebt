@@ -1,0 +1,30 @@
+namespace typebtd
+
+test "label saves roll back before publication and fence an unconfirmed directory sync" {
+    for at in 2..=3 {
+        provide { std.sim.SimDisk() } {
+            provide { std.sys.SimFs } {
+                let lib = Library { state: "", allowed: "/data" }
+                lib.manifest.version = 4
+                lib.manifest.interface = "lo"
+                lib.manifest.transfers.push(Entry {
+                    id: "x", digest: "x", root: "/data", mode: "download", connect: "",
+                    announce: false, paused: true, choosing: .Some(true), publishing: false
+                })
+                assert !std.json.encode(lib.manifest).contains("labels")
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+                let limits = session.Limits.unlimited()
+                assert (try save_labels(mut lib, 0, ["A", "B"], limits)).is_err()
+                assert lib.manifest.version == 4 && lib.manifest.limits.is_none()
+                assert lib.manifest.transfers[0].labels.is_empty()
+                assert lib.unconfirmed == (at == 3)
+                if at == 3 {
+                    let visible = std.json.decode<Manifest>(std.sys.Fs.read_text("/session.json")?)?
+                    assert visible.version == 8 && visible.interface == "lo" && visible.limits == .Some(limits)
+                    assert visible.transfers[0].labels == ["A", "B"]
+                    assert visible.transfers[0].choosing == .Some(true)
+                } else { assert !std.sys.Fs.exists("/session.json")? }
+            }
+        }
+    }
+}

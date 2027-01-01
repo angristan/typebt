@@ -30,7 +30,7 @@ priv fn change_priority(mut lib: Library, mut e: session.Engine, id: str, change
     let .Some(level) = session.Priority.parse(change.priority) else { return problem(400, "Use low, normal, high or skip.") }
     let .Some(i) = e.find(id) else { return problem(404, "Transfer no longer exists.") }
     if !editable(e.jobs[i]) { return problem(409, "This download has no editable file priorities.") }
-    if e.jobs[i].action_version != change.version { return problem(409, "File priorities changed. Refresh the file list.") }
+    if e.jobs[i].action_version != change.version { return problem(409, "Transfer changed. Refresh the file list.") }
     let .Some(prior) = e.jobs[i].file_priority(change.index) else { return problem(400, "Choose a nonempty payload file.") }
     if prior == level { return ack() }
     if (level == .Skip || prior == .Skip) && !e.jobs[i].can_select_files() {

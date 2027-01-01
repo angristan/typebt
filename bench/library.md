@@ -20,6 +20,12 @@ dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
 dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
   build/typebtd --counts 10000 --announce --tracker-ids --idle 125
 
+# Compare unlabelled and fully labelled libraries with a durable edit
+for profile in empty max; do
+  dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
+    build/typebtd --counts 10000 --idle 30 --refresh 6 --labels "$profile"
+done
+
 # Paused many-file stress test
 dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
   build/typebtd --counts 0 --many 1187 1189 --idle 5
@@ -106,9 +112,26 @@ has reannounced during idle. The tracker stores identities in memory and
 never includes their values in output.
 Run with and without the option to measure the cost of retaining IDs.
 
+## Transfer labels
+
+`--labels empty` and `--labels max` use a version-7 manifest with
+unlimited rates and 32 KiB seeds. `max` gives each transfer eight unique
+48-byte ASCII labels. Use an explicit populated count. Keep tracker,
+upload and other payload profiles separate.
+
+After the idle and optional refresh measurements, the driver checks every
+restored label. It then changes the last transfer using the version a viewer
+observed. The operator adds eight labels to an empty list or replaces the
+last of eight. `labels.edit.seconds` times the local HTTP exchange, including
+one synchronous durable save. `labels.edit.cpu_ns` measures daemon runtime
+around that exchange. Each case checks a single replacement in the viewer
+delta against a subsequent full snapshot and reads back the manifest.
+Use the [label integration tests](../tests/test_labels.py) for restart and
+failed-write coverage.
+
 ## Other profiles
 
-All cases use fresh temporary version-1 manifests and digest-named torrent
+The remaining cases use fresh temporary version-1 manifests and digest-named torrent
 copies written without per-entry sync. Startup excludes fixture generation
 and import durability. The default payload is a unique 32 KiB SHAKE-256 file
 with two 16 KiB pieces. Allow about 313 MiB of payload at 10,000 seeds.

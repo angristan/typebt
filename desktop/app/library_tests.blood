@@ -37,6 +37,34 @@ priv fn visible_transfer(scene: ui.Scene<Msg>, id: str) -> ui.Rect {
     row
 }
 
+test "a full label set filters ten thousand transfers without expanding the visible scene" {
+    let s = quiet_library(10000)
+    s.data.transfer_labels = .Set(true)
+    let prefix = std.text.repeat("A", 43)
+    for i in 0..s.data.transfers.len() {
+        let labels: Vec<str> = []
+        for j in 0..7 { labels.push("$prefix Lab$j") }
+        labels.push(if i % 2 == 0 { "$prefix Été" } else { "$prefix Lab7" })
+        s.data.transfers[i].labels = .Set(move labels)
+    }
+    let scene = ui.Scene.open<Msg>(256, 1320.0, 840.0)
+    scene.prefer(.Instant)
+    let top: f32 = 0.0
+    update(mut s, .Search("été"))
+    library_frame(mut scene, mut s, mut top)
+    let assert .Some(area) = scene.rect_of(transfer_list())
+    let assert .Some(range) = scene.scroll_range_of(transfer_list())
+    assert range.most == 5000.0 * 42.0 - area.h
+    assert visible_transfer(scene, "transfer-0").y == area.y
+    library_input(mut scene, mut s, top, .Wheel { x: area.x + 50.0, y: area.y + 12.0, dy: 84000.0 })
+    library_frame(mut scene, mut s, mut top)
+    assert visible_transfer(scene, "transfer-4000").y == area.y
+    update(mut s, .Search("label:$prefix Lab7"))
+    scene.invalidate()
+    library_frame(mut scene, mut s, mut top)
+    assert s.selected == "transfer-1" && visible_transfer(scene, "transfer-1").y == area.y
+}
+
 test "library layout bounds ten thousand rows and routes clicks across the entire scroll range" {
     let s = quiet_library(10000)
     let scene = ui.Scene.open<Msg>(256, 1320.0, 840.0)

@@ -1,0 +1,53 @@
+namespace typebtd
+
+// Labels live only in the control manifest. Entry and Job use the same
+// index across admission, removal and restart. Keep them out of swarm data.
+priv fn label_page(lib: Library, e: session.Engine, id: str) -> Reply {
+    let .Some(i) = e.find(id) else { return problem(404, "Unknown transfer.") }
+    let body = std.bytes.Bytes.new()
+    body.push_str(std.json.encode(control.LabelPage {
+        id: id.clone(), labels: lib.manifest.transfers[i].labels.clone(),
+        version: e.jobs[i].action_version.clone()
+    }))
+    Reply { body: move body }
+}
+
+priv fn save_labels(mut lib: Library, i: u64, move labels: Vec<str>, limits: session.Limits)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let version = lib.manifest.version
+    let before = lib.manifest.limits
+    let previous = std.mem.replace(mut lib.manifest.transfers[i].labels, move labels)
+    lib.manifest.version = if lib.manifest.interface.is_empty() { 7 } else { 8 }
+    lib.manifest.limits = .Some(limits)
+    save(mut lib) catch {
+        err => {
+            lib.manifest.version = version
+            lib.manifest.limits = before
+            lib.manifest.transfers[i].labels = move previous
+            fail err
+        }
+    }
+}
+
+priv fn change_labels(mut lib: Library, mut e: session.Engine, id: str, body: [u8]) -> Reply
+    needs { std.sys.Fs, std.sys.Random } {
+    let edit = std.json.decode_bytes<control.LabelChange>(body) catch {
+        std.json.Bad {} => return problem(400, "Supply the labels and current transfer version.")
+    }
+    if !control.hex(edit.version, 16) { return problem(400, "Invalid transfer version.") }
+    if !control.valid_labels(edit.labels) {
+        return problem(400, "Use up to eight distinct labels of 1–48 UTF-8 bytes each, without commas, controls or surrounding whitespace.")
+    }
+    let .Some(i) = e.find(id) else { return problem(404, "Transfer no longer exists.") }
+    if e.jobs[i].action_version != edit.version {
+        return problem(409, "Transfer changed. Review the current labels before saving.")
+    }
+    if edit.labels == lib.manifest.transfers[i].labels { return ack() }
+    let version = new_version() catch { std.sys.IoError {} => return problem(503, "Cannot refresh transfer version.") }
+    save_labels(mut lib, i, move edit.labels, e.limits()) catch {
+        std.sys.IoError {} => return problem(503, "Could not confirm the label change.")
+    }
+    e.jobs[i].action_version = move version
+    lib.revision += 1
+    ack()
+}

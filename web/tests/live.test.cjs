@@ -95,7 +95,7 @@ test('real daemon: operator lifecycle, speed limits, file pagination, viewer and
     if(url.origin!==origin||url.hash||/token/i.test(url.search))issues++;
     if(req.method()==='POST'){
       const action=url.pathname.split('/').at(-1);
-      if(['pause','resume','recheck','remove'].includes(action)&&!/^[0-9a-f]{16}$/.test(req.postDataJSON()?.version))issues++;
+      if(['pause','resume','recheck','remove','labels'].includes(action)&&!/^[0-9a-f]{16}$/.test(req.postDataJSON()?.version))issues++;
       posts.push(action);
     }
   });
@@ -202,6 +202,50 @@ test('real daemon: operator lifecycle, speed limits, file pagination, viewer and
   // Compare the editor's snapshot with the daemon's independent limits endpoint.
   const endpoint=`${origin}/v1/limits`;
   const auth=file=>({Authorization:`Bearer ${fs.readFileSync(`${root}/state/${file}`,'utf8').trim()}`});
+  const labelPath=`${origin}/v1/transfers/${source.magnet.split(':').at(-1)}/labels`;
+  const readLabels=async()=>{
+    const reply=await fetch(labelPath,{headers:auth('viewer-token')});
+    assert.equal(reply.status,200);
+    return reply.json();
+  };
+  assert.equal(empty.transfer_labels,true);
+  const before=await readLabels();
+  assert.deepEqual(before.labels,[]);
+  await $('#edit-labels').click();
+  const editor=$('#label-editor textarea');
+  await editor.fill('Research , À vérifier');
+  const submitted=page.waitForResponse(labelPath);
+  await editor.press('Enter');
+  const written=await submitted;
+  assert.equal(written.status(),200);
+  const labels=['Research','À vérifier'];
+  assert.deepEqual(written.request().postDataJSON(),{version:before.version,labels});
+  await confirmed('Labels saved');
+  await $('.labels bdi').filter({hasText:'À vérifier'}).waitFor();
+  const current=await readLabels();
+  assert.deepEqual(current.labels,labels);
+  assert.notEqual(current.version,before.version);
+  // Another operator edits this transfer after the browser has submitted.
+  await $('#edit-labels').click();
+  assert.equal(await editor.inputValue(),labels.join(', '));
+  await editor.fill('');
+  let winner;
+  await page.route(labelPath,async route=>{
+    const other=await fetch(labelPath,{method:'POST',headers:{...auth('token'),'Content-Type':'application/json'},
+      body:JSON.stringify({version:current.version,labels:['Archive']})});
+    winner=other.status;
+    await route.continue();
+  },{times:1});
+  const outdated=page.waitForResponse(labelPath);
+  await editor.press('Enter');
+  assert.equal((await outdated).status(),409);
+  assert.equal(winner,200);
+  await $('#label-editor [role=alert]').filter({hasText:'Labels not saved'}).waitFor();
+  assert.ok(await $('#label-editor [data-write]').isDisabled());
+  assert.equal(await editor.inputValue(),'');
+  await page.keyboard.press('Escape');
+  await $('.labels bdi').filter({hasText:'Archive'}).waitFor();
+  await capture('labels');
   async function readLimits(file,upload_kib_s,download_kib_s){
     const reply=await fetch(endpoint,{headers:auth(file)});
     assert.equal(reply.status,200);
@@ -260,6 +304,13 @@ test('real daemon: operator lifecycle, speed limits, file pagination, viewer and
   await $('#session').click();
   await connect('viewer-token');
   await $('#viewer').waitFor();
+  await $('#rows .status.seed').waitFor();
+  await $('#q').fill('label:Archive');
+  await $('.labels bdi').filter({hasText:'Archive'}).waitFor();
+  assert.equal(await $('#edit-labels').count(),0);
+  await $('#q').fill('label:');
+  assert.equal(await $('#matches').innerText(),'0');
+  await $('#q').fill('');
   await $('#rows .status.seed').waitFor();
   assert.ok(await $('#act').isDisabled()&&await $('#add').isDisabled());
   await $('#more').click();
@@ -342,7 +393,7 @@ test('real daemon: operator lifecycle, speed limits, file pagination, viewer and
     assert.ok(!(await $('#panel').innerText()).includes(endpoint));
     await capture('web-seed');
   }finally{await new Promise(resolve=>mirror.close(resolve))}
-  assert.deepEqual(posts,['transfers','pause','resume','recheck','limits','limits','remove','paused','resume']);
+  assert.deepEqual(posts,['transfers','pause','resume','recheck','labels','labels','limits','limits','remove','paused','resume']);
   assert.equal(issues,0);
   source.verify();
 });

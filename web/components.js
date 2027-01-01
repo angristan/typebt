@@ -92,6 +92,13 @@ function restorePosition(record){
   renderWindow();
 }
 
+// A label or version change alone doesn't affect either library layout.
+function sameCells(t,old){
+  return t===old||(t.id===old.id&&t.title===old.title&&t.kind===old.kind&&t.state===old.state&&
+    t.size===old.size&&selectedBytes(t)===selectedBytes(old)&&!!t.selection===!!old.selection&&
+    t.progress===old.progress&&progress(t)===progress(old)&&t.peers===old.peers&&
+    t.down===old.down&&t.up===old.up&&t.ratio===old.ratio);
+}
 // Render only the current range and a small buffer. A selected transfer stays
 // in the inspector while the operator scrolls through a different part of the list.
 function renderWindow(force=false,reveal=false){
@@ -115,7 +122,7 @@ function renderWindow(force=false,reveal=false){
   // A poll can update history and the inspector without changing any list cells.
   if(!reveal&&lastWindow?.small===small&&lastWindow.start===start&&lastWindow.total===shown.length&&
     lastWindow.current===current&&lastWindow.selected===selected&&lastWindow.expanded===expanded&&
-    items.length===lastWindow.items.length&&items.every((t,i)=>t===lastWindow.items[i]))return;
+    items.length===lastWindow.items.length&&items.every((t,i)=>sameCells(t,lastWindow.items[i])))return;
   lastWindow={small,start,total:shown.length,current,selected,expanded,items};
   const old=port.querySelector('[data-row]:focus-within')?.dataset.row;
   const before=height*start,after=height*(shown.length-end);
@@ -165,14 +172,16 @@ function renderLibrary(reveal=false){
   const matches=observed===null?'':count(shown.length);
   if($('#matches').textContent!==matches)$('#matches').textContent=matches;
   $('#q').placeholder=filter==='all'?'Search transfers':`Search ${title.toLowerCase()}`;
-  $('#q').setAttribute('aria-label',`Search ${title.toLowerCase()} by name`);
+  $('#q').setAttribute('aria-label',`Search ${title.toLowerCase()} by name${transferLabels?' or label':''}`);
+  $('#q').title=transferLabels?'Use label:NAME for an exact match or label: for unlabelled transfers.':'';
   renderHeaders();
   if(key) $(`[data-sort="${key}"]`).focus({preventScroll:true});
   $('#empty').hidden=!!shown.length;
   const empty=!data.length;
   $('#empty strong').textContent=empty?(observed===null?'Local session':'No transfers yet'):'No matching transfers';
   $('#clear').hidden=empty;
-  $('#empty-copy').textContent=empty?(observed===null?'Connect to the local daemon to see transfers.':readOnly?'An operator can add a torrent from the local daemon.':'Add a torrent using paths on the local daemon.'):$('#q').value.trim()?'Try another name or clear the search and filters.':'There are no transfers in this view.';
+  const hint=transferLabels?'Try another name or label. Use label: to find unlabelled transfers.':'Try another name or clear the search and filters.';
+  $('#empty-copy').textContent=empty?(observed===null?'Connect to the local daemon to see transfers.':readOnly?'An operator can add a torrent from the local daemon.':'Add a torrent using paths on the local daemon.'):$('#q').value.trim()?hint:'There are no transfers in this view.';
   document.body.classList.toggle('empty',!shown.length);
   renderWindow(true,reveal);
 }
@@ -206,13 +215,19 @@ function workDetails(t){
   const times=ages.length?`<small>At last sample: ${ages.map(([label,ms])=>`<span>${label.toLowerCase()} ${elapsed(ms)} ago</span>`).join(' · ')}</small>`:'';
   return queue+times;
 }
+function labelsBody(t){
+  if(!transferLabels)return '';
+  const names=t.labels.map(name=>`<bdi>${esc(name)}</bdi>`).join(', ');
+  return `<div class="labels"><span>Labels</span><div>${names||'<em>No labels</em>'}</div>
+    ${readOnly?'':`<button class="link" id="edit-labels" aria-label="Edit labels" aria-haspopup="dialog" aria-disabled="${!canLabel(t)}">Edit</button>`}</div>`;
+}
 function reasonBody(t){
   const [title,action,target]=explain(t);
   return `<div class="finding"><h3>${esc(title)}</h3>
     <p>${esc(t.reason)||`${count(t.verified_pieces)} of ${count(requiredPieces(t))} ${t.selection?'required ':''}pieces verified.`}</p>
     ${t.can_select_files?'<p>File selection locks permanently on resume or recheck.</p>':''}
     <div class="io-observation">${t.upload_limited||t.download_limited?`<div>Session limit: ${[t.upload_limited&&'upload',t.download_limited&&'download'].filter(Boolean).join(' and ')}</div>`:''}${workDetails(t)}</div>
-    <button class="link with-icon" data-jump="${target}">${action}${icon('right',15)}</button></div>`;
+    <button class="link with-icon" data-jump="${target}">${action}${icon('right',15)}</button>${labelsBody(t)}</div>`;
 }
 const priorityOptions=t=>t.can_select_files?[...priorities,'skip']:priorities;
 function filePriority(f,index,t){
@@ -249,7 +264,7 @@ function filesBody(t){
       ${step('Previous',Math.max(0,offset-size),!offset)}
       ${step('Next',end,end>=t.file_count)}</div>`:''}
     <div role="status">${error?`<p role="alert">${esc(error)} ${step('Retry',offset)}</p>`:
-      ready&&!stalePriorities.has(t.id)?'':`<p>${!online?'Reconnect to load files.':files?'Refreshing files…':'Loading files…'}</p>`}</div>
+      ready&&!staleTransfer(t.id)?'':`<p>${!online?'Reconnect to load files.':files?'Refreshing files…':'Loading files…'}</p>`}</div>
     ${!files?'':
       !files.length?'<p>No files reported.</p>':
       `<ul class="file-rows">${files.map((f,i)=>`<li><span><bdi>${esc(f.path)}</bdi>

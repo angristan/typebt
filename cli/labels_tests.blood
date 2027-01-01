@@ -1,0 +1,44 @@
+namespace typebt
+
+test "a successful status alone cannot confirm a label edit" {
+    assert acknowledged(r#"{"ok":true}"#)
+    for bad in ["", "{}", r#"{"ok":false}"#, r#"{"ok":true,"ok":false}"#, r#"{"ok":1}"#, r#"{"ok":true}x"#] {
+        assert !acknowledged(bad)
+    }
+}
+
+test "CLI labels distinguish clearing from malformed drafts and preserve a supplied version" {
+    provide { std.sys.Host } {
+        let id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let viewer = command(["labels", id.clone(), "--state", "dir", "--json", "--viewer"])?
+        assert viewer.path == "/v1/transfers/$id/labels" && viewer.viewer && viewer.json
+        assert !viewer.post && viewer.labels.is_none()
+        let set = command(["labels", id.clone(), "--version", "0123456789abcdef", "--state", "dir",
+            "--set", "Work , À vérifier,東京"])?
+        let assert .Some(edit) = set.labels
+        assert set.post && !set.viewer && edit.labels == ["Work", "À vérifier", "東京"]
+        assert edit.version == "0123456789abcdef"
+        let clear = command(["labels", id.clone(), "--state", "dir", "--clear"])?
+        let assert .Some(empty) = clear.labels
+        assert clear.post && empty.labels.is_empty() && empty.version.is_empty()
+        let literal = command(["labels", id.clone(), "--state", "dir", "--set=--archive, Work"])?
+        let assert .Some(pair) = literal.labels
+        assert pair.labels == ["--archive", "Work"]
+        for bad in ["", " ", "a, ", "x,x", "a,,b", "x,", ",x", "a,\tb", "y\n", "a ", " x"] {
+            assert (try label_values(bad)).is_err()
+        }
+    }
+}
+
+test "label reads cannot supply a revision for another transfer or render a control character" {
+    let id = "0123456789abcdef0123456789abcdef01234567"
+    let page = control.LabelPage { id: id.clone(), version: "0123456789abcdef", labels: ["Images"] }
+    let json = std.json.encode(page)
+    assert read_labels(json, id)?.labels == ["Images"]
+    assert (try read_labels(json, "${id}0123456789abcdef01234567")).is_err()
+    page.version = "1234"
+    assert (try read_labels(std.json.encode(page), id)).is_err()
+    page.version = "0123456789abcdef"
+    page.labels = ["a\x1b[0m"]
+    assert (try read_labels(std.json.encode(page), id)).is_err()
+}

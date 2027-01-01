@@ -1,0 +1,34 @@
+namespace typebt
+
+priv fn label_values(raw: str) -> Vec<str> fails { Usage } {
+    if raw.is_empty() || raw.len() > 8 * 48 + 14 ||
+        raw.starts_with(" ") || raw.ends_with(" ") { fail Usage {} }
+    let labels: Vec<str> = []
+    for part in raw.split(",") {
+        if labels.len() == 8 { fail Usage {} }
+        labels.push(part.trim_matches(" "))
+    }
+    if labels.is_empty() || !control.valid_labels(labels) { fail Usage {} }
+    labels
+}
+
+priv fn read_labels(body: [u8], id: str) -> control.LabelPage fails { std.sys.IoError } {
+    let page = std.json.decode_bytes<control.LabelPage>(body) catch {
+        _ => fail std.sys.io(.Invalid, "invalid labels from daemon")
+    }
+    if page.id != id || !control.hex(page.version, 16) || !control.valid_labels(page.labels) {
+        fail std.sys.io(.Invalid, "invalid labels from daemon")
+    }
+    move page
+}
+
+priv fn show_labels(body: [u8], id: str, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let page = read_labels(body, id)?
+    if json {
+        std.sys.Stdio.write_out(body)?
+        std.sys.Stdio.write_out("\n")?
+        return
+    }
+    let line = if page.labels.is_empty() { "No labels" } else { "Labels: ${std.text.join(page.labels, ", ")}" }
+    std.sys.Stdio.write_out("$id  $line\nVersion ${page.version}\n")?
+}

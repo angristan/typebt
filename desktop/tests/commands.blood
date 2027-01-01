@@ -2,7 +2,8 @@ namespace ribbon
 
 priv fn exchange(target: Endpoint, path: str, req: Request, input: std.sync.Channel<Request>) -> Reply
     needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
-    let auth = ""
+    // Each call here represents an independent session with the given role.
+    let auth = std.enc.hex_str(std.crypto.sha256(credential(path)?))
     exchange_session(target, path, req, input, mut auth)?
 }
 
@@ -87,6 +88,57 @@ test "disposable Unix daemon accepts desktop commands and preserves the payload"
         let .Ok(.Files(page)) = try exchange(target, viewer,
             Request { page: true, path: "transfers/$id/files?offset=0" }, input) else { assert false; return }
         assert page.file_count == 1 && page.files.len() == 1
+
+        if state.data.transfer_labels.is_set() {
+            let auth = ""
+            let assert .Ok(.Data(snapshot)) = try exchange_session(target, path, Request {}, input, mut auth)
+            let editor = State {}
+            accept(mut editor, move snapshot, 2)
+            update(mut editor, .Open(.Labels))
+            update(mut editor, .LabelText("Research, Été"))
+            update(mut editor, .SaveLabels)
+            let assert .Some(save) = std.mem.replace(mut editor.queued, .None)
+            assert can_dispatch(editor, save)
+            // A rotated credential cannot inherit a queued write or a cursor.
+            let previous = auth.clone()
+            assert (try exchange_session(target, viewer, save, input, mut auth)) is .Ok(.CredentialChanged)
+            assert auth.is_empty()
+            let poll_before = poll_request(editor)
+            assert (try exchange_session(target, path, poll_before, input, mut auth)) is .Ok(.CredentialChanged)
+            let assert .Ok(.Data(other)) = try exchange_session(target, viewer, Request {}, input, mut auth)
+            assert other.read_only && auth != previous
+            assert (try exchange_session(target, path, save, input, mut auth)) is .Ok(.CredentialChanged)
+            let assert .Ok(.Data(back)) = try exchange_session(target, path, Request {}, input, mut auth)
+            assert !back.read_only && auth == previous && back.transfers[0].labels is .Set(old) && old.is_empty()
+            let assert .Ok(.Failed(reason)) = try exchange(target, viewer, save, input)
+            assert reason == "Only an operator can change labels."
+            editor.writing = true
+            let assert .Ok(reply) = try exchange_session(target, path, save, input, mut auth)
+            assert reply is .Accepted
+            receive(mut editor, move reply, 2)
+            let poll = poll_request(editor)
+            let assert .Ok(.Data(delta)) = try exchange(target, path, poll, input)
+            assert delta.base_cursor is .Set(base) && base == poll.since && delta.transfers.len() == 1
+            receive(mut editor, .Data(move delta), 3)
+            assert editor.online && editor.selected == id && editor.panel is .Activity
+            assert (try exchange(target, path, save, input)) is .Ok(.LabelsChanged)
+            let assert .Ok(.Data(visible)) = try exchange(target, viewer, Request {}, input)
+            accept(mut state, move visible, 3)
+            update(mut state, .Search("label:Été"))
+            update(mut state, .Open(.Labels))
+            assert state.selected == id && state.data.read_only && state.labels.text == "Research, Été"
+            update(mut state, .SaveLabels)
+            assert state.queued.is_none()
+            update(mut state, .Cancel)
+            update(mut state, .Search(""))
+            update(mut editor, .Open(.Labels))
+            update(mut editor, .LabelText(""))
+            update(mut editor, .SaveLabels)
+            let assert .Some(clear) = std.mem.replace(mut editor.queued, .None)
+            assert (try exchange(target, path, clear, input)) is .Ok(.Accepted)
+            let assert .Ok(.Data(cleared)) = try exchange(target, viewer, Request {}, input)
+            assert cleared.transfers[0].labels is .Set(labels) && labels.is_empty()
+        }
 
         for action in ["pause", "resume", "recheck", "remove"] {
             let .Ok(.Data(data)) = try exchange(target, path, Request {}, input) else { assert false; return }

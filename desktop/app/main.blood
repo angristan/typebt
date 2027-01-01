@@ -9,6 +9,12 @@ priv fn read_failed(mut s: State, move message: str) {
 }
 
 priv fn receive(mut s: State, move reply: Reply, now: u64) {
+    if reply is .CredentialChanged {
+        let notice = if s.writing { "Token changed. Check the session before retrying." }
+            else { "Token changed. Previous session closed." }
+        s = State { viewer: s.viewer, colors: s.colors, notice: move notice }
+        return
+    }
     if reply is .History {
         if move reply is .History(result) { receive_history(mut s, move result) }
         return
@@ -40,14 +46,26 @@ priv fn receive(mut s: State, move reply: Reply, now: u64) {
         return
     }
     match move reply {
-        .Files | .PageFailed | .History => ()
+        .Files | .PageFailed | .History | .CredentialChanged => ()
         .Data(data) => accept(mut s, move data, now)
+        .LabelsChanged => {
+            s.resync = true
+            invalidate_labels(mut s)
+            s.labels.stale = true
+            s.notice = "Transfer changed. Labels were not saved."
+        }
         .LimitsChanged => {
             s.resync = true
             s.draft.stale = true
             s.notice = "Speed limits changed. Nothing was saved."
         }
         .Accepted => {
+            if s.panel is .Labels {
+                invalidate_labels(mut s)
+                s.panel = .Activity
+                s.labels = LabelDraft {}
+                reconcile(mut s)
+            }
             if s.panel is .Limits { s.panel = .Activity }
             if s.panel is .AddForm {
                 s.start_paused = false
@@ -55,6 +73,7 @@ priv fn receive(mut s: State, move reply: Reply, now: u64) {
                 s.metadata = ""
                 s.root = ""
                 s.search = ""
+                s.hits.clear()
                 s.filter = "all"
                 s.panel = .Activity
             }
@@ -80,6 +99,7 @@ priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
     let main = ui.key("root").child("main")
     if msg is .Find { cmds.focus(main.child("toolbar").child("query")) }
     if msg is .Open(.AddForm) { cmds.focus(main.child("inspector").child("paths").child("torrent").child("metadata")) }
+    if msg is .Open(.Labels) && writable(s) { cmds.focus(main.child("inspector").child("labels")) }
     if msg is .Open(.Limits) && writable(s) {
         cmds.focus(main.child("inspector").child("limits").child("download").child("input").child("value"))
     }
@@ -151,8 +171,9 @@ priv fn reveal(mut scene: ui.Scene<Msg>, s: State) -> bool {
     let .Some(range) = scene.scroll_range_of(list) else { return false }
     let y = scene.eph.scroll_at(list, scene.now_ns).x
     let row: f32 = 0.0
-    for t in s.data.transfers {
-        if !matches(s, t) { continue }
+    for i in 0..s.data.transfers.len() {
+        if !matches(s, i) { continue }
+        let t = s.data.transfers[i]
         if t.id == s.selected {
             let dy = if row < y { row - y } else { std.f32.max(0.0, row + ROW_PITCH - 1.0 - y - range.height) }
             // A pending wheel animation can carry an already visible selection
@@ -200,14 +221,14 @@ priv fn captured_priorities(s: State, scene: ui.Scene<Msg>, page: FilePage) -> s
 }
 
 @derive(Copy)
-priv enum Capture { None, Activity, CompactActivity, Limits, Files, Priorities, Dark, Add, AddError, Magnet, Trackers, Peers, CompactPeers }
+priv enum Capture { None, Activity, CompactActivity, Labels, CompactLabels, LabelConflict, Limits, Files, Priorities, Dark, Add, AddError, Magnet, Trackers, Peers, CompactPeers }
 
 priv fn run(move target: Endpoint, path: str, viewer: bool, capture: Capture) -> u8
     needs { ui.WindowHost, std.sys.Stdio, std.sys.Threads, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let peers = capture is .Peers || capture is .CompactPeers
     let add = capture is .Add || capture is .AddError || capture is .Magnet
     let files = capture is .Files || capture is .Priorities
-    let compact = capture is .CompactActivity || capture is .Limits || capture is .Priorities || capture is .CompactPeers || add || capture is .Trackers
+    let compact = capture is .CompactLabels || capture is .LabelConflict || capture is .CompactActivity || capture is .Limits || capture is .Priorities || capture is .CompactPeers || add || capture is .Trackers
     let width: f32 = if compact { 960.0 } else { 1320.0 }
     let height: f32 = if compact { 640.0 } else { 840.0 }
     let window = ui.Window.open(width, height, "TypeBT · Transfers", .Light,
@@ -244,6 +265,17 @@ priv fn run(move target: Endpoint, path: str, viewer: bool, capture: Capture) ->
         let before = s.data.observed_ms
         if pump(mut s, requests, replies, now) {
             if before != s.data.observed_ms { snapshots += 1 }
+            if capture is .Labels && s.online { update(mut s, .Search("label:Research")) }
+            if capture is .CompactLabels && writable(s) {
+                update(mut s, .Open(.Labels))
+                update(mut s, .LabelText("Research, North Sea, Été, Archive"))
+            }
+            if capture is .LabelConflict && writable(s) && !(s.panel is .Labels) {
+                update(mut s, .Open(.Labels))
+                let values: Vec<str> = []
+                for i in 1..=8 { values.push("Expedition $i · Samples awaiting final review") }
+                update(mut s, .LabelText(std.text.join(values, ", ")))
+            }
             if capture is .Limits && writable(s) && !(s.panel is .Limits) {
                 // Older review fixtures have no limits. Never submit the preview.
                 if !s.data.limits.is_set() {
@@ -292,7 +324,10 @@ priv fn run(move target: Endpoint, path: str, viewer: bool, capture: Capture) ->
             if now - started > 10_000_000_000 || !s.page_error.is_empty() { break }
             let ready = if files {
                 !s.selected.is_empty() && s.fetching.is_none() && !need_page(s)
-            } else if capture is .Limits { s.panel is .Limits && pending_limits(s).is_some() }
+            } else if capture is .Labels { s.data.read_only && s.data.transfer_labels.is_set() && !s.selected.is_empty() }
+            else if capture is .CompactLabels { pending_labels(s).is_some() }
+            else if capture is .LabelConflict { s.panel is .Labels && s.labels.stale && !s.labels.text.is_empty() }
+            else if capture is .Limits { s.panel is .Limits && pending_limits(s).is_some() }
             else if add { s.panel is .AddForm }
             else if capture is .Trackers { s.panel is .Trackers && !s.selected.is_empty() }
             else if peers { s.panel is .Peers && !s.selected.is_empty() }
@@ -336,6 +371,9 @@ pub fn main() -> u8 {
         let extra = render && args.len() == 5
         let capture: Capture = if extra {
             match args[4] {
+                "--labels" => .Labels
+                "--compact-labels" => .CompactLabels
+                "--label-conflict" => .LabelConflict
                 "--limits" => .Limits
                 "--peers" => .Peers
                 "--compact-activity" => .CompactActivity

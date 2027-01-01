@@ -1,0 +1,198 @@
+namespace ribbon
+
+@derive(std.Json)
+priv struct LabelChange {
+    labels: Vec<str>
+    version: str
+}
+
+priv struct LabelDraft {
+    id: str = ""
+    name: str = ""
+    version: str = ""
+    text: str = ""
+    stale: bool = false
+}
+
+priv fn valid_label(value: str) -> bool {
+    if value.is_empty() || value.len() > 48 || value.contains(",") { return false }
+    let first = true
+    let space = false
+    for ch in value.chars() {
+        let c: u32 = ch
+        if c < 32 || (c >= 127 && c <= 159) || c == 0x061c || c == 0x200e || c == 0x200f ||
+            (c >= 0x2028 && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) || c == 0xfeff { return false }
+        space = std.text.is_whitespace(ch)
+        if first && space { return false }
+        first = false
+    }
+    !space
+}
+
+priv fn valid_labels(values: [str]) -> bool {
+    if values.len() > 8 { return false }
+    for i in 0..values.len() {
+        if !valid_label(values[i]) { return false }
+        for j in 0..i { if values[j] == values[i] { return false } }
+    }
+    true
+}
+
+// Only ordinary spaces around separators are syntax. Never strip a pasted
+// control character or turn a whitespace-only draft into a clear operation.
+priv fn parse_labels(text: str) -> Option<Vec<str>> {
+    if text.is_empty() { return .Some([]) }
+    if text.len() > 8 * 48 + 14 || text.starts_with(" ") || text.ends_with(" ") { return .None }
+    let values: Vec<str> = []
+    for part in text.split(",") {
+        if values.len() == 8 { return .None }
+        values.push(part.trim_matches(" "))
+    }
+    if !valid_labels(values) { return .None }
+    .Some(move values)
+}
+
+priv fn contains_query(value: str, needle: str) -> bool {
+    if std.text.is_ascii(value) { return (try std.text.find_fold_from(value, needle, 0)).is_ok() }
+    std.text.lower(value).contains(needle)
+}
+
+priv fn search_transfer(t: Transfer, needle: str, exact: bool) -> bool {
+    if exact && t.labels is .Set(values) {
+        return if needle.is_empty() { values.is_empty() } else { values.contains(needle) }
+    }
+    if contains_query(t.name, needle) { return true }
+    if t.labels is .Set(values) {
+        for value in values { if contains_query(value, needle) { return true } }
+    }
+    false
+}
+
+// Scrolling a filtered library only reads one flag per row. Rebuild in
+// display order when the query, order or rows change, never for idle polls.
+priv fn index_search(mut s: State) {
+    s.hits.clear()
+    let query = s.search.trim()
+    if query.is_empty() { return }
+    let exact = query.starts_with("label:") && s.data.transfer_labels.is_set()
+    let needle = if exact { query[6..].trim() } else { std.text.lower(query) }
+    for t in s.data.transfers { s.hits.push(search_transfer(t, needle, exact)) }
+}
+
+// Neither a successful POST nor a conflict supplies the replacement version.
+// Ignore an old row until the daemon publishes a new version or removes it.
+priv fn invalidate_labels(mut s: State) {
+    s.pending_versions.insert(s.labels.id.clone(), s.labels.version.clone())
+}
+
+priv fn refresh_labels(mut s: State) {
+    if !(s.panel is .Labels) && s.pending_versions.is_empty() { return }
+    let pending = Map.new<str, str>()
+    let found = false
+    for t in s.data.transfers {
+        if t.id == s.labels.id && t.action_version is .Some(version) && version == s.labels.version { found = true }
+        if !s.pending_versions.is_empty() && s.pending_versions.get_view(t.id) is .Some(previous) &&
+            t.action_version is .Some(current) && current == previous {
+            pending.insert(t.id.clone(), current.clone())
+        }
+    }
+    s.pending_versions = move pending
+    if s.panel is .Labels && !found { s.labels.stale = true }
+}
+
+priv fn open_labels(mut s: State) {
+    if !s.online || s.writing || s.queued.is_some() || !s.data.transfer_labels.is_set() { return }
+    if s.panel is .Labels && !s.labels.stale { return }
+    if s.pending_versions.contains(s.selected) {
+        s.notice = "Waiting for updated labels."
+        return
+    }
+    for t in s.data.transfers {
+        if t.id != s.selected { continue }
+        let .Set(values) = t.labels else { return }
+        let .Some(version) = t.action_version else { return }
+        s.labels = LabelDraft { id: t.id.clone(), name: t.name.clone(), version: version.clone(), text: std.text.join(values, ", ") }
+        s.panel = .Labels
+        s.activity = Activity {}
+        s.notice = ""
+        return
+    }
+}
+
+priv fn pending_labels(s: State) -> Option<LabelChange> {
+    if !(s.panel is .Labels) || s.viewer || s.data.read_only || !s.data.transfer_labels.is_set() ||
+        s.labels.stale || s.selected != s.labels.id || s.pending_versions.contains(s.selected) { return .None }
+    let .Some(labels) = parse_labels(s.labels.text) else { return .None }
+    for t in s.data.transfers {
+        if t.id != s.selected { continue }
+        let .Some(version) = t.action_version else { return .None }
+        let .Set(current) = t.labels else { return .None }
+        if version != s.labels.version || current == labels { return .None }
+        return .Some(LabelChange { labels: move labels, version: version.clone() })
+    }
+    .None
+}
+
+priv fn label_summary(s: State, t: Transfer, mut v: ui.View<Msg>) {
+    let .Set(values) = t.labels else { return }
+    let st = v.style(ui.Style {
+        color: .Some(rgb(s.colors.down)), hover_bg: .Some(rgb(s.colors.hover))
+        radius: 5.0, pad: ui.Insets.xy(6.0, 0.0), font: font(13.0, true)
+    })
+    v.button_box("labels", "Labels…", .Hug, .fixed(24.0), st, .Open(.Labels))
+    v.describe_label(if s.data.read_only { "View transfer labels" } else { "Edit transfer labels" })
+    if !values.is_empty() { cell(mut v, "summary", std.text.join(values, ", "), 0.0, s.colors.muted) }
+}
+
+priv fn labels_form(s: State, mut v: ui.View<Msg>) {
+    let saved = ""
+    let present = false
+    for t in s.data.transfers {
+        if t.id != s.labels.id { continue }
+        if t.labels is .Set(values) { saved = std.text.join(values, ", "); present = true }
+        break
+    }
+    let waiting = s.pending_versions.contains(s.labels.id)
+    let stale = s.labels.stale
+    let invalid = parse_labels(s.labels.text).is_none()
+    v.row("title", ui.Box { align: .Center, gap: 14.0 }) { mut v =>
+        label(mut v, "Labels", 20.0, s.colors.ink, true)
+        cell(mut v, "name", s.labels.name, 0.0, s.colors.muted, 15.0)
+    }
+    v.scroll("saved-${s.labels.id}", ui.Box { h: .Fill, gap: 5.0 }) { mut v =>
+        let style = v.style(ui.Style { color: .Some(rgb(s.colors.ink)), font: font(14.0, false) })
+        let current = if !present { "Transfer no longer in the library." }
+            else if waiting { "Waiting for updated labels." }
+            else if saved.is_empty() { "No labels assigned." } else { "Current labels: $saved" }
+        v.text_box("current", current, .Fill, .Hug, style)
+        if !s.data.read_only && (stale || !writable(s)) {
+            let draft = if s.labels.text.is_empty() { "Draft: clear all labels" } else { "Draft: ${s.labels.text}" }
+            v.text_box("draft", draft, .Fill, .Hug, style)
+        } else {
+            label(mut v, "Search label:Name for an exact match or label: for unlabelled transfers.", 13.0, s.colors.muted)
+        }
+    }
+    if writable(s) && !stale {
+        label(mut v, "Separate up to 8 unique labels with commas. Each can use up to 48 UTF-8 bytes.", 13.0, s.colors.muted)
+        field(s, mut v, "labels", "Leave empty to clear labels", s.labels.text, .Fill, { move text => Msg.LabelText(move text) })
+        v.describe_label("Transfer labels, separated by commas")
+    }
+    rule(s, mut v, "line")
+    v.row("actions", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        let hint = if s.writing { "Saving labels…" }
+            else if s.queued.is_some() { "Waiting for the current refresh…" }
+            else if !s.online { "Waiting for the daemon…" }
+            else if s.data.read_only { "Read only" }
+            else if !present || waiting { "Labels were not saved." }
+            else if stale { "Transfer changed. Reload to discard your edits." }
+            else if invalid { "Check length, duplicates, empty labels and characters." }
+            else if s.labels.text.is_empty() && !saved.is_empty() { "Saving will remove all labels." }
+            else { "Leave empty to clear labels." }
+        cell(mut v, "hint", hint, 0.0, if stale || invalid { s.colors.alert } else { s.colors.muted })
+        if !s.writing { button(s, mut v, "cancel", if s.data.read_only { "Close" } else { "Cancel" }, .Cancel) }
+        if writable(s) && stale && present && !waiting { button(s, mut v, "reload", "Reload labels", .Open(.Labels)) }
+        else if writable(s) && pending_labels(s).is_some() {
+            button(s, mut v, "save", if s.labels.text.is_empty() { "Clear labels" } else { "Save labels" }, .SaveLabels, true)
+        }
+    }
+}

@@ -188,7 +188,7 @@
   .activity:has(.trace){grid-template-columns:minmax(0,1fr);gap:17px}
   .activity:has(.trace) .finding{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:0 20px;max-width:none}
   .activity:has(.trace) .finding p{grid-column:1}
-  .activity:has(.trace) .finding button{grid-area:1/2/3/3;margin:0}
+  .activity:has(.trace) .finding>button{grid-area:1/2/3/3;margin:0}
   .trace{--row:clamp(27px,2.9dvh,38px);--gap:9px}
 }
 button:disabled{opacity:.52}
@@ -200,7 +200,15 @@ button:disabled{opacity:.52}
 #swarm:not(:empty)~.inspector{--swarm-height:28px}
 #panel,dialog,#connection,.file-rows{overflow-wrap:anywhere}
 dialog label{display:block;color:var(--secondary);font-size:var(--sm);margin:14px 0}
-dialog input,dialog select{display:block;width:100%;margin-top:5px;padding:9px;font:inherit;font-size:var(--body);background:var(--well);color:var(--ink);border:1px solid var(--split);border-radius:var(--r)}
+.labels{display:flex;align-items:baseline;gap:10px;grid-column:1/-1;margin-top:8px;font-size:var(--sm)}
+.labels>span,.labels button{flex:none;white-space:nowrap}
+.labels>span{color:var(--secondary)}
+.labels>div{white-space:pre-wrap;min-width:0}
+.labels button.link{margin:0}
+.labels button[aria-disabled=true]{color:var(--muted);cursor:default}
+#label-editor textarea{resize:vertical;min-height:72px;line-height:1.5}
+#label-help{font-size:var(--sm)}
+dialog input,dialog select,dialog textarea{display:block;width:100%;margin-top:5px;padding:9px;font:inherit;font-size:var(--body);background:var(--well);color:var(--ink);border:1px solid var(--split);border-radius:var(--r)}
 dialog [role=alert],.danger,.danger:hover{color:var(--alert)}
 dialog code{display:block;font:var(--xs)/1.5 var(--mono);color:var(--secondary);margin-block:10px;user-select:all}
 .hash{display:flex;align-items:center;gap:14px;justify-content:space-between}
@@ -226,7 +234,7 @@ dialog code{display:block;font:var(--xs)/1.5 var(--mono);color:var(--secondary);
 .transfers .c-ratio{text-overflow:ellipsis}
 .detail-title h2{unicode-bidi:plaintext}
 @media(max-width:760px){
-  dialog input,dialog select{font-size:var(--label)}
+  dialog input,dialog select,dialog textarea{font-size:var(--label)}
   .detail-title h2{max-height:20dvh;overflow:auto}
   .detail-title,.tabs,#compact-status{flex-shrink:0}
   .inspector{min-height:0;flex:1}

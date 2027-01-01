@@ -55,8 +55,8 @@ function setView(i){
 function render(){
   renderFilters();
   renderRates();
-  controls();
   renderLibrary();
+  controls();
   renderInspector();
 }
 // In a tall, single-column workspace keep the session totals in sight.
@@ -151,6 +151,63 @@ function showDialog(title,content){
   else dialog.showModal();
 }
 const stamp=()=>observed===null?'No observations':new Date(observed).toLocaleTimeString();
+function canLabel(t){
+  return transferLabels&&online&&!pending&&readOnly===false&&t&&!staleTransfer(t.id);
+}
+function editLabels(){
+  const t=selectedItem();
+  if(!canLabel(t)||dialog.open)return;
+  const token=credential(),owner=session,version=t.action_version;
+  showDialog('Edit labels',`<form id="label-editor">
+    <bdi>${esc(t.title)}</bdi>
+    <label>Labels<textarea rows="3" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="label-help" autofocus></textarea></label>
+    <p id="label-help">Separate labels with commas. Use up to 8 unique labels, each 1–48 UTF-8 bytes. Leave blank to clear all labels.</p>
+    <p role="status"></p><p role="alert"></p>
+    <div class="modal-end"><button type="button" class="control" data-close>Cancel</button>
+    <button class="primary" data-write>Save labels</button></div></form>`);
+  const form=$('#label-editor'),field=form.querySelector('textarea'),save=form.querySelector('[data-write]');
+  const alert=form.querySelector('[role=alert]'),note=form.querySelector('[role=status]');
+  field.value=t.labels.join(', ');
+  dialog.addEventListener('close',()=>{
+    if(!dialog.open&&owner===session&&document.activeElement===document.body){
+      if($('#inspector').hidden)focusSelection();
+      else $('#name').focus({preventScroll:true});
+    }
+  },{once:true});
+  let stale=false;
+  form.refresh=()=>{
+    const current=selectedItem();
+    if(owner!==session||!token||credential()!==token||readOnly!==false||!transferLabels||
+      current?.id!==t.id||current.action_version!==version||staleLabels.has(t.id))stale=true;
+    const status=stale?'This edit is out of date. Reopen labels to review the current transfer.':
+      pending?'Saving labels… Closing this dialog won’t cancel the change.':
+      !online?'Waiting to reconnect…':'';
+    if(note.textContent!==status)note.textContent=status;
+    field.readOnly=pending||stale;
+    save.disabled=stale||!canLabel(current);
+    form.querySelector('[data-close]').textContent=pending||stale?'Close':'Cancel';
+  };
+  form.refresh();
+  field.oninput=()=>{alert.textContent=''};
+  field.onkeydown=e=>{
+    if(e.key==='Enter'&&!e.isComposing){e.preventDefault();form.requestSubmit()}
+  };
+  form.onsubmit=e=>{
+    e.preventDefault();
+    if(!dialog.open||!form.isConnected)return;
+    form.refresh();
+    if(save.disabled)return;
+    if(field.value.length>398||utf8.encode(field.value).length>398){
+      alert.textContent='Use up to 8 labels of 48 UTF-8 bytes each.';field.focus();return;
+    }
+    const labels=field.value===''?[]:field.value.split(/ *, */);
+    const error=labelError(labels);
+    if(error){alert.textContent=error;field.focus();return}
+    if(labels.join(',')===t.labels.join(',')){dialog.close();return}
+    field.focus();
+    mutate('labels',t,{labels,version});
+  };
+}
 function speedLimits(){
   if(!limits)return;
   const opened=limits;
@@ -237,6 +294,7 @@ function about(){
       <div class="modal-end">${credential()?'<button type="button" class="control" id="forget">Forget token</button>':''}<button class="primary">Connect</button></div>
     </form>
     <dl class="shortcuts"><dt>Search</dt><dd><kbd>/</kbd></dd><dt>Move selection</dt><dd><kbd>↑</kbd> <kbd>↓</kbd></dd><dt>Open or close</dt><dd><kbd>Enter</kbd> <kbd>Esc</kbd></dd></dl>
+    ${transferLabels?'<p>Search by name or label. Use label:NAME for an exact, case-sensitive label or label: for unlabelled transfers.</p>':''}
     <p>Scrub the last minute to read each observation. Blank intervals have no data. Peer counts share a scale; each rate uses its own peak.</p>`);
   const input=$('#auth input');
   if(!online)$('#auth [role=alert]').textContent=authError;
@@ -538,6 +596,7 @@ $('#panel').onchange=e=>{
   mutate('priority',t,{index,priority,version:t.priority_version});
 };
 $('#panel').onclick=e=>{
+  if(e.target.closest('#edit-labels'))return editLabels();
   const page=e.target.closest('[data-offset]');
   if(page)return loadFiles(Number(page.dataset.offset));
   const button=e.target.closest('[data-jump]');

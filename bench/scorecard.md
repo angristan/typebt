@@ -311,6 +311,39 @@ dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
   build/typebtd --counts 10000 --idle 120 --refresh 16 --after-upload 3 --history
 ```
 
+### Transfer labels on 10,000 seeds
+
+The [label audit](library.md#transfer-labels) restored 10,000 single-file
+32 KiB seeds, with either no labels or eight distinct 48-byte labels on
+every seed. These are medians of three runs per profile on a shared
+Linux host. Each run measured 45 seconds of idle time, 18 pairs of
+viewer refreshes and one durable operator edit. Refresh columns use
+the median within each run first.
+
+| Labels per seed | Ready (s) | Idle CPU (% of a core) | Extra MiB per 1,000 seeds | Full reply (bytes) | Full / quiet delta (ms) | Edit (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| 0 | 0.452 | 0.114 | 2.39 | 8,270,269 | 18.69 / 2.54 | 3.72 |
+| 8 | 0.465 | 0.111 | 3.43 | 12,340,269 | 24.71 / 2.65 | 8.87 |
+
+The 80,000 labels added 10,633 KiB of median resident PSS. Each run
+ended the idle window with nine descriptors. The small CPU difference
+is within the spread of these short measurements.
+
+All six edits produced one replacement row in a 1,552–1,553-byte
+response. The viewer's next full snapshot agreed with the replacement
+and every persisted label. Rewriting the whole manifest grew from
+2,730,493 bytes after the first eight labels to 6,920,074 bytes in the
+fully labelled library. The edit times include this synchronous save.
+Release daemon SHA-256:
+`447ad3db67fe1e0a8c4a4bbdb6b70b965399bd9e9c0edfa964e2b901dd3bc530`.
+
+```sh
+for profile in max empty empty max max empty; do
+  dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
+    build/typebtd --counts 10000 --idle 45 --refresh 18 --labels "$profile"
+done
+```
+
 ## Sustained replacement and replay
 
 One [turnover trial](README.md#sustained-cache-turnover) per piece size

@@ -111,6 +111,8 @@ priv struct Transfer {
     dht_timeouts: Option<u64> = .None
     dht_status: str = ""
     peer_list: Vec<Peer>
+    @std.Json(omit_empty)
+    labels: std.FieldPatch<Vec<str>> = .Unchanged
     action_version: Option<str> = .None
     selection: Option<Selection> = .None
     can_select_files: bool = false
@@ -131,6 +133,7 @@ priv struct Snapshot {
     sequence: u64
     observed_ms: u64
     read_only: bool
+    transfer_labels: std.FieldPatch<bool> = .Unchanged
     activity_history: std.FieldPatch<bool> = .Unchanged
     paused_import: std.FieldPatch<bool> = .Unchanged
     interface: std.FieldPatch<str> = .Unchanged
@@ -232,6 +235,7 @@ priv fn event_limit(io: TransferIO) -> u64 {
 
 priv fn valid_envelope(snap: Snapshot) -> bool {
     let n = snap.transfers.len()
+    if snap.transfer_labels.is_clear() || snap.transfer_labels is .Set(false) { return false }
     if snap.activity_history.is_clear() || snap.limits.is_clear() { return false }
     if snap.limits is .Set(limits) && (!valid_cursor(limits.version) || limits.upload_kib_s > MAX_KIB_S ||
         limits.download_kib_s > MAX_KIB_S) { return false }
@@ -257,9 +261,11 @@ priv fn valid_envelope(snap: Snapshot) -> bool {
 priv fn decode(body: str) -> Option<Snapshot> {
     let snap = std.json.decode<Snapshot>(body) catch { std.json.Bad {} => return .None }
     if !valid_envelope(snap) { return .None }
-    let versioned = !snap.cursor.is_unchanged() || snap.activity_history is .Set(true)
+    let versioned = snap.transfer_labels.is_set() || !snap.cursor.is_unchanged() || snap.activity_history is .Set(true)
     let ids = Set.new<str>()
     for t in snap.transfers {
+        if t.labels.is_clear() || t.labels.is_set() != snap.transfer_labels.is_set() { return .None }
+        if t.labels is .Set(values) && !valid_labels(values) { return .None }
         if versioned && t.action_version.is_none() { return .None }
         if versioned && std.text.ascii_lower_str(t.id) != t.id { return .None }
         if !valid_selection(t) || !valid_priorities(t, t.files) { return .None }

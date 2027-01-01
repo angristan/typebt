@@ -1,0 +1,291 @@
+namespace ribbon
+
+priv fn labelled(body: str, values: str) -> str {
+    body.replace(r#""sequence":"#, r#""transfer_labels":true,"sequence":"#)
+        .replace(r#""name":"#, "\"labels\":$values,\"name\":")
+}
+
+test "labels validate UTF-8 bytes, Unicode whitespace and reserved characters" {
+    assert valid_label("North Sea") && valid_label("éééééééééééééééééééééééé") && !valid_label("ééééééééééééééééééééééééé")
+    assert parse_labels("A, a, North Sea").is_some() && parse_labels("").is_some()
+    for bad in [" ", "a,", ",x", "a, ,b", "a,a", "a,b,c,d,e,f,g,h,i", "a,\tb", "x\n"] {
+        assert parse_labels(bad).is_none()
+    }
+    for bad in [r#""a,b""#, r#""\u3000a""#, r#""a\u00a0""#, r#""x\u061cy""#, r#""\u2067""#,
+        r#""\u007f""#, r#""\u009f""#, r#""\ufeff""#, r#""\u202e""#, r#""\u200f""#, r#""\u0000""#] {
+        assert decode(labelled(full_body(example(), 1), "[$bad]")).is_none()
+    }
+}
+
+test "snapshot label capability is explicit, consistent and required on every delta" {
+    let full = full_body(example(), 1)
+    let good = labelled(full, "[]")
+    assert decode(good).is_some() && decode(full).is_some()
+    for bad in [labelled(example(), "[]"), good.replace("true,\"sequence\"", "false,\"sequence\""),
+        good.replace("true,\"sequence\"", "null,\"sequence\""), good.replace("labels\":[]", "other\":[]"),
+        good.replace("transfer_labels", "unknown"), labelled(full, "null"), labelled(full, "[1]"),
+        labelled(full, r#"["a","a"]"#), labelled(full, r#"[""]"#)] {
+        assert decode(bad).is_none()
+    }
+    let s = State {}
+    deliver(mut s, good, 10)
+    deliver(mut s, idle_body(), 11)
+    assert !s.online && s.resync && s.data.transfer_labels.is_set()
+    deliver(mut s, full, 12)
+    deliver(mut s, labelled(idle_body(), "[]"), 13)
+    assert !s.online && s.resync && !s.data.transfer_labels.is_set()
+}
+
+test "plain label search and exact label filters share navigation and respect legacy names" {
+    let s = State {}
+    let full = labelled(full_body(two_rows(), 2), "[]").replace(r#""labels":[],"name":"Sample.iso""#,
+        r#""labels":["North Sea","Été"],"name":"Sample.iso""#)
+    deliver(mut s, full, 10)
+    assert s.online && s.data.transfers.len() == 2
+    let first = s.selected.clone()
+    update(mut s, .Search("TH SE"))
+    update(mut s, .Step(true))
+    assert s.selected == first
+    update(mut s, .Search(" label: North Sea  "))
+    assert s.selected == first
+    for miss in ["label:north sea", "label:North", "Label:North Sea"] {
+        update(mut s, .Search(miss.clone()))
+        assert s.selected.is_empty()
+    }
+    update(mut s, .Search("label: "))
+    assert s.selected == s.data.transfers[1].id
+    update(mut s, .Search("label:Été"))
+    assert s.selected == first
+    update(mut s, .Search("été"))
+    assert s.selected == first
+    update(mut s, .Filter("paused"))
+    assert s.selected.is_empty()
+    let legacy = State {}
+    deliver(mut legacy, example().replace("Sample.iso", "Label:North Sea"), 10)
+    update(mut legacy, .Search("label:north"))
+    update(mut legacy, .Open(.Labels))
+    assert !legacy.selected.is_empty() && legacy.panel is .Activity
+}
+
+test "label hits follow sorted rows, idle updates, replacements and a cleared search" {
+    let s = State {}
+    let full = labelled(full_body(two_rows(), 2), "[]").replace(r#""labels":[],"name":"Sample.iso""#,
+        r#""labels":["Track One"],"name":"Sample.iso""#)
+    deliver(mut s, full, 1)
+    update(mut s, .Search("track"))
+    assert matches(s, 0) && !matches(s, 1)
+    update(mut s, .Sort("name"))
+    assert matches(s, 1) && !matches(s, 0)
+    let empty = labelled(idle_body().replace(r#""transfer_count":1"#, r#""transfer_count":2"#), "[]")
+    deliver(mut s, empty, 2)
+    assert s.online && matches(s, 1) && !matches(s, 0)
+    let next = labelled(delta_body(example(), 2), "[]").replace(r#""action_version":"0"#, r#""action_version":"1"#)
+        .replace("bbbbbbbbbbbbbbbb", "cccccccccccccccc").replace("aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb")
+        .replace(r#""sequence":11"#, r#""sequence":12"#)
+    deliver(mut s, next, 3)
+    assert s.online && !matches(s, 0) && !matches(s, 1) && s.selected.is_empty()
+    update(mut s, .Cancel)
+    assert s.hits.is_empty() && matches(s, 0) && matches(s, 1)
+}
+
+test "a filter change, navigation or removal cannot retarget or erase a label draft" {
+    let s = State {}
+    let full = labelled(full_body(two_rows(), 2), r#"["Work"]"#)
+    deliver(mut s, full, 1)
+    update(mut s, .Search("label:Work"))
+    let id = s.selected.clone()
+    update(mut s, .Open(.Labels))
+    let text = std.text.repeat("A, Long draft ", 20)
+    update(mut s, .LabelText(text.clone()))
+    update(mut s, .Step(true))
+    update(mut s, .Select(s.data.transfers[1].id.clone()))
+    update(mut s, .Open(.Activity))
+    assert s.selected == id && s.labels.text == text
+    let changed = full.replace("aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb").replace(r#"["Work"]"#, "[]")
+        .replace(r#""action_version":"0"#, r#""action_version":"1"#)
+    deliver(mut s, changed, 2)
+    assert s.online && s.selected == id && s.panel is .Labels && s.labels.stale && s.labels.text == text
+    let gone = full_body(r#"{"sequence":7,"observed_ms":12345,"read_only":false,"transfers":[]}"#, 0)
+    deliver(mut s, labelled(gone, "[]"), 3)
+    update(mut s, .Open(.Labels))
+    update(mut s, .SaveLabels)
+    assert s.online && s.panel is .Labels && s.labels.text == text && s.queued.is_none()
+    let scene = ui.Scene.open<Msg>(256, 960.0, 640.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let form = ui.key("root").child("main").child("inspector")
+    assert scene.rect_of(form.child("saved-$id").child("draft")).is_some()
+    assert scene.rect_of(form.child("actions").child("reload")).is_none()
+    update(mut s, .Cancel)
+    assert s.panel is .Activity && s.selected.is_empty() && s.labels.text.is_empty()
+}
+
+test "acknowledged and conflicting label versions stay blocked until a replacement is visible" {
+    let full = labelled(full_body(example(), 1), "[]")
+    for conflict in [true, false] {
+        let s = State {}
+        deliver(mut s, full, 1)
+        update(mut s, .Open(.Labels))
+        update(mut s, .LabelText("Draft"))
+        update(mut s, .SaveLabels)
+        let assert .Some(req) = std.mem.replace(mut s.queued, .None)
+        s.writing = true
+        receive(mut s, if conflict { Reply.LabelsChanged } else { Reply.Accepted }, 2)
+        if conflict { deliver(mut s, full.replace("aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"), 3) }
+        else { deliver(mut s, labelled(idle_body(), "[]"), 3) }
+        assert s.online && s.pending_versions.contains(s.selected)
+        update(mut s, .Open(.Labels))
+        if conflict { assert s.labels.stale && s.labels.text == "Draft" }
+        else { assert s.panel is .Activity }
+        update(mut s, .LabelText("Next"))
+        update(mut s, .SaveLabels)
+        assert s.queued.is_none() && !can_dispatch(s, req)
+        update(mut s, .Cancel)
+        update(mut s, .Open(.Labels))
+        assert s.panel is .Activity
+        let id = s.selected.clone()
+        update(mut s, .Change(id.clone(), "recheck"))
+        update(mut s, .Open(.Confirm(id.clone())))
+        update(mut s, .Change(id.clone(), "remove"))
+        assert s.queued.is_none() && s.panel is .Activity
+        assert !can_dispatch(s, Request { path: "transfers/$id/pause" })
+        let next = full.replace("aaaaaaaaaaaaaaaa", "cccccccccccccccc")
+            .replace(r#""action_version":"0"#, r#""action_version":"1"#)
+        deliver(mut s, next, 4)
+        assert s.pending_versions.is_empty()
+        assert can_dispatch(s, Request { path: "transfers/$id/pause" })
+        update(mut s, .Open(.Labels))
+        update(mut s, .LabelText("Next"))
+        update(mut s, .SaveLabels)
+        assert s.queued.is_some() && !can_dispatch(s, req)
+    }
+}
+
+test "a pending label revision leaves file priorities read only" {
+    let s = State {}
+    deliver(mut s, labelled(full_body(editable_snapshot(), 1), "[]"), 1)
+    let id = s.selected.clone()
+    let version = "0123456789abcdef"
+    s.pending_versions.insert(id.clone(), version.clone())
+    update(mut s, .Open(.Files))
+    let change = Priority { index: 2, priority: "low", version: version.clone() }
+    update(mut s, .Priority(id.clone(), s.generation, change.clone()))
+    assert s.queued.is_none()
+    let _ = s.pending_versions.remove(id)
+    update(mut s, .Priority(id.clone(), s.generation, move change))
+    assert s.queued.is_some()
+}
+
+test "a token change discards labels, queued writes and the old cursor even for the same operator role" {
+    let s = State {}
+    let full = labelled(full_body(example(), 1), r#"["Work"]"#)
+    deliver(mut s, full, 1)
+    update(mut s, .Open(.Labels))
+    update(mut s, .LabelText("Draft"))
+    update(mut s, .SaveLabels)
+    assert s.queued.is_some()
+    receive(mut s, .CredentialChanged, 2)
+    assert s.queued.is_none() && s.selected.is_empty() && s.data.transfers.is_empty() && !s.online
+    assert s.labels.text.is_empty() && s.panel is .Activity && poll_request(s).since.is_empty()
+    deliver(mut s, full, 3)
+    update(mut s, .SaveLabels)
+    assert s.online && s.queued.is_none() && s.labels.text.is_empty()
+}
+
+test "the compact inspector focuses the draft and submits a versioned clear without mutating filtered rows" {
+    let s = State {}
+    deliver(mut s, labelled(full_body(example(), 1), r#"["Music","Été"]"#), 1)
+    update(mut s, .Search("label:Music"))
+    update(mut s, .Filter("downloading"))
+    s.reveal = false
+    let id = s.selected.clone()
+    let scene = ui.Scene.open<Msg>(256, 960.0, 640.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let form = ui.key("root").child("main").child("inspector")
+    let assert .Some(box) = scene.rect_of(form.child("tabs").child("labels"))
+    let x = box.x + 5.0
+    let y = box.y + 5.0
+    scene.input_with(mut s, .Down { x, y }, draw, on)
+    scene.input_with(mut s, .Up { x, y }, draw, on)
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert scene.focused() == form.child("labels") && s.labels.text == "Music, Été"
+    assert pending_labels(s).is_none()
+    update(mut s, .LabelText("A,A"))
+    update(mut s, .SaveLabels)
+    assert s.queued.is_none()
+    update(mut s, .LabelText(""))
+    scene.input_with(mut s, .Key { key: .Enter, mods: ui.engine.mac_mods(1) }, draw, on)
+    let assert .Some(req) = std.mem.replace(mut s.queued, .None)
+    assert can_dispatch(s, req)
+    assert (wire("typebt", "fixture", req).to_str() ?? "").starts_with("POST /v1/transfers/$id/labels HTTP/1.1")
+    assert req.body == r#"{"labels":[],"version":"0123456789abcdef"}"#
+    for status in ["201", "401", "403", "500"] {
+        assert interpret(status, r#"{"ok":true}"#, "fixture", req) is .Failed
+    }
+    assert interpret("200", r#"{"ok":false}"#, "fixture", req) is .Failed
+    assert interpret("200", r#"{"ok":true,"ok":false}"#, "fixture", req) is .Failed
+    s.writing = true
+    receive(mut s, interpret("200", r#"{"ok":true}"#, "fixture", req), 2)
+    assert !s.online && s.panel is .Activity && !s.reveal && s.selected == id
+    assert s.filter == "downloading" && s.search == "label:Music" && matches(s, 0)
+    let next = labelled(delta_body(example(), 1), "[]").replace(r#""action_version":"0"#, r#""action_version":"1"#)
+    deliver(mut s, next, 3)
+    assert s.online && s.selected.is_empty() && s.search == "label:Music"
+}
+
+test "polls keep edits and invalidate queued labels on version change or conflict until explicit reload" {
+    let full = labelled(full_body(example(), 1), "[]")
+    let changed = labelled(full_body(example(), 1), r#"["Elsewhere"]"#)
+        .replace(r#""action_version":"0"#, r#""action_version":"1"#).replace("aaaaaaaaaaaaaaaa", "cccccccccccccccc")
+    for conflict in [true, false] {
+        let s = State {}
+        deliver(mut s, full, 1)
+        update(mut s, .Open(.Labels))
+        update(mut s, .LabelText("Sea, Air"))
+        deliver(mut s, labelled(idle_body(), "[]"), 2)
+        assert s.online && s.labels.text == "Sea, Air"
+        update(mut s, .SaveLabels)
+        let assert .Some(req) = s.queued.clone()
+        assert req.body == r#"{"labels":["Sea","Air"],"version":"0123456789abcdef"}"#
+        assert can_dispatch(s, req)
+        if conflict {
+            s.queued = .None
+            s.writing = true
+            receive(mut s, interpret("409", "{}", "fixture", req), 3)
+            assert s.resync && !s.online && s.labels.stale
+        }
+        deliver(mut s, changed, 4)
+        update(mut s, .SaveLabels)
+        assert s.queued.is_none() && !can_dispatch(s, req) && s.labels.stale && s.labels.text == "Sea, Air"
+        update(mut s, .Open(.Labels))
+        assert s.labels.text == "Elsewhere" && !s.labels.stale && s.labels.version == "1123456789abcdef"
+        update(mut s, .Cancel)
+        assert s.labels.id.is_empty() && s.panel is .Activity
+    }
+}
+
+test "viewer and revoked operator can inspect labels but cannot reuse an edit" {
+    let full = labelled(full_body(example(), 1), r#"["North Sea"]"#)
+    let s = State {}
+    deliver(mut s, full, 1)
+    update(mut s, .Open(.Labels))
+    update(mut s, .LabelText("New"))
+    update(mut s, .SaveLabels)
+    let assert .Some(req) = s.queued.clone()
+    deliver(mut s, full.replace("aaaaaaaaaaaaaaaa", "cccccccccccccccc").replace("read_only\":false", "read_only\":true"), 2)
+    assert s.data.read_only && s.queued.is_none() && s.labels.id.is_empty() && !can_dispatch(s, req)
+    for local in [false, true] {
+        if local { s.viewer = true; deliver(mut s, full, 3) }
+        update(mut s, .Search("label:North Sea"))
+        update(mut s, .Open(.Labels))
+        update(mut s, .LabelText(""))
+        update(mut s, .SaveLabels)
+        assert s.panel is .Labels && s.labels.text == "North Sea" && s.queued.is_none()
+        let scene = ui.Scene.open<Msg>(256, 960.0, 640.0)
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+        let form = ui.key("root").child("main").child("inspector")
+        assert scene.rect_of(form.child("labels")).is_none() && scene.rect_of(form.child("actions").child("save")).is_none()
+    }
+}

@@ -33,6 +33,7 @@ python3 -I -B tests/test_limits.py build/typebtd build/typebt build/index.html
 python3 -I -B tests/test_download_limits.py build/typebtd build/typebt build/index.html
 python3 -I -B tests/test_snapshots.py build/typebtd build/typebt build/index.html
 python3 -I -B tests/test_history.py build/typebtd build/typebt build/index.html
+python3 -I -B tests/test_labels.py build/typebtd build/typebt build/index.html
 python3 -I -B tests/test_priority.py build/typebtd build/typebt build/index.html
 python3 -I -B tests/test_selection.py build/typebtd build/typebt build/index.html
 python3 -I -B tests/test_selection_proofs.py build/typebtd build/typebt build/index.html

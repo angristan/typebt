@@ -8,6 +8,7 @@ priv struct Command {
     viewer: bool = false
     body: str = ""
     priority: Option<control.PriorityChange> = .None
+    labels: Option<control.LabelChange> = .None
     limits: LimitOptions = LimitOptions {}
     limit_version: str = ""
 }
@@ -16,6 +17,8 @@ priv fn command(args: [str]) -> Command needs { std.sys.Fs, std.sys.Stdio } fail
     let cmd = Command { path: "/v1/snapshot" }
     let i: u64 = 1
     let history = args[0] == "history"
+    let labels = args[0] == "labels"
+    let values: Vec<str> = []
     let add = args[0] == "add"
     let offset: Option<u64> = .None
     let version = ""
@@ -37,10 +40,10 @@ priv fn command(args: [str]) -> Command needs { std.sys.Fs, std.sys.Stdio } fail
             cmd.post = true
             i = 4
         }
-    } else if history || control.action(args[0]) {
+    } else if history || labels || control.action(args[0]) {
         if args.len() < 2 || !control.transfer_id(args[1]) { fail Usage {} }
         cmd.path = "/v1/transfers/${args[1]}/${args[0]}"
-        cmd.post = !history
+        cmd.post = control.action(args[0])
         i = 2
     } else if args[0] == "limits" {
         cmd.path = "/v1/limits"
@@ -49,11 +52,11 @@ priv fn command(args: [str]) -> Command needs { std.sys.Fs, std.sys.Stdio } fail
     } else if args[0] != "status" { fail Usage {} }
     while i < args.len() {
         match args[i] {
-            "--json" if args[0] != "metrics" && !(history && cmd.json) => cmd.json = true
-            "--viewer" if !cmd.post && !(history && cmd.viewer) => cmd.viewer = true
+            "--json" if args[0] != "metrics" && !((history || labels) && cmd.json) => cmd.json = true
+            "--viewer" if !cmd.post && !((history || labels) && cmd.viewer) => cmd.viewer = true
             "--state" if i + 1 < args.len() && cmd.state.is_empty() => {
                 i += 1
-                if history && (args[i].is_empty() || args[i].starts_with("--")) { fail Usage {} }
+                if (history || labels) && (args[i].is_empty() || args[i].starts_with("--")) { fail Usage {} }
                 cmd.state = args[i].clone()
             }
             "--download" if add => opts.mode = "download"
@@ -67,7 +70,19 @@ priv fn command(args: [str]) -> Command needs { std.sys.Fs, std.sys.Stdio } fail
                 cmd.post = true
                 i += 1
             }
-            "--version" if (args[0] == "priority" || args[0] == "limits" || control.action(args[0])) &&
+            "--set" | "--clear" if labels && !cmd.post && !cmd.viewer => {
+                if args[i] == "--set" {
+                    i += 1
+                    if i == args.len() || args[i].starts_with("--") { fail Usage {} }
+                    values = label_values(args[i])?
+                }
+                cmd.post = true
+            }
+            _ if labels && !cmd.post && !cmd.viewer && args[i].starts_with("--set=") => {
+                values = label_values(args[i][6..].clone())?
+                cmd.post = true
+            }
+            "--version" if (labels || args[0] == "priority" || args[0] == "limits" || control.action(args[0])) &&
                 i + 1 < args.len() && version.is_empty() => {
                 i += 1
                 if !control.hex(args[i], 16) { fail Usage {} }
@@ -91,7 +106,10 @@ priv fn command(args: [str]) -> Command needs { std.sys.Fs, std.sys.Stdio } fail
     }
     if cmd.state.is_empty() { fail Usage {} }
     if args[0] == "files" { cmd.path = file_path(args[1], offset ?? 0) }
-    if args[0] == "limits" {
+    if labels {
+        if !cmd.post && !version.is_empty() { fail Usage {} }
+        if cmd.post { cmd.labels = .Some(control.LabelChange { labels: move values, version: move version }) }
+    } else if args[0] == "limits" {
         if (cmd.post && cmd.viewer) || (!cmd.post && !version.is_empty()) { fail Usage {} }
         cmd.limit_version = move version
     } else if args[0] == "priority" {
@@ -174,6 +192,11 @@ priv fn status(body: [u8]) needs { std.sys.Stdio } fails { std.json.Bad, std.sys
         let reason = row.field("reason")?.as_str()?
         let heading = if row.opt_field("heading")? is .Some(h) { "${h.as_str()?}: " } else { "" }
         std.sys.Stdio.write_out("$id  $state  ${std.json.encode(name)}\n  $progress · $peers peers · ↓ $down B/s · ↑ $up B/s\n  $heading$reason\n")?
+        if row.opt_field("labels")? is .Some(field) {
+            let labels = field.decode<Vec<str>>()?
+            if !control.valid_labels(labels) { fail std.sys.io(.Invalid, "invalid labels from daemon") }
+            if !labels.is_empty() { std.sys.Stdio.write_out("  Labels: ${std.text.join(labels, ", ")}\n")? }
+        }
         if row.opt_field("io")? is .Some(io) { queue_status(io.decode<session.IoActivity>()?, reason)? }
         count += 1
     }
@@ -188,11 +211,28 @@ priv fn remote_error(response: control.Response) -> u8 needs { std.sys.Stdio } f
     1
 }
 
+@derive(Copy, std.Json)
+priv struct Acknowledgement { ok: bool }
+
+priv fn acknowledged(body: [u8]) -> bool {
+    let ack = std.json.decode_bytes<Acknowledgement>(body) catch { std.json.Bad {} => return false }
+    ack.ok
+}
+
 priv fn remote(args: [str]) -> u8
     needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
     fails { Usage, std.sys.IoError } {
     let cmd = command(args)?
     let op = if cmd.post { control.Operation.Write } else if cmd.viewer { control.Operation.View } else { control.Operation.Read }
+    if cmd.labels is .Some(request) {
+        let edit = request
+        if edit.version.is_empty() {
+            let page = control.request(cmd.state, .Read, cmd.path, "")?
+            if page.status != 200 { return remote_error(page)? }
+            edit.version = read_labels(page.body, args[1])?.version
+        }
+        cmd.body = std.json.encode(edit)
+    }
     if cmd.post && args[0] == "limits" {
         let current = control.request(cmd.state, .Read, cmd.path, "")?
         if current.status != 200 { return remote_error(current)? }
@@ -217,8 +257,13 @@ priv fn remote(args: [str]) -> u8
     }
     let response = control.request(cmd.state, op, cmd.path, cmd.body)?
     if response.status != 200 { return remote_error(response)? }
+    if cmd.post && !acknowledged(response.body) {
+        fail std.sys.io(.Invalid, "write unconfirmed; check the session before retrying")
+    }
     if args[0] == "history" {
         show_history(response.body, args[1], cmd.json)?
+    } else if args[0] == "labels" && !cmd.post {
+        show_labels(response.body, args[1], cmd.json)?
     } else if cmd.json || args[0] == "metrics" {
         std.sys.Stdio.write_out(response.body)?
         if cmd.json { std.sys.Stdio.write_out("\n")? }

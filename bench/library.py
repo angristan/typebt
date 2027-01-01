@@ -158,7 +158,12 @@ def local_tracker(enabled, tracker_ids):
             thread.join()
 
 
-def fixture(state, root, count, many, images, tracker):
+def labels_for(key, profile):
+    # The 40-character info hash and eight ASCII suffix bytes fill each slot.
+    return [f"{key}-label-{i}" for i in range(8)] if profile == "max" else []
+
+
+def fixture(state, root, count, many, images, tracker, labels):
     zero = hashlib.sha1(bytes(PIECE)).digest() if images else None
     state.mkdir(mode=0o700)
     root.mkdir()
@@ -193,7 +198,12 @@ def fixture(state, root, count, many, images, tracker):
         entries.append(dict(id=hashlib.sha1(bencode(info)).hexdigest(), digest=digest,
                             root=str(root), mode="seed", connect="", announce=bool(tracker),
                             paused=many, publishing=False))
-    (state / "session.json").write_text(json.dumps({"version": 1, "transfers": entries}))
+    manifest = dict(version=1, transfers=entries)
+    if labels:
+        manifest.update(version=7, limits=dict(upload_kib_s=0, download_kib_s=0))
+        for entry in entries:
+            entry["labels"] = labels_for(entry["id"], labels)
+    (state / "session.json").write_text(json.dumps(manifest))
     ids = [entry["id"] for entry in entries]
     check(len(set(ids)) == count, "duplicate fixture ID")
     if tracker:
@@ -202,14 +212,20 @@ def fixture(state, root, count, many, images, tracker):
 
 
 def get(state, route):
-    key = (state / "viewer-token").read_text().strip()
-    request = (f"GET {route} HTTP/1.1\r\nHost: typebt\r\nAuthorization: Bearer {key}\r\n"
-               "Connection: close\r\n\r\n").encode()
+    return request(state, route)
+
+
+def request(state, route, edit=None):
+    key = (state / ("viewer-token" if edit is None else "token")).read_text().strip()
+    method = "GET" if edit is None else "POST"
+    headers = "" if edit is None else f"Content-Type: application/json\r\nContent-Length: {len(edit)}\r\n"
+    wire = (f"{method} {route} HTTP/1.1\r\nHost: typebt\r\nAuthorization: Bearer {key}\r\n"
+            f"{headers}Connection: close\r\n\r\n").encode() + (edit or b"")
     with socket.socket(socket.AF_UNIX) as sock:
         sock.settimeout(10)
         start = clock()
         sock.connect(str(state / "control.sock"))
-        sock.sendall(request)
+        sock.sendall(wire)
         with http.client.HTTPResponse(sock) as response:
             response.begin()
             length = int(response.getheader("Content-Length"))
@@ -512,6 +528,60 @@ def refresh(pid, state, ids, many, announce, pairs, uploads=None):
                        samples=results) for mode, results in trials.items()}
 
 
+def audit_labels(pid, state, ids, profile):
+    """Time one synchronous save after quiet measurements, then check both readers."""
+    manifest = state / "session.json"
+    initial_bytes = manifest.stat().st_size
+    status, body, _ = get(state, "/v1/snapshot")
+    check(status == 200, "label snapshot unavailable")
+    seed = json.loads(body)
+    verify(seed, ids, False, False)
+    rows = seed["transfers"]
+    check(seed["transfer_labels"] and all(row["labels"] == labels_for(key, profile)
+                                          for row, key in zip(rows, ids)), "incorrect restored labels")
+
+    key = ids[-1]
+    version = rows[-1]["action_version"]
+    labels = labels_for(key, "max")
+    if profile == "max":
+        labels[-1] = key + "-label-8"
+    edit = json.dumps(dict(version=version, labels=labels)).encode()
+    before = cpu(pid)
+    status, body, elapsed = request(state, f"/v1/transfers/{key}/labels", edit)
+    runtime = cpu(pid) - before
+    check(status == 200 and json.loads(body) == {"ok": True}, "label edit failed")
+    result = dict(profile=profile, restored_rows=len(rows), restored_labels=sum(len(r["labels"]) for r in rows),
+                  manifest_bytes=initial_bytes, edit=dict(seconds=elapsed, bytes=len(body), cpu_ns=runtime))
+
+    cursor = seed["cursor"]
+    for mode, suffix in (("delta", f"?since={cursor}"), ("full", "")):
+        status, body, elapsed = get(state, "/v1/snapshot" + suffix)
+        check(status == 200, "post-edit snapshot unavailable")
+        data = json.loads(body)
+        updates = data["transfers"]
+        check(data["read_only"] and data["transfer_labels"] and data["transfer_count"] == len(ids),
+              "wrong post-edit scope")
+        if mode == "delta":
+            check(data["base_cursor"] == cursor and len(updates) == 1 and updates[0]["id"] == key
+                  and updates[0]["labels"] == labels and updates[0]["action_version"] != version,
+                  "incorrect label replacement")
+            rows[-1] = updates[0]
+        else:
+            verify(data, ids, False, False)
+            check("base_cursor" not in data and updates == rows, "label readers disagree")
+        result[mode] = dict(seconds=elapsed, bytes=len(body), rows=len(updates))
+
+    saved = manifest.read_bytes()
+    data = json.loads(saved)
+    entries = data["transfers"]
+    check(data["version"] == 7 and len(entries) == len(rows)
+          and all(entry["id"] == row["id"] and entry.get("labels", []) == row["labels"]
+                  for entry, row in zip(entries, rows)), "incorrect persisted labels")
+    result.update(saved_bytes=len(saved), saved_rows=len(entries),
+                  saved_labels=sum(len(entry.get("labels", [])) for entry in entries))
+    return result
+
+
 def measure(proc, start, state, ids, many, options, tracker, seconds):
     check(select.select([proc.stdout], [], [], options.deadline)[0], "startup deadline")
     check(proc.stdout.readline().startswith(b"control http://127.0.0.1:"), "startup failed")
@@ -539,6 +609,8 @@ def measure(proc, start, state, ids, many, options, tracker, seconds):
         check(cli.returncode == 0, "CLI status failed")
         result["cli"] = dict(seconds=elapsed, bytes=len(cli.stdout),
                              **verify(json.loads(cli.stdout), ids, many, bool(tracker)))
+    if options.labels and ids:
+        result["labels"] = audit_labels(proc.pid, state, ids, options.labels)
     if options.after_upload and ids:
         signal.alarm(options.deadline + options.after_upload + 5 * options.refresh)
         uploads = {key: BLOCK - i if options.history else BLOCK for i, key in enumerate(ids)}
@@ -564,7 +636,7 @@ def trial(options, count, many):
         state, root = base / "state", base / "data"
         signal.alarm(options.deadline)
         try:
-            ids = fixture(state, root, count, many, options.images, tracker)
+            ids = fixture(state, root, count, many, options.images, tracker, options.labels)
             command = [options.binary, "--state", state, "--allow-root", root, "--metrics"]
             start = clock()
             with subprocess.Popen(command, cwd=base, stdin=subprocess.DEVNULL,
@@ -598,6 +670,8 @@ def main():
     profile = parser.add_mutually_exclusive_group()
     profile.add_argument("--dense", action="store_true", help="1,024 digests per 32 KiB payload")
     profile.add_argument("--images", action="store_true", help="sparse 1 GiB seeds, 1 MiB pieces")
+    profile.add_argument("--labels", choices=("empty", "max"),
+                         help="audit one persisted label edit after idle with empty or eight 48-byte labels per seed")
     parser.add_argument("--announce", action="store_true", help="use a private loopback tracker")
     parser.add_argument("--tracker-ids", action="store_true",
                         help="check regular announces for stable keys and tracker IDs; use --idle 125 for full coverage")
@@ -624,6 +698,8 @@ def main():
         PIECE = 32
     if options.counts is None:
         options.counts = [1000, 10000]
+    if options.labels and (options.many or options.announce or options.after_upload or not any(options.counts)):
+        parser.error("--labels needs populated small seeds without announcements or uploads")
     if options.tracker_ids and (not options.announce or not any(options.counts)):
         parser.error("--tracker-ids needs --announce and a populated active case")
     if options.history and (not options.after_upload or 30 < options.after_upload < 65 or not any(options.counts)):

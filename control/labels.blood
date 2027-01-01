@@ -1,0 +1,41 @@
+namespace control
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LabelChange {
+    pub labels: Vec<str>
+    pub version: str
+}
+
+@derive(std.Json)
+pub struct LabelPage {
+    pub id: str
+    pub labels: Vec<str>
+    pub version: str
+}
+
+// Each label must round-trip through a comma-separated editor and fit on
+// one line. Keep the user's spelling and case, including interior spaces.
+pub fn valid_labels(labels: [str]) -> bool {
+    if labels.len() > 8 { return false }
+    for i in 0..labels.len() {
+        let label = labels[i]
+        if label.is_empty() || label.len() > 48 || label.contains(",") { return false }
+        for j in 0..i {
+            if label == labels[j] { return false }
+        }
+        let first = true
+        let space = false
+        for c in label.chars() {
+            let n: u32 = c
+            if n < 0x20 || (n >= 0x7f && n <= 0x9f) || n == 0x61c ||
+                n == 0x200e || n == 0x200f || (n >= 0x2028 && n <= 0x202e) ||
+                (n >= 0x2066 && n <= 0x2069) || n == 0xfeff { return false }
+            space = std.text.is_whitespace(c)
+            if first && space { return false }
+            first = false
+        }
+        if space { return false }
+    }
+    true
+}

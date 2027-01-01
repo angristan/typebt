@@ -81,6 +81,28 @@ build/typebt metrics --state "$PWD/lab/state" --viewer
 
 `add` defaults to checking an existing seed. Add `--download` for a new destination. The daemon shares verified pieces after publication. `pause`, `resume`, `recheck` and `remove` take the transfer ID shown by `status` and the same `--state DIR`. Removal keeps the original torrent, stage and payload. The daemon stores its own metadata copy and a durable session manifest.
 
+### Organize transfers
+
+Select a transfer. In the web client, choose **Edit** beside **Labels** in
+Activity. On desktop, open **Labels…** in the inspector. Separate labels
+with commas. They stay with the transfer across restarts and never change
+where TypeBT stores the files.
+
+Search for part of a name or label, use `label:Research` for an exact
+case-sensitive match, or enter `label:` to find unlabelled transfers.
+For the sample above:
+
+```sh
+state="$PWD/lab/state"
+id=1389a6d2d963c274884afe7a0544f71a68da8ed9
+build/typebt labels "$id" --state "$state" --set "Research, North Sea"
+build/typebt labels "$id" --state "$state" --viewer
+build/typebt labels "$id" --state "$state" --clear
+```
+
+The first change [upgrades the session manifest](docs/control.md#required-interface).
+Clearing all labels keeps that version. See [limits and concurrent edits](docs/control.md#transfer-labels).
+
 ### Inspect recent activity
 
 Select a transfer and open **Activity** to see the last minute of connections, interest, upload requests and throughput. Drag across the chart or use the arrow keys to inspect an interval. A peer can request data and disconnect between observations. Its requests and bytes still count, even if the chart shows zero connected peers.

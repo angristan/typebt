@@ -4,8 +4,11 @@ function credential(){
     return /^[a-f0-9]{64}$/i.test(token)?token:null;
   }catch{return null}
 }
+function staleTransfer(id){
+  return staleLabels.has(id)||stalePriorities.has(id);
+}
 function transferControl(t){
-  $('#act').disabled=!online||pending||readOnly!==false||!t||(t.paused&&stalePriorities.has(t.id));
+  $('#act').disabled=!online||pending||readOnly!==false||!t||staleTransfer(t.id);
 }
 function controls(){
   pauseOption();
@@ -14,7 +17,9 @@ function controls(){
   $('#viewer').hidden=readOnly!==true;
   for(const button of $$('#add,[data-write]'))button.disabled=!online||pending||readOnly!==false;
   $('#speed')?.refresh?.();
-  if($('#recheck')&&stalePriorities.has(selected))$('#recheck').disabled=true;
+  $('#label-editor')?.refresh?.();
+  $('#edit-labels')?.setAttribute('aria-disabled',String(!canLabel(selectedItem())));
+  if(staleTransfer(selected))for(const button of $$('#recheck,#remove,#confirm'))button.disabled=true;
 }
 function connection(text,snapshot){
   const bar=$('#connection');
@@ -48,6 +53,9 @@ async function request(path,method,signal,body){
     cache:'no-store',redirect:'error',referrerPolicy:'same-origin'
   });
   if(response.status===401)throw new ApiError('Token rejected.',response.status);
+  // A conflict invalidates the captured version even without a JSON error body.
+  if(response.status===409&&path.endsWith('/labels'))throw new ApiError('Labels changed.',409);
+  if(response.ok&&method==='POST'&&response.status!==200)throw Error('Missing acknowledgement');
   const result=await response.json();
   if(!response.ok||result?.ok===false){
     const message=typeof result?.error==='string'&&result.error?
@@ -70,6 +78,7 @@ function reconnect(message=''){
   resetActivity();
   daemonHistory=false;
   stalePriorities.clear();
+  staleLabels.clear();transferLabels=false;
   readOnly=null;pausedImport=false;limits=null;awaitingLimits=null;
   if(dialog.open)dialog.close();
   stopReading();
@@ -107,7 +116,7 @@ async function poll(){
     if(!online)cursor=null;
     connection(online?'':`Snapshot unchanged since ${stamp()}. Retrying…`,result);
     const current=data.find(t=>t.id===selected);
-    if(expanded&&selected&&(!current||!onFilter(current,filter))){
+    if(expanded&&selected&&(!current||!onFilter(current,filter)||!searchMatch()(current))){
       restoreFocus=$('#inspector').contains(document.activeElement);
       expanded=false;
       view=0;
@@ -127,10 +136,10 @@ async function poll(){
 // Serialize writes and discard in-flight reads. Never replay a mutation on timeout.
 async function mutate(action,t,body,cancel){
   if(pending||!online||readOnly!==false)return;
-  if(t&&action!=='priority'){
+  if(t&&action!=='priority'&&action!=='labels'){
     const current=data.find(row=>row.id===t.id);
-    if(!current||stalePriorities.has(t.id)||t.action_version!==current.action_version||!sameFileContext(t,current)){
-      const message='Files changed. Review the current selection before continuing.';
+    if(!current||staleTransfer(t.id)||t.action_version!==current.action_version||!sameFileContext(t,current)){
+      const message='Transfer changed. Review it before continuing.';
       if(dialog.open)dialog.querySelector('[role=alert]').textContent=message;
       else announce(message);
       return;
@@ -156,6 +165,12 @@ async function mutate(action,t,body,cancel){
     await request(path,'POST',signal,body);
     if(owner!==session)return;
     if(form?.isConnected)dialog.close();
+    if(action==='labels'){
+      // The write can be acknowledged before the new snapshot is published.
+      staleLabels.set(t.id,body.version);
+      announce(`Labels ${body.labels.length?'saved':'cleared'} · ${t.title}`);
+      return;
+    }
     if(action==='limits'){
       awaitingLimits=body.version;
       cursor=null;
@@ -176,6 +191,13 @@ async function mutate(action,t,body,cancel){
   }catch(error){
     if(owner!==session||expired(error))return;
     cursor=null;
+    if(action==='labels'&&error.status===409){
+      staleLabels.set(t.id,body.version);
+      const message='Labels not saved. Review the latest transfer before editing again.';
+      if(form?.isConnected)form.textContent=message;
+      else announce(message);
+      return;
+    }
     const conflict=action==='priority'&&error.status===409;
     // A temporary loss of editability can return 409 without a version bump.
     // Replace the page identity to reject late replies, keeping rows for focus
@@ -211,7 +233,7 @@ function resetFiles(){
 }
 function canPrioritize(t=selectedItem()){
   return online&&!pending&&readOnly===false&&view===3&&t?.priority_version&&
-    filePage?.ready&&filePage.id===t.id&&sameFileContext(filePage,t)&&!stalePriorities.has(t.id);
+    filePage?.ready&&filePage.id===t.id&&sameFileContext(filePage,t)&&!staleTransfer(t.id);
 }
 function priorityControls(){
   const allowed=canPrioritize();
@@ -264,7 +286,7 @@ async function fetchFiles(page){
       AbortSignal.any([controller.signal,AbortSignal.timeout(5000)]));
     if(page!==filePage)return;
     if(!sameFileContext(reply,page)){
-      page.error='File selection or priorities changed. Waiting for an updated snapshot.';
+      page.error='Transfer changed. Waiting for an updated snapshot.';
     }else{
       if(reply.offset!==offset||reply.file_count!==file_count||
         !validFiles(reply.files,page)||reply.files.length!==Math.min(128,file_count-offset))

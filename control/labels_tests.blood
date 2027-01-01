@@ -1,0 +1,30 @@
+namespace control
+
+test "label validation bounds UTF-8 bytes and preserves exact spelling" {
+    let full = "éééééééééééééééééééééééé"
+    assert full.len() == 48
+    assert valid_labels([])
+    assert valid_labels(["a", "A", "A B", "é", "é", "資料", full.clone(), "𝄞"])
+    assert !valid_labels(["${full}a"])
+    assert !valid_labels(["x", "X", "x"])
+    assert !valid_labels(["1", "2", "3", "4", "5", "6", "7", "8", "9"])
+    for bad in ["", " ", "x,y", "\t", "a\nb", "\x1b[0m", " x", "x "] {
+        assert !valid_labels([bad.clone()])
+    }
+    for encoded in [r#""a\u0085b""#, r#""a\u007f""#, r#""\u009f""#, r#""a\u061cb""#,
+        r#""a\u200fb""#, r#""x\u2028b""#, r#""\u202ez""#, r#""x\u2066""#, r#""a\u2069b""#,
+        r#""\ufefftag""#, r#""\u00a0e""#, r#""x\u2007""#, r#""x\u3000""#] {
+        assert !valid_labels([std.json.decode<str>(encoded)?])
+    }
+}
+
+test "a label change requires one list and one version" {
+    let suffix = r#""version":"0123456789abcdef"}"#
+    let ok = "{\"labels\":[],$suffix"
+    assert std.json.decode<LabelChange>(ok)?.labels.is_empty()
+    for invalid in ["{$suffix", "{\"labels\":[]}", "{\"labels\":null,$suffix", "$ok{}",
+        "{\"labels\":[],\"labels\":[],$suffix", "{\"labels\":[],\"label\\u0073\":[],$suffix",
+        "{\"labels\":[],\"id\":\"x\",$suffix", "{\"labels\":[],\"version\":\"x\",$suffix"] {
+        assert (try std.json.decode<LabelChange>(invalid)).is_err()
+    }
+}

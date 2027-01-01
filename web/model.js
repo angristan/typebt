@@ -39,9 +39,44 @@ function bytes(v){
   return `${v.toFixed(!i||v>=100?0:1)} ${units[i]}`;
 }
 const rate=v=>bytes(v)+'/s';
+const utf8=new TextEncoder();
+// Reuse a bounded buffer when validating up to 80,000 labels in a full snapshot.
+const labelBytes=new Uint8Array(48);
+function labelError(labels){
+  if(!Array.isArray(labels)||labels.length>8)return 'Use up to 8 labels.';
+  for(const name of labels){
+    if(typeof name!=='string'||!name||name.length>48||utf8.encodeInto(name,labelBytes).read!==name.length)
+      return 'Each label must be 1–48 UTF-8 bytes.';
+    if(/^\p{White_Space}|\p{White_Space}$/u.test(name))return 'Remove spaces at the start or end of a label.';
+    if(/[,\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff\ufeff]/u.test(name))
+      return 'Labels cannot contain commas, control characters or direction marks.';
+  }
+  return new Set(labels).size===labels.length?'':'Remove duplicate labels.';
+}
+// Snapshot rows replace their label arrays atomically. Fold only on a plain
+// search and let obsolete arrays (and their search text) go with the row.
+const foldedLabels=new WeakMap();
+function labelContains(labels,q){
+  if(!labels?.length)return false;
+  let folded=foldedLabels.get(labels);
+  if(!folded){
+    folded=labels.map(name=>name.toLocaleLowerCase());
+    foldedLabels.set(labels,folded);
+  }
+  return folded.some(name=>name.includes(q));
+}
+function searchMatch(){
+  const query=$('#q').value.trim();
+  if(transferLabels&&query.startsWith('label:')){
+    const name=query.slice(6).trim();
+    return t=>name?t.labels.includes(name):!t.labels.length;
+  }
+  const q=query.toLocaleLowerCase();
+  return t=>!q||t.title.toLocaleLowerCase().includes(q)||labelContains(t.labels,q);
+}
 function visible(){
-  const q=$('#q').value.trim().toLocaleLowerCase();
-  const result=data.filter(t=>onFilter(t,filter) && (!q||t.title.toLocaleLowerCase().includes(q)));
+  const matches=searchMatch();
+  const result=data.filter(t=>onFilter(t,filter)&&matches(t));
   if(!sortKey)return result;
   const get=t=>sortKey==='state'?statusInfo(t)[0]:sortKey==='size'?selectedBytes(t):t[sortKey];
   return result.sort((a,b)=>{
@@ -147,8 +182,9 @@ function transfer(t){
 // All rows share observation times. Store only changes per transfer, including
 // its first observation so newly added rows never inherit earlier coverage.
 const timeline=[],traces=new Map();
-// A successful edit can precede publication of the new priority version.
-const stalePriorities=new Map();
+// A successful edit can precede publication of the new action or priority version.
+const stalePriorities=new Map(),staleLabels=new Map();
+let transferLabels=false;
 let limits=null,awaitingLimits=null;
 let readOnly=null,pausedImport=false,daemonHistory=false,cursor=null,positions=new Map();
 const aging=new Set();
@@ -197,6 +233,9 @@ function accept(snapshot,since){
   const {base_cursor:base,cursor:next,transfer_count:total,transfers,elapsed_ms:elapsed}=snapshot;
   const delta=base!==undefined;
   const history=snapshot.activity_history===true;
+  const labels=snapshot.transfer_labels===true;
+  if((snapshot.transfer_labels!==undefined&&!labels)||(delta&&labels!==transferLabels))
+    throw Error('Invalid label capability');
   if((snapshot.activity_history!==undefined&&typeof snapshot.activity_history!=='boolean')||
     (delta&&history!==daemonHistory))throw Error('Invalid history capability');
   if(typeof snapshot.read_only!=='boolean'||(snapshot.paused_import!==undefined&&typeof snapshot.paused_import!=='boolean'))
@@ -224,8 +263,9 @@ function accept(snapshot,since){
   const rows=transfers.map(transfer);
   const indices=new Map();
   for(const t of rows){
-    if((history||next!==undefined)&&!t.action_version)throw Error('Missing action version');
-    if((history||next!==undefined)&&!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(t.id))throw Error('Invalid transfer ID');
+    if(labels?labelError(t.labels):t.labels!==undefined)throw Error('Invalid labels');
+    if((labels||history||next!==undefined)&&!t.action_version)throw Error('Missing action version');
+    if((labels||history||next!==undefined)&&!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(t.id))throw Error('Invalid transfer ID');
     if(indices.has(t.id)||(delta&&!positions.has(t.id)))throw Error('Invalid transfer identity');
     indices.set(t.id,indices.size);
   }
@@ -248,6 +288,9 @@ function accept(snapshot,since){
     if(data[positions.get(id)]?.priority_version!==version)stalePriorities.delete(id);
   if(snapshot.sequence<sequence||snapshot.observed_ms<observed||history!==daemonHistory)resetHistory();
   if(snapshot.sequence<=sequence||snapshot.read_only!==readOnly||history!==daemonHistory)resetActivity();
+  transferLabels=labels;
+  for(const [id,version] of staleLabels)
+    if(!labels||data[positions.get(id)]?.action_version!==version)staleLabels.delete(id);
   daemonHistory=history;
   limits=caps??null;
   if(limits?.version!==awaitingLimits)awaitingLimits=null;

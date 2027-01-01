@@ -128,11 +128,15 @@ priv fn route(mut s: Server, mut lib: Library, mut e: session.Engine,
             }
             let cursor = new_version() catch { std.sys.IoError {} => return problem(503, "Cannot issue a snapshot cursor.") }
             let observed = std.num.max(0, std.sys.Clock.wall().ns / 1_000_000).to_u64()
-            return snapshot(mut s.history, e, request.access, since, move cursor, observed, std.sys.Clock.now(), lib.limit_version)
+            return snapshot(mut s.history, e, request.access, since, move cursor, observed, std.sys.Clock.now(), lib)
         }
     }
     let parts = path.split("/")
     if parts.len() == 5 && parts[1] == "v1" && parts[2] == "transfers" && control.transfer_id(parts[3]) {
+        if parts[4] == "labels" {
+            if request.post { return change_labels(mut lib, mut e, parts[3], body) }
+            return label_page(lib, e, parts[3])
+        }
         if request.post {
             if parts[4] == "priority" {
                 let change = std.json.decode_bytes<control.PriorityChange>(body) catch {

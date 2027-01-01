@@ -14,7 +14,9 @@ peer's UID before sending the bearer from `token` or `viewer-token` (0600).
 Viewer mode and `read_only` snapshots each disable writes.
 The window [requests changes](../docs/control.md#refresh-a-library) once a
 second when the daemon supports incremental snapshots. A failed refresh
-keeps the previous data visible offline and triggers a full read.
+keeps the previous data visible offline and triggers a full read. A change
+of token discards the old session, including drafts and queued actions.
+Check the result of any outstanding write before trying it again.
 
 For a TCP-only daemon, pass `http://127.0.0.1:PORT /absolute/path/to/token`
 instead. Use this only with a trusted listener: TCP cannot verify the peer's
@@ -25,6 +27,17 @@ Select a column heading to sort, then select it again to reverse the order.
 Use the sidebar to switch themes for this session. The inspector
 shows the daemon's reason, peer and tracker details, and files in pages of
 128.
+
+Open **Labels…** in the inspector to view or edit [transfer labels](../docs/control.md#transfer-labels).
+Separate up to eight labels with commas. Press **Ctrl/Cmd+Enter** to save,
+or **Escape** to discard the draft. Save an empty list to clear the labels.
+The editor stays with the original transfer even if it leaves the current
+filter. If another edit wins, review the draft before **Reload labels**
+discards it. Close the editor to switch transfers.
+
+Search for part of a name or label, type `label:North Sea` for an exact
+case-sensitive label, or `label:` for unlabelled transfers. With an older
+daemon the search covers names only.
 
 **Activity** reads [the last minute](../docs/control.md#inspect-transfer-history)
 from the daemon, including time before you selected the transfer. Drag
@@ -144,8 +157,9 @@ execution has been verified.
 `desktop/tests/live.py` uses Python's standard library. The helper runs it with
 `--native-actions`, which compiles `tests/commands.blood` alongside a
 temporary copy of the desktop sources. That test drives the desktop reducer
-and transport through a speed limit change when supported. It checks the
-incremental update, a viewer read and rejection of viewer and stale writes.
+and transport through speed limit and label changes when supported.
+It checks incremental updates, viewer reads, rejection of viewer and
+stale writes, and credential changes between reading and submitting labels.
 The harness restores unlimited rates before the upload review. It also tests
 add, pause, resume, recheck, remove and rejection of a symlinked state
 directory. A second disposable daemon
@@ -176,6 +190,8 @@ and removes the fixture directory on exit.
 With `--review`, these 2640×1680 PNGs remain under `desktop/.tools/review/`:
 
 - `activity.png`: operator controls and a live upload.
+- `labels.png`: a viewer filtering a scripted library by exact label.
+- `compact-labels.png` and `label-conflict.png` (1920×1280): an operator draft and a concurrent edit.
 - `history.png` (2640×1680) and `compact-activity.png` (1920×1280): scripted viewer history.
 - `dark.png`: dark theme sorted by upload speed.
 - `files.png`: read-only file inspector after fetching offset 0.

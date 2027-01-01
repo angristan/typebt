@@ -11,7 +11,7 @@ priv fn save_limits(mut lib: Library, limits: session.Limits) needs { std.sys.Fs
     fails { std.sys.IoError } {
     let before = lib.manifest.limits
     let version = lib.manifest.version
-    lib.manifest.version = if lib.manifest.interface.is_empty() { 5 } else { 6 }
+    if version < 5 { lib.manifest.version = if lib.manifest.interface.is_empty() { 5 } else { 6 } }
     lib.manifest.limits = .Some(limits)
     save(mut lib) catch {
         err => {

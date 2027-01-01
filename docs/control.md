@@ -36,8 +36,8 @@ commands load credentials from files.
 
 Use one HTTP/1.1 request per connection. Send request bodies as UTF-8
 JSON with `Content-Type: application/json` and `Content-Length` in bytes.
-Imports, priority edits and speed limit changes require a body. Pause, resume, recheck and
-remove accept an optional version.
+Imports and changes to priorities, labels or speed limits require a body.
+Pause, resume, recheck and remove accept an optional version.
 The server closes each connection. Chunked requests,
 upgrades and compressed bodies are unsupported.
 
@@ -49,10 +49,12 @@ upgrades and compressed bodies are unsupported.
 | `POST /v1/limits` | `{"ok":true}` after accepting both limits together |
 | `GET /v1/transfers/ID/files?offset=N` | Up to 128 files starting at zero-based index N |
 | `GET /v1/transfers/ID/history` | Up to 60 observations of demand, payload and queues, oldest first |
+| `GET /v1/transfers/ID/labels` | The transfer ID, ordered labels and current transfer version |
 | `GET /metrics` | Prometheus text when `--metrics` is enabled |
 | `POST /v1/transfers` | `{"ok":true}` after saving and admitting the transfer |
 | `POST /v1/transfers/paused` | Imports a download in the paused state |
 | `POST /v1/transfers/ID/priority` | Saves a file's inclusion or request priority |
+| `POST /v1/transfers/ID/labels` | Replaces the transfer's labels at the supplied version |
 | `POST /v1/transfers/ID/pause` | Stops transfer activity and records the paused state |
 | `POST /v1/transfers/ID/resume` | Resumes through a check of local data |
 | `POST /v1/transfers/ID/recheck` | Discards current piece trust and schedules verification |
@@ -183,8 +185,9 @@ second file on the page at offset 128 has index 129:
 {"index":129,"priority":"skip","version":"e37bc647fe09a243"}
 ```
 
-The daemon saves the policy before acknowledging a change. A change,
-first lock, restart or reimport gives the download a fresh version. Repeating
+The daemon saves the policy before acknowledging a change. A change to
+file choices or labels, first lock, restart or reimport gives the download
+a fresh version. Repeating
 the current choice with the current version succeeds without a write.
 A stale edit returns 409. Refresh the snapshot and page before deciding
 whether to try again. A 409 can also mean editing is unavailable or the
@@ -195,8 +198,9 @@ When the version is absent, show the files without edit controls.
 Every row also carries `action_version`. It equals `priority_version` when
 that field is present and remains available for seeds and locked subsets.
 For pause, resume, recheck or remove, send the value you reviewed, for
-example `{"version":"e37bc647fe09a243"}`. This checks the admission and
-file choices, not the current rates or pause state. A stale version returns
+example `{"version":"e37bc647fe09a243"}`. This checks the admission,
+file choices and labels. Rates and pause state can change independently.
+A stale version returns
 409 before the daemon locks selection or starts work. The web and desktop
 clients send this condition when supported. An empty body applies to the
 current transfer unconditionally.
@@ -250,6 +254,54 @@ the verified pieces. Peers see their actual bitfield. Tracker `left`
 counts all missing torrent bytes. Reaching 100% of a selection only
 qualifies for `completed` if every torrent piece was verified. Removal
 preserves the published files and private directory.
+
+### Transfer labels
+
+Viewers and operators can read `GET /v1/transfers/ID/labels`:
+
+```json
+{"id":"1389a6d2d963c274884afe7a0544f71a68da8ed9","labels":["Research","North Sea"],"version":"e37bc647fe09a243"}
+```
+
+`version` is the row's `action_version`. To replace the entire list, send
+the version you reviewed and the desired labels as an operator to
+`POST /v1/transfers/ID/labels`:
+
+```json
+{"version":"e37bc647fe09a243","labels":["Research","Été"]}
+```
+
+Use `[]` to clear the list. Both fields are required. Duplicate or
+unknown fields fail the request. The daemon accepts up to eight distinct,
+case-sensitive strings of 1–48 UTF-8 bytes each. It preserves order,
+spelling, case and interior spaces. Commas and surrounding Unicode
+whitespace are invalid. The following code points are forbidden anywhere:
+U+0000–001F, U+007F–009F, U+061C, U+200E–200F, U+2028–202E,
+U+2066–2069 and U+FEFF.
+
+The daemon checks the version before comparing lists. A stale request
+returns 409 even when the requested labels already match. With the
+current version an unchanged list succeeds without writing or upgrading
+the manifest. An effective change, including a reorder, saves the
+manifest and rotates `action_version` and any `priority_version` before
+returning HTTP 200 with `{"ok":true}`. Refresh the row and any open file
+page before further edits. Labels survive verification, publication and
+restart. Removing the transfer drops its labels. They never enter peer
+messages, tracker requests or Prometheus metrics.
+
+`typebt labels ID --state DIR [--viewer] [--json]` reads a list.
+Use `--set "Research, North Sea"` or `--clear` to write. The CLI reads
+the current version first unless you pass `--version HEX`. For a first
+label beginning with two hyphens, use `--set="--archive, Work"`.
+The CLI and both editors accept ordinary spaces around interior commas
+and up to 398 UTF-8 bytes in the comma-separated input. Leave the editor
+empty to clear all labels.
+
+Graphical search includes label substrings. The lowercase prefix
+`label:` selects an exact case-sensitive label (`label:North Sea`).
+With no name, it selects transfers with an empty list. Older daemons
+omit the capability and labels; clients hide the editor and search
+transfer names literally, including the prefix.
 
 ### Session speed limits
 
@@ -362,15 +414,20 @@ separate state directory for an unpinned experiment.
 | Original file order or priority changes only | 1 | 2 |
 | Supports file selection | 3 | 4 |
 | Supports file selection and requires saved speed limits | 5 | 6 |
+| Also supports transfer labels | 7 | 8 |
 
 The first import that allows selection upgrades 1 to 3 or 2 to 4.
-The first speed limit change upgrades an unpinned session to 5 or a
-pinned session to 6. Adding a pin upgrades 1 to 2, 3 to 4 or 5 to 6.
-A missing or unrecognized interface in 2, 4 or 6 stops startup. Versions
-5 and 6 require both saved rates, including when both are zero. Older
-versions default to unlimited. Older binaries reject unsupported versions.
-Legacy paused transfers remain locked. The daemon keeps the upgraded
-version after removal or clearing limits. Published subsets use the internal
+The first speed limit change upgrades versions 1–4 to 5 or 6.
+The first effective label edit upgrades versions 1–6 to 7 or 8 and
+saves both current rates. Adding a pin upgrades an odd version to the
+next even version. A missing or unrecognized interface in an even
+version stops startup. Versions 5–8 require both saved rates, including
+when both are zero. Versions 1–4 default to unlimited. Versions 1–6
+reject nonempty labels. An omitted label list means no labels.
+
+**Older binaries reject unsupported versions.** Clearing labels, removing
+transfers or returning both rates to zero keeps the upgraded version.
+Legacy paused transfers remain locked. Published subsets use the internal
 manifest mode `selected`; only `seed` and `download` are valid imports.
 
 The session snapshot includes `"interface":"lo"` and
@@ -420,8 +477,10 @@ and desktop clients poll once a second while connected. The CLI asks for
 a full list each time you run `status`.
 
 A snapshot contains `sequence`, `observed_ms` (Unix milliseconds),
-`read_only`, `paused_import`, `activity_history`, `limits`, `transfers`,
-`transfer_count` and `cursor`.
+`read_only`, `paused_import`, `activity_history`, `transfer_labels`,
+`limits`, `transfers`, `transfer_count` and `cursor`. With
+`transfer_labels: true`, every returned row includes `labels`, even when
+empty. The capability is the same in a delta and its base snapshot.
 The sequence advances across all clients and resets on restart. Gaps are
 normal. `transfer_count` is the size of the whole library, up to 10,000.
 The cursor is an opaque string of 16 lowercase hex digits. Older daemons

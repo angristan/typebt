@@ -56,7 +56,7 @@ priv struct LastRow {
 // Compare exact values, without relying on a checksum or serializing the
 // library to find changes. The membership revision covers identity, order,
 // metainfo, source settings and the inline file threshold. The action
-// version covers the file plan. Only idle event ages advance implicitly.
+// version covers the file plan and labels. Only idle event ages advance implicitly.
 @derive(Eq)
 priv struct QuietRow {
     state: session.State
