@@ -6,6 +6,7 @@ pub fn Engine.suspend(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Po
     if index >= e.jobs.len() { return }
     work_cancel(mut e.work, index)
     tracker_cancel(mut e.trackers, index)
+    if !e.links.is_empty() { trim_links(mut e.links, 0, e.jobs[index].generation) }
     drop_job_peers(mut e, index)
     cancel_web(mut e, index)
     dht_stop(mut e.discovery, mut e.jobs[index].dht, index)

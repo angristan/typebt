@@ -44,6 +44,7 @@ priv extern service OpenSsl {
     fn buffer(method: BioMethod) -> Option<Bio> = "BIO_new";
     fn free_buffer(bio: Bio) -> i32 = "BIO_free";
     fn pending(bio: Bio) -> std.ffi.CSize = "BIO_ctrl_pending";
+    fn has_pending(ssl: Ssl) -> i32 = "SSL_has_pending";
     fn put(bio: Bio, bytes: [u8], mut n: std.ffi.CSize) -> i32 = "BIO_write_ex";
     fn take(bio: Bio, mut bytes: [u8], mut n: std.ffi.CSize) -> i32 = "BIO_read_ex";
     fn clear() = "ERR_clear_error";
@@ -129,8 +130,8 @@ pub fn Client.open(mut c: Client, ip: std.sys.IpAddr) -> Stream needs { Tls } fa
     Stream { session: .Some(new_session(ctx, ip)?) }
 }
 
-/// Closing must be local even on an interface hold. These single-request
-/// connections are never reused; SSL_shutdown could emit more traffic.
+/// Closing must be local even on an interface hold. SSL_shutdown could
+/// emit more traffic after the network policy changed.
 pub fn Stream.close(move s: Stream) needs { Tls } {
     let Stream { session, .. } = move s
     if move session is .Some(p) { OpenSsl.free(p.ssl) }

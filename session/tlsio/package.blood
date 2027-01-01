@@ -9,7 +9,7 @@ Package {
             "SSL_new", "SSL_free", "SSL_get0_param", "X509_VERIFY_PARAM_set1_ip_asc",
             "SSL_get0_peer_certificate", "SSL_get_verify_result", "SSL_set_bio",
             "BIO_s_mem", "BIO_new", "BIO_free", "BIO_ctrl_pending", "BIO_write_ex", "BIO_read_ex",
-            "ERR_clear_error", "SSL_connect", "SSL_get_error", "SSL_read_ex", "SSL_write_ex"
+            "ERR_clear_error", "SSL_connect", "SSL_get_error", "SSL_has_pending", "SSL_read_ex", "SSL_write_ex"
         ]
     }
 }

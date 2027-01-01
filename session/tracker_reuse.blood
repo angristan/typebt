@@ -1,0 +1,109 @@
+namespace session
+
+// Bound the number of transfers a tracker can correlate per connection
+// and the interval in which the first verified handshake may be reused.
+priv const KEEP_REQUESTS: u64 = 32
+
+@derive(Copy)
+priv struct KeepAlive { until: u64, requests: u64 }
+
+// An unregistered connection between scheduling turns. Drop all of the
+// previous job's announce, tracker ID, parser and response storage.
+priv linear struct TrackerLink {
+    fd: std.os.Fd
+    tls: tlsio.Stream
+    url: str
+    generation: u64
+    keep: KeepAlive
+}
+
+/// Disabled by default: a shared connection links different public seeds
+/// to the same daemon. Never share private tracker authorization.
+pub fn Engine.reuse_https_trackers(mut e: Engine, enable: bool) { e.trackers.reuse_https = enable }
+
+priv fn shareable(j: Job, event: torrent.Event) -> bool {
+    !j.meta.private_torrent && j.state == .Seeding && (event == .Started || event == .Regular)
+}
+
+priv fn close_link(move link: TrackerLink) needs { std.sys.Net, tlsio.Tls } {
+    let TrackerLink { fd, tls, .. } = move link
+    tls.close()
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn discard_links(mut links: Vec<TrackerLink>) needs { std.sys.Net, tlsio.Tls } {
+    while !links.is_empty() {
+        let link = links.pop_linear() catch { std.NotFound {} => return }
+        close_link(move link)
+    }
+}
+
+priv fn trim_links(mut links: Vec<TrackerLink>, now: u64, generation: u64 = 0)
+    needs { std.sys.Net, tlsio.Tls } {
+    let i = links.len()
+    while i > 0 {
+        i -= 1
+        if links[i].keep.until > now && links[i].generation != generation { continue }
+        let link = links.swap_remove(i) catch { std.NotFound {} => continue }
+        close_link(move link)
+    }
+}
+
+priv fn park_tracker(mut e: Engine, move x: Exchange, owner: Option<u64>, now: u64)
+    needs { std.sys.Net, tlsio.Tls } {
+    if owner is .Some(i) && x.keep is .Some(keep) && e.trackers.reuse_https && !e.shutting_down &&
+        now < keep.until && keep.requests < KEEP_REQUESTS && x.framing is .Length { keep: true, .. } &&
+        shareable(e.jobs[i], x.announce.event) && e.jobs[i].last_tracker is .Some(slot) {
+        // BEP 12 may have promoted a backup to an earlier slot.
+        let url = tracker_at(e.jobs[i].meta, slot) catch {
+            std.sys.IoError { .. } => { close_exchange(move x); return }
+        }
+        let Exchange { fd, tls, generation, .. } = move x
+        e.links.push_linear(TrackerLink { fd: move fd, tls: move tls, generation, url: url.to_owned(), keep })
+    } else { close_exchange(move x) }
+}
+
+// Called only from the ordinary tracker scheduler, after pending control
+// actions. Never search ahead in the queue or consume a stop's slot.
+priv fn claim_link(mut links: Vec<TrackerLink>, url: str, generation: u64, now: u64) -> Option<TrackerLink> {
+    let i = links.len()
+    while i > 0 {
+        i -= 1
+        if links[i].generation == generation || links[i].keep.until <= now || links[i].url != url { continue }
+        let link = links.swap_remove(i) catch { std.NotFound {} => return .None }
+        return .Some(move link)
+    }
+    .None
+}
+
+priv fn resume_tracker(move link: TrackerLink, policy: swarmnet.Policy, mut poll: std.sys.Poller,
+    mut dropped: u64, tracker: Tracker,
+    announce: torrent.Announce, id: [u8], generation: u64, slot: u64, token: u64, now: u64)
+    -> Option<Exchange> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, swarmnet.Device, tlsio.Tls }
+    fails { swarmnet.BindingError } {
+    errdefer close_link(move link)
+    let keep = KeepAlive { until: link.keep.until, requests: link.keep.requests + 1 }
+    let tx = tracker_request(tracker, announce, id, keep.requests < KEEP_REQUESTS) catch {
+        std.sys.IoError { .. } => { close_link(move link); return .None }
+    }
+    policy.confirm(link.fd) catch { err => fail swarmnet.BindingError { cause: move err } }
+    // Secure a poll slot before the first byte can reach this tracker.
+    // A readable response and a pending short write are both possible.
+    std.sys.Poll.register_fd(mut poll, link.fd.borrow(), std.sys.Token { raw: token }, interests(true)) catch {
+        std.sys.IoError { .. } => { close_link(move link); return .None }
+    }
+    // A successful call commits at least one request byte, even on a
+    // short write. No fallback is allowed after that point.
+    link.tls.send_next(link.fd, tx, keep.until) catch {
+        std.sys.IoError { .. } => {
+            if (try std.sys.Poll.deregister_fd(mut poll, link.fd.borrow())).is_err() { dropped += 1 }
+            close_link(move link)
+            return .None
+        }
+    }
+    let TrackerLink { fd, tls, .. } = move link
+    .Some(Exchange {
+        fd: move fd, tls: move tls, keep: .Some(keep), phase: .Sending, generation, slot, token,
+        deadline: now + TRACKER_TIMEOUT, address: tracker.address, announce: announce.clone(), tx: move tx
+    })
+}

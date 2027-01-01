@@ -1,6 +1,6 @@
 namespace typebtd
 
-priv const USAGE: str = "Usage: typebtd --state DIR --allow-root DIR [--http IP:PORT] [--listen IP:PORT] [--interface lo] [--web INDEX.HTML] [--metrics] [--utp] [--trust-stat]\n"
+priv const USAGE: str = "Usage: typebtd --state DIR --allow-root DIR [--http IP:PORT] [--listen IP:PORT] [--interface lo] [--web INDEX.HTML] [--metrics] [--utp] [--trust-stat] [--reuse-https-trackers]\n"
 
 priv struct Config {
     state: str = ""
@@ -9,6 +9,7 @@ priv struct Config {
     listen: std.sys.SocketAddr = std.sys.SocketAddr.localhost(0)
     web: str = ""
     metrics: bool = false
+    reuse_https_trackers: bool = false
     trust: storage.Trust = .Rehash
     protocol: session.PeerProtocol = .Tcp
     policy: swarmnet.Policy = swarmnet.Policy.local()
@@ -33,6 +34,11 @@ priv fn arguments(args: [str]) -> Config needs { std.sys.Net, swarmnet.Device } 
         }
         if args[i] == "--metrics" {
             config.metrics = true
+            i += 1
+            continue
+        }
+        if args[i] == "--reuse-https-trackers" {
+            config.reuse_https_trackers = true
             i += 1
             continue
         }
@@ -73,6 +79,7 @@ priv fn run(config: Config)
         signals.close() catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("typebtd: signal cleanup failed") }
     }
     let engine = session.Engine.listen(config.listen, config.protocol, policy, .Retry)?
+    engine.reuse_https_trackers(config.reuse_https_trackers)
     defer {
         engine.close() catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("typebtd: poll cleanup failed") }
     }

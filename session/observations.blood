@@ -418,6 +418,7 @@ pub fn Engine.metrics(e: Engine, now: u64) -> std.bytes.Bytes {
     metric(mut out, "pex_sent_total", "counter", "Peer exchange updates started on a local transport.", totals.pex_sent)
     metric(mut out, "pex_dials_total", "counter", "Connection attempts using peer exchange contacts.", totals.pex_dials)
     metric(mut out, "tracker_timeouts_total", "counter", "Tracker exchanges exceeding their deadline.", e.tracker_timeouts)
+    metric(mut out, "tracker_https_reused_total", "counter", "Announces assigned a previously verified HTTPS connection.", e.trackers.reused)
     metric(mut out, "tracker_success_total", "counter", "Successful tracker exchanges.", totals.announces)
     metric(mut out, "tracker_failures_total", "counter", "Failed or blocked tracker exchanges.", totals.tracker_errors)
     out

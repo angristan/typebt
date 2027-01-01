@@ -1,0 +1,98 @@
+namespace session
+
+priv fn test_seed(url: str, i: u64) -> Job needs { std.sys.Random, std.sys.Clock }
+    fails { std.sys.IoError, torrent.Error } {
+    let name = "seed-$i"
+    let info = "d6:lengthi1e4:name${name.len()}:${name}12:piece lengthi1e6:pieces20:00112233445566778899e"
+    let meta = torrent.inspect("d8:announce${url.len()}:${url}4:info${info}e")?
+    let job = Job.new(move meta, "/", .Seed, .None)?
+    job.tracking = true
+    job.state = .Seeding
+    job.verified_pieces = 1
+    job.verified_bytes = 1
+    move job
+}
+
+// Use real client sockets and simulate the parser's completed replies.
+// The TLS streams are deliberately unhandshaken, so any use of them must
+// fall back to a fresh socket before the first application byte.
+priv fn simulate_reply(mut e: Engine, now: u64, index: u64 = 0)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device, tlsio.Tls } fails { swarmnet.BindingError } {
+    e.exchanges[index].framing = .Length { size: 24, keep: true }
+    tracker_result(mut e, index, .Some(torrent.TrackerReply { interval: 60, peers: [] }), now)?
+}
+
+test "completed HTTPS replies leave the next stop and scheduling turn intact" {
+    provide { std.sys.Host, NoDevice, tlsio.Tls } {
+        let addr = std.sys.SocketAddr.localhost(0)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "https://127.0.0.1:${std.sys.Net.local_port(listener)?}/announce"
+        let e = Engine.open(addr)?
+        defer { let _ = try e.close() }
+        e.reuse_https_trackers(true)
+        for i in 0..32 { e.add(test_seed(url, i)?)? }
+        let now = std.sys.Clock.now()
+        schedule_trackers(mut e, now)?
+        schedule_trackers(mut e, now)?
+        assert e.exchanges.len() == TRACKER_LIMIT && e.trackers.ready.count_ones() == 16
+        simulate_reply(mut e, now)?
+        assert e.links.len() == 1 && e.exchanges.len() == 15
+        e.stop_tracking(0)
+        assert e.links.is_empty() && e.exchanges.len() == TRACKER_LIMIT
+        assert e.exchanges[15].announce.event == .Stopped && e.jobs[0].tracker_failure == 0
+        assert e.trackers.ready.count_ones() == 16
+        // Leave the stop in flight, finish fifteen starts in this turn.
+        for _ in 0..15 {
+            let pos = if e.exchanges[0].announce.event == .Stopped { 1 } else { 0 }
+            simulate_reply(mut e, now, pos)?
+        }
+        assert e.exchanges.len() == 1 && e.links.len() == 15
+        assert e.trackers.ready.count_ones() == 16
+        schedule_trackers(mut e, now)?
+        assert e.exchanges.len() == 9 && e.links.len() == 7
+        assert e.trackers.ready.count_ones() == 8 && e.trackers.reused == 0
+        enter_hold(mut e, now)
+        assert e.network_held() && e.exchanges.is_empty() && e.links.is_empty()
+    }
+}
+
+test "persistent tracker connections follow tier promotion and expire at the boundary" {
+    provide { std.sys.Host, NoDevice, tlsio.Tls } {
+        let addr = std.sys.SocketAddr.localhost(0)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "https://127.0.0.1:${std.sys.Net.local_port(listener)?}/announce"
+        let e = Engine.open(addr)?
+        defer { let _ = try e.close() }
+        e.reuse_https_trackers(true)
+        e.add(test_seed(url, 0)?)?
+        let now = std.sys.Clock.now()
+        e.jobs[0].meta.tiers = [["$url?backup", url.clone()]]
+        e.jobs[0].tracker_order.tried = 1
+        schedule_trackers(mut e, now)?
+        assert e.exchanges[0].slot == 1
+        simulate_reply(mut e, now)?
+        assert e.jobs[0].last_tracker == .Some(0) && e.links.len() == 1
+        assert e.links[0].url == url && e.jobs[0].meta.tiers[0][0] == url
+        trim_links(mut e.links, now + SECOND - 1)
+        assert e.links.len() == 1
+        trim_links(mut e.links, now + SECOND)
+        assert e.links.is_empty()
+    }
+}
+
+test "public full seeds alone can share started and regular requests" {
+    provide { std.sys.Host } {
+        let job = test_seed("https://127.0.0.1:42/", 1)?
+        assert shareable(job, .Started) && shareable(job, .Regular)
+        assert !shareable(job, .Completed) && !shareable(job, .Stopped)
+        job.state = .Sharing
+        assert !shareable(job, .Regular)
+        job.state = .Downloading
+        assert !shareable(job, .Started)
+        job.state = .Seeding
+        job.meta.private_torrent = true
+        assert !shareable(job, .Started) && !shareable(job, .Regular)
+    }
+}

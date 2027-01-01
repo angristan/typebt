@@ -1,7 +1,7 @@
 namespace session
 
 @derive(Copy, Eq)
-priv enum TrackerFraming { Headers, Close, Length(u64), Chunked }
+priv enum TrackerFraming { Headers, Close, Length { size: u64, keep: bool }, Chunked }
 
 priv fn http_token_end(line: [u8], start: u64) -> u64 {
     let i = start
@@ -45,7 +45,7 @@ priv fn tracker_heads(rx: [u8], previous: u64, mut start: u64) -> TrackerFraming
             if previous == rx.len() || limit == HEAD_LIMIT + 4 { fail tracker_error() }
             return .Headers
         }
-        let framing = tracker_framing(rx[start..sep])?
+        let framing = tracker_framing(rx[start..sep], start == 0)?
         start = sep + 4
         if framing != .Headers { return framing }
         from = start
@@ -54,7 +54,7 @@ priv fn tracker_heads(rx: [u8], previous: u64, mut start: u64) -> TrackerFraming
 
 // Parse octets: reason phrases and opaque field values need not be UTF-8.
 // .Headers means an informational response still needs a final head.
-priv fn tracker_framing(head: [u8]) -> TrackerFraming fails { std.sys.IoError, torrent.TrackerRefusal } {
+priv fn tracker_framing(head: [u8], single: bool = true) -> TrackerFraming fails { std.sys.IoError, torrent.TrackerRefusal } {
     let end = std.bytes.find(head, 0, head.len(), "\r\n")
     let first = head[..end]
     let http11 = std.bytes.starts_with(first, "HTTP/1.1 ")
@@ -70,6 +70,8 @@ priv fn tracker_framing(head: [u8]) -> TrackerFraming fails { std.sys.IoError, t
     if !interim && !std.bytes.starts_with(status, "200 ") { fail tracker_error() }
     http_visible(first)?
     let framing = if interim { TrackerFraming.Headers } else { TrackerFraming.Close }
+    let connection = false
+    let keep = false
     while end < head.len() {
         let pos = end + 2
         end = std.bytes.find(head, pos, head.len(), "\r\n")
@@ -77,12 +79,20 @@ priv fn tracker_framing(head: [u8]) -> TrackerFraming fails { std.sys.IoError, t
         let colon = http_field(line)?
         if !interim && std.bytes.eq_ignore_ascii_case(line, 0, colon, "content-encoding") { fail tracker_error() }
         let transfer = std.bytes.eq_ignore_ascii_case(line, 0, colon, "transfer-encoding")
-        if !transfer && !std.bytes.eq_ignore_ascii_case(line, 0, colon, "content-length") { continue }
-        // Neither framing field is legal on a 1xx, even Content-Length: 0.
-        if framing != .Close { fail tracker_error() }
+        let policy = std.bytes.eq_ignore_ascii_case(line, 0, colon, "connection")
+        if !policy && !transfer && !std.bytes.eq_ignore_ascii_case(line, 0, colon, "content-length") { continue }
         let start = http_space(line, colon + 1)
         let stop = line.len()
         while stop > start && (line[stop - 1] == ' ' || line[stop - 1] == '\t') { stop -= 1 }
+        // More conservative than RFC 9112 §9.3: require a single explicit
+        // opt-in on a final HTTP/1.1 response with no preceding 1xx.
+        if policy {
+            keep = single && http11 && !connection && std.bytes.eq_ignore_ascii_case(line, start, stop, "keep-alive")
+            connection = true
+            continue
+        }
+        // Neither framing field is legal on a 1xx, even Content-Length: 0.
+        if framing != .Close { fail tracker_error() }
         if transfer {
             if !http11 || !std.bytes.eq_ignore_ascii_case(line, start, stop, "chunked") { fail tracker_error() }
             framing = .Chunked
@@ -90,9 +100,10 @@ priv fn tracker_framing(head: [u8]) -> TrackerFraming fails { std.sys.IoError, t
             let at = start
             let size = std.bytes.parse_u64(line[..stop], 10, mut at) catch { _ => fail tracker_error() }
             if at != stop || size > HTTP_LIMIT { fail tracker_error() }
-            framing = .Length(size)
+            framing = .Length { size, keep: false }
         }
     }
+    if framing is .Length { size, .. } { return .Length { size, keep } }
     framing
 }
 

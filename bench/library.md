@@ -29,6 +29,16 @@ for protocol in http https; do
     --idle 125 --cli build/typebt
 done
 
+# Control: persistent-capable tracker, default daemon behavior
+dogrun --no-cache --packages python3,openssl -- python3 -I -B bench/library.py \
+  build/typebtd --counts 10000 --announce --tracker-ids --https \
+  --keep-alive --idle 125 --cli build/typebt
+
+# Candidate: same tracker and workload, daemon sharing enabled
+dogrun --no-cache --packages python3,openssl -- python3 -I -B bench/library.py \
+  build/typebtd --counts 10000 --announce --tracker-ids --https \
+  --keep-alive --reuse-https-trackers --require-reuse --idle 125 --cli build/typebt
+
 # Compare unlabelled and fully labelled libraries with a durable edit
 for profile in empty max; do
   dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
@@ -105,6 +115,42 @@ in the case's private directory. Only the daemon gets the CA path via
 workers so a pending handshake cannot block other connections. It uses
 `TCP_NODELAY` to avoid delaying short replies behind TLS session tickets.
 The comparison includes this change in server concurrency.
+
+`--keep-alive` requires `--https`. All generated public torrents share
+one tracker URL. The fixture sends HTTP/1.1 with an exact `Content-Length`
+and keeps a connection open only for HTTP/1.1 requests with a single
+explicit `Connection: keep-alive`. It sends `Connection: close` otherwise,
+including on an explicit close, at 1,024 requests or during shutdown.
+The tracker allows 32 outstanding connections including the 16 workers.
+Workers accept an idle disconnect and close idle sockets after one second.
+Overload or a timeout partway through a request fails the case.
+Before measurement a separate tracker serves three generated
+announces over one CA-verified TLS connection, checking reuse twice and
+an explicit close. Its counters never enter the results.
+
+In this mode each window also reports cumulative `tls_accepted_total`,
+`completed_total` (replies sent), `reused_total` (second and subsequent
+replies on each connection) and `max_requests_per_connection` since
+launch. `idle_reused` counts those reused replies sent during that
+window. A reply can cross a sample boundary after its request arrives.
+After both windows `reuse_check` waits up to five seconds for a quiet
+scrape. The daemon must confirm every reply, the server must count
+exactly one TLS accept or reuse per reply and the two reuse counters
+must agree. The default control requires zero reuse. An older daemon
+can omit its counter in a fresh-only run.
+
+`--keep-alive` alone changes only the fixture and works with older
+daemons. Add `--reuse-https-trackers` to pass that flag to the daemon.
+It requires `--keep-alive`. Even with thousands of seeds, slow
+verification can leave no other job ready to share a connection.
+
+`--require-reuse` checks for a reused reply by the end of `before` in
+every populated active case. It does not enable sharing. At `--idle 125` or longer
+this explicit check also requires reuse during `before` itself. Short
+pilots can show startup reuse with no regular announces. Compare
+`idle_reused` with `idle_announces` before drawing conclusions about
+regular traffic. Check `confirmed_responses` and ID coverage alongside
+the server counts.
 
 The tracker checks expected unique hashes, start and regular events, compact
 mode, zero bytes left and zero traffic. It rejects early repeats beyond 0.1 s

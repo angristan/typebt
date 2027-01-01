@@ -54,6 +54,8 @@ For a public download, `--web-seed` enables the torrent's [HTTP and HTTPS mirror
 
 [HTTPS trackers](docs/compatibility.md#https-trackers) and mirrors need a certificate trusted by OpenSSL with the loopback IP in its subject alternative names. For a test CA, set `SSL_CERT_FILE` to the CA certificate in the environment of the daemon or standalone transfer. Restart that process after changing the trust store. The local browser endpoint still uses HTTP.
 
+For large libraries with a common public tracker, `typebtd --reuse-https-trackers` lets queued seeds share a verified HTTPS connection. **The tracker can link those seeds to the same daemon.** The option is off by default and excludes private torrents, downloads, stops and completions. See [connection reuse](docs/compatibility.md#sharing-https-tracker-connections).
+
 `typebt magnet - --connect IP:PORT` reads a magnet URI from standard input and writes binary metainfo to standard output. Redirect it to a fresh file and check the exit code before importing it. Tracker hints never become part of this output.
 
 ### Require the Linux loopback device

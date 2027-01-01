@@ -947,6 +947,7 @@ generation on the daemon; the client may disconnect before delivery.
 | Is the download waiting for storage? | `typebt_download_pending`, `typebt_storage_writes_pending`, `typebt_storage_uncommitted_bytes`, `typebt_storage_oldest_write_seconds`, `typebt_corrupt_pieces_total` |
 | Are DHT peers waiting for a dial? | `typebt_dht_dial_batches` counts deferred lists; `typebt_dht_lookups` counts active lookups |
 | Are discovery attempts succeeding? | `typebt_tracker_success_total`, `typebt_tracker_failures_total`, `typebt_dht_replies_total`, `typebt_dht_timeouts_total`, `typebt_pex_dials_total` |
+| Did another public seed use a verified tracker connection? | `typebt_tracker_https_reused_total` counts subsequent requests started with [connection sharing](compatibility.md#sharing-https-tracker-connections). Check successes and failures separately. |
 
 Compare `utp_payload_limit` and the peer's retransmissions in the Peers
 tab. A lower limit can reflect [loss recovery](compatibility.md#transport-recovery)

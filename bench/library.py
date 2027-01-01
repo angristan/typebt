@@ -8,6 +8,7 @@ import re
 import select
 import signal
 import socket
+import ssl
 import statistics
 import struct
 import subprocess
@@ -16,7 +17,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from decimal import Decimal
 from pathlib import Path
 from socketserver import BaseRequestHandler, TCPServer
@@ -28,6 +29,8 @@ from tls_lab import certificates
 PIECE = 16384
 SIZE = 2 * PIECE
 FILES = 128
+MAX_REQUESTS = 1024
+TRACKER_EXCHANGES = 16
 MIB = 1 << 20
 clock = time.monotonic
 
@@ -42,31 +45,65 @@ class Announcer(BaseRequestHandler):
         try:
             self.request.settimeout(1)
             with self.request.makefile("rb") as stream:
-                line = stream.readline(4096)
-                check(line.startswith(b"GET /announce?") and
-                      line.endswith((b" HTTP/1.0\r\n", b" HTTP/1.1\r\n")),
-                      "unexpected announce request")
-                remaining = 4096
-                while remaining > 0:
-                    header = stream.readline(remaining)
-                    if header == b"\r\n":
-                        break
-                    check(header, "missing headers")
-                    remaining -= len(header)
-                check(remaining > 0, "oversize headers")
-            fields = parse_query(line.split(b"?", 1)[1].split(b" ", 1)[0].decode("ascii"))
-            interval = self.server.record(fields)
-            reply = {b"interval": interval, b"peers": b""}
-            if self.server.tracker_ids and fields.get(b"event") == b"started":
-                reply[b"tracker id"] = self.server.tag(fields[b"info_hash"])
-            body = bencode(reply)
-            self.request.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+                for index in range(1, MAX_REQUESTS + 1):
+                    if index > 1:
+                        # Idle EOF or expiry is normal. Once a byte arrives,
+                        # a truncated or timed-out request is a failure.
+                        try:
+                            if not stream.peek(1):
+                                return
+                        except TimeoutError:
+                            return
+                    if not self.announce(stream, index):
+                        return
         except Exception:
             self.server.failed.set()  # Never log a request or its query string.
+
+    def announce(self, stream, index):
+        line = stream.readline(4096)
+        check(line.startswith(b"GET /announce?") and
+              line.endswith((b" HTTP/1.0\r\n", b" HTTP/1.1\r\n")),
+              "unexpected announce request")
+        connections = []
+        remaining = 4096
+        while remaining > 0:
+            header = stream.readline(remaining)
+            if header == b"\r\n":
+                break
+            check(header, "missing headers")
+            remaining -= len(header)
+            if self.server.keep_alive:
+                name, separator, value = header.partition(b":")
+                check(separator and header.endswith(b"\r\n"), "invalid header")
+                check(name.lower() != b"transfer-encoding" and
+                      (name.lower() != b"content-length" or value.strip() == b"0"), "unexpected body")
+                if name.lower() == b"connection":
+                    connections.append(value.strip().lower())
+        check(remaining > 0, "oversize headers")
+        fields = parse_query(line.split(b"?", 1)[1].split(b" ", 1)[0].decode("ascii"))
+        interval = self.server.record(fields)
+        reply = {b"interval": interval, b"peers": b""}
+        if self.server.tracker_ids and fields.get(b"event") == b"started":
+            reply[b"tracker id"] = self.server.tag(fields[b"info_hash"])
+        body = bencode(reply)
+        reuse = (self.server.keep_alive and not self.server.closing and index < MAX_REQUESTS
+                 and line.endswith(b" HTTP/1.1\r\n") and connections == [b"keep-alive"])
+        status = b"HTTP/1.0 200 OK\r\n"
+        if self.server.keep_alive:
+            mode = b"keep-alive" if reuse else b"close"
+            status = b"HTTP/1.1 200 OK\r\nConnection: " + mode + b"\r\n"
+        self.request.sendall(status + b"Content-Length: %d\r\n\r\n" % len(body) + body)
+        if self.server.keep_alive:
+            with self.server.lock:
+                self.server.completed += 1
+                self.server.reused += index > 1
+                self.server.max_requests = max(self.server.max_requests, index)
+        return reuse
 
 
 class Tracker(TCPServer):
     protocol = "http"
+    keep_alive = False
     request_queue_size = 64
 
     def __init__(self, tracker_ids):
@@ -151,16 +188,24 @@ class Tracker(TCPServer):
 class HTTPSTracker(Tracker):
     protocol = "https"
 
-    def __init__(self, tracker_ids, base):
+    def __init__(self, tracker_ids, base, keep_alive=False):
+        self.keep_alive = keep_alive
+        self.completed = self.reused = self.max_requests = 0
         self.ca, self.context, _ = certificates(base)
         super().__init__(tracker_ids)
         # Match the daemon's exchange limit. Never handshake on the accept loop.
-        self.workers = ThreadPoolExecutor(max_workers=16)
+        self.workers = ThreadPoolExecutor(max_workers=TRACKER_EXCHANGES)
         self.connections = self.active = 0
 
     def process_request(self, request, address):
         with self.lock:
             self.connections += 1
+            # Bound queued work as well as running workers. Allow one extra
+            # batch while the previous connections are closing.
+            if self.keep_alive and self.active >= 2 * TRACKER_EXCHANGES:
+                self.failed.set()
+                request.close()
+                return
             self.active += 1
         self.workers.submit(self.serve_tls, request, address)
 
@@ -185,11 +230,11 @@ class HTTPSTracker(Tracker):
 
 
 @contextmanager
-def local_tracker(enabled, tracker_ids, https, base):
+def local_tracker(enabled, tracker_ids, https, base, keep_alive=False):
     if not enabled:
         yield None
         return
-    with (HTTPSTracker(tracker_ids, base) if https else Tracker(tracker_ids)) as tracker:
+    with (HTTPSTracker(tracker_ids, base, keep_alive) if https else Tracker(tracker_ids)) as tracker:
         thread = threading.Thread(target=tracker.serve_forever, args=(0.05,), daemon=True)
         thread.start()
         try:
@@ -197,6 +242,31 @@ def local_tracker(enabled, tracker_ids, https, base):
         finally:
             tracker.shutdown()
             thread.join()
+
+
+def check_keep_alive():
+    """Exercise the fixture independently of the daemon and measured counters."""
+    with (tempfile.TemporaryDirectory(dir="/tmp") as tmp,
+          local_tracker(True, False, True, Path(tmp), True) as tracker):
+        keys = [bytes([c]) * 20 for c in b"abc"]
+        tracker.expected = set(keys)
+        context = ssl.create_default_context(cafile=str(tracker.ca))
+        with closing(http.client.HTTPSConnection(*tracker.server_address, context=context, timeout=3)) as client:
+            client.connect()
+            connection = client.sock
+            for key, mode in zip(keys, ("keep-alive", "keep-alive", "close")):
+                path = (f"/announce?info_hash={key.decode()}&peer_id={'p' * 20}&port=1"
+                        "&compact=1&uploaded=0&downloaded=0&left=0&event=started")
+                client.request("GET", path, headers={"Connection": mode})
+                check(client.sock is connection, "fixture reconnected")
+                expected = bencode({b"interval": tracker.interval(key), b"peers": b""})
+                with client.getresponse() as response:
+                    check(response.version == 11 and response.status == 200
+                          and response.getheader("Connection") == mode
+                          and response.length == len(expected) and response.read() == expected,
+                          "bad keep-alive fixture reply")
+    check(tracker.counts() == (3, 3) and tracker.connections == 1 and tracker.completed == 3
+          and tracker.reused == 2 and tracker.max_requests == 3, "bad keep-alive accounting")
 
 
 def labels_for(key, profile):
@@ -277,6 +347,37 @@ def request(state, route, edit=None):
             return response.status, body, elapsed
 
 
+def reconcile_reuse(state, tracker, enabled):
+    # Sample outside the timed windows. An HTTP response can reach the
+    # daemon before its worker updates the sent counter (and vice versa).
+    # Require the same quiet observer counts on both sides of the scrape.
+    deadline = clock() + 5
+    while clock() < deadline:
+        with tracker.lock:
+            total = tracker.total
+            quiet = not tracker.active and tracker.completed == total
+        if quiet:
+            status, body, _ = get(state, "/metrics")
+            check(status == 200, "tracker metrics unavailable")
+            values = {k: int(v) for k, v in (line.split() for line in body.decode().splitlines()
+                                              if line.startswith("typebt_tracker_"))}
+            with tracker.lock:
+                if (not tracker.active and tracker.total == tracker.completed == total
+                        and values["typebt_tracker_success_total"] == total):
+                    reused = values.get("typebt_tracker_https_reused_total")
+                    check((reused is not None or not enabled) and (reused or 0) == tracker.reused,
+                          "tracker reuse counts disagree")
+                    check(enabled or not tracker.reused, "unexpected reuse in the default control")
+                    check(tracker.connections + tracker.reused == total,
+                          "TLS connections and replies disagree")
+                    check(not tracker.failed.is_set() and not values["typebt_tracker_failures_total"]
+                          and not values["typebt_tracker_timeouts_total"], "tracker exchange failed")
+                    return dict(confirmed=total, accepted=tracker.connections, reused=tracker.reused,
+                                daemon_reused=reused, max_requests=tracker.max_requests)
+        time.sleep(0.01)
+    raise AssertionError("no quiet tracker sample for reuse reconciliation")
+
+
 def ready(state, count, many, tracker):
     seen = tracker.counts()[1] if tracker else 0
     status, body, _ = get(state, "/metrics")
@@ -299,7 +400,7 @@ def ready(state, count, many, tracker):
         unique, total = tracker.counts()
         successes = values["typebt_tracker_success_total"]
         # Up to 16 simultaneous tracker exchanges can be awaiting a reply.
-        check(seen - 16 <= successes <= total, "tracker and daemon counts disagree")
+        check(seen - TRACKER_EXCHANGES <= successes <= total, "tracker and daemon counts disagree")
         if unique != count or successes < count:
             return False
     target = "paused" if many else "seeding"
@@ -334,6 +435,7 @@ def idle(proc, seconds, tracker=None):
     if isinstance(tracker, HTTPSTracker):
         with tracker.lock:
             connections, active = tracker.connections, tracker.active
+            reused = tracker.reused
     before = cpu(pid)
     start = clock()
     for at in [*range(0, seconds, 60), seconds]:
@@ -357,9 +459,15 @@ def idle(proc, seconds, tracker=None):
         if isinstance(tracker, HTTPSTracker):
             with tracker.lock:
                 accepted = tracker.connections - connections
+                if tracker.keep_alive:
+                    coverage = dict(tls_accepted_total=tracker.connections, completed_total=tracker.completed,
+                                    reused_total=tracker.reused, idle_reused=tracker.reused - reused,
+                                    max_requests_per_connection=tracker.max_requests)
         result["tracker"] = tracker.report(start, start + elapsed, initial)
         if isinstance(tracker, HTTPSTracker):
             result["tracker"].update(tls_active_at_start=active, tls_accepted=accepted)
+            if tracker.keep_alive:
+                result["tracker"].update(coverage)
     return result
 
 
@@ -679,6 +787,8 @@ def measure(proc, start, state, ids, many, options, tracker, seconds):
                 time.sleep(0.05)
             check(ready(state, len(ids), many, tracker), "library changed")
         result["confirmed_responses"] = sum(required.values())
+        if tracker.keep_alive:
+            result["reuse_check"] = reconcile_reuse(state, tracker, options.reuse_https_trackers)
     if options.labels and ids:
         result["labels"] = audit_labels(proc.pid, state, ids, options.labels)
     if options.after_upload and ids:
@@ -701,13 +811,16 @@ def timeout(*_):
 def trial(options, count, many):
     seconds = options.idle if count else min(options.idle, 5)
     with (tempfile.TemporaryDirectory(dir=Path(os.sep, "tmp")) as tmp,
-          local_tracker(options.announce and not many, options.tracker_ids, options.https, Path(tmp)) as tracker):
+          local_tracker(options.announce and not many, options.tracker_ids, options.https,
+                        Path(tmp), options.keep_alive) as tracker):
         base = Path(tmp)
         state, root = base / "state", base / "data"
         signal.alarm(options.deadline)
         try:
             ids = fixture(state, root, count, many, options.images, tracker, options.labels)
             command = [options.binary, "--state", state, "--allow-root", root, "--metrics"]
+            if options.reuse_https_trackers:
+                command.append("--reuse-https-trackers")
             env = None
             if isinstance(tracker, HTTPSTracker):
                 env = dict(os.environ, SSL_CERT_FILE=str(tracker.ca))
@@ -747,6 +860,9 @@ def main():
                          help="audit one persisted label edit after idle with empty or eight 48-byte labels per seed")
     parser.add_argument("--announce", action="store_true", help="use a private loopback tracker")
     parser.add_argument("--https", action="store_true", help="use TLS for the loopback tracker")
+    parser.add_argument("--keep-alive", action="store_true", help="allow explicit HTTPS connection reuse")
+    parser.add_argument("--reuse-https-trackers", action="store_true", help="enable daemon connection sharing")
+    parser.add_argument("--require-reuse", action="store_true", help="require observed reuse in each active case")
     parser.add_argument("--tracker-ids", action="store_true",
                         help="check regular announces for stable keys and tracker IDs; use --idle 125 for full coverage")
     parser.add_argument("--counts", nargs="+", type=int)
@@ -776,6 +892,12 @@ def main():
         parser.error("--labels needs populated small seeds without announcements or uploads")
     if options.https and not options.announce:
         parser.error("--https needs --announce")
+    if options.keep_alive and not options.https:
+        parser.error("--keep-alive needs --https")
+    if options.reuse_https_trackers and not options.keep_alive:
+        parser.error("--reuse-https-trackers needs --keep-alive")
+    if options.require_reuse and (not options.keep_alive or not any(options.counts)):
+        parser.error("--require-reuse needs --keep-alive and a populated active case")
     if options.tracker_ids and (not options.announce or not any(options.counts)):
         parser.error("--tracker-ids needs --announce and a populated active case")
     if options.history and (not options.after_upload or 30 < options.after_upload < 65 or not any(options.counts)):
@@ -804,13 +926,23 @@ def main():
                           images=options.images, deadline_s=options.deadline,
                           piece_bytes=PIECE, bytes_per_transfer=SIZE, idle_s=options.idle,
                           refresh_pairs=options.refresh, after_upload_s=options.after_upload,
-                          history=options.history)), flush=True)
+                          history=options.history,
+                          **(dict(keep_alive=True, reuse_https_trackers=options.reuse_https_trackers,
+                                  require_reuse=options.require_reuse)
+                             if options.keep_alive else {}))), flush=True)
     cases = [(n, False) for n in dict.fromkeys([0, *options.counts])]
     cases.extend((n, True) for n in options.many)
     for count, many in cases:
         row = dict(count=count, state="paused" if many else "seeding", files=FILES if many else 1)
         try:
+            if options.keep_alive and not count:
+                check_keep_alive()
             row.update(trial(options, count, many))
+            if options.require_reuse and count and not many:
+                stats = row["before"]["tracker"]
+                check(stats["reused_total"] > 0, "no completed HTTPS reuse through first window")
+                if options.require_reuse and options.idle >= 125:
+                    check(stats["idle_reused"] > 0, "no completed HTTPS reuse during idle")
         except Exception as error:
             # Never include response data, request headers or subprocess output.
             row["error"] = type(error).__name__

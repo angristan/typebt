@@ -244,7 +244,7 @@ assert the lifecycle events TypeBT sends.
 ### HTTPS trackers
 
 Use `--announce` with `https://127.0.0.1:PORT/announce` or
-`https://[::1]:PORT/announce`. Each request opens a fresh TCP connection
+`https://[::1]:PORT/announce`. By default each request opens a fresh TCP connection
 through the same interface policy as HTTP. [OpenSSL 3](../session/tlsio/openssl.blood)
 handles TLS 1.2 or newer over memory buffers. TypeBT verifies the chain
 and requires an exact IP subject alternative name before sending the
@@ -256,8 +256,8 @@ entries in the torrent are still eligible for tracker failover.
 OpenSSL loads its default trust paths synchronously on first use in
 each engine. Use local, trusted CA files; a slow filesystem can delay the
 engine on this first exchange. The offline tests set `SSL_CERT_FILE` to
-an ephemeral CA and use generated server certificates. Each connection
-has a two-second tracker deadline, including the handshake. The client
+an ephemeral CA and use generated server certificates. Each request
+has a two-second tracker deadline, including any handshake. The client
 limits the certificate message to 64 KiB and total incoming handshake
 traffic to 256 KiB. Close-delimited replies require an authenticated
 TLS close alert. Length and chunk framing can finish without waiting
@@ -270,6 +270,32 @@ during regular and completion announces. [Transport tests](../session/transport_
 and [short writes](../session/tlsio/stream_tests.blood) check which
 interrupted completions are eligible for retry. This coverage applies
 to tracker traffic only. The local control server still uses HTTP.
+
+#### Sharing HTTPS tracker connections
+
+`typebtd --reuse-https-trackers` lets a tracker associate different
+public seeds with the same client. Use it only when that is acceptable.
+This optional setting lasts until the daemon exits. It leaves the
+per-transfer `announce` setting and separate session keys, peer IDs and
+tracker IDs intact.
+
+Only full public seeds sending a start or a regular announce can share.
+The tracker URL must match byte for byte, including the escaped query.
+TypeBT requires a verified connection, an explicit `Connection: keep-alive`
+on both sides and one successful HTTP/1.1 response with an exact
+`Content-Length`. Interim responses, chunked framing, surplus bytes,
+readable sockets between requests and authenticated closes prevent reuse.
+Requests run one at a time. Private torrents, downloads, partial shares,
+completions, stops and web seeds always use separate connections.
+
+The daemon keeps at most 16 active and spare tracker connections combined.
+It gives each connection up to 32 requests and starts a new request only
+within one second of opening the connection. Between busy turns, a seed
+finishing verification can use a spare connection. The daemon drops
+unused connections when it runs out of tracker and verification work,
+before waiting for work, on an interface hold and during shutdown. See
+the [loopback checks](../tests/test_tracker_reuse.py) and
+[comparison commands](../bench/library.md#tracker-and-verification).
 
 ### Web seeds
 

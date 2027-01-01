@@ -17,6 +17,7 @@ pub linear struct Engine {
     priv poll: std.sys.Poller
     priv peers: Vec<Peer>
     priv exchanges: Vec<Exchange>
+    priv links: Vec<TrackerLink>
     priv tls: tlsio.Client = tlsio.Client.new()
     priv ranges: Vec<WebPipe>
     priv web: WebSchedule = WebSchedule {}
@@ -59,16 +60,18 @@ pub fn Engine.listen(bind: std.sys.SocketAddr, protocol: PeerProtocol,
     Engine {
         bind: address, protocol, policy, on_loss, discovery: move dht, udp: move udp,
         jobs: [], by_id: move by_id, listener: .Some(move listener), poll: move poll,
-        peers: Vec.new_linear<Peer>(), exchanges: Vec.new_linear<Exchange>(), ranges: Vec.new_linear<WebPipe>()
+        peers: Vec.new_linear<Peer>(), exchanges: Vec.new_linear<Exchange>(), links: Vec.new_linear<TrackerLink>(),
+        ranges: Vec.new_linear<WebPipe>()
     }
 }
 
 pub fn Engine.close(move engine: Engine) needs { std.sys.Net, std.sys.Poll, tlsio.Tls } fails { std.sys.IoError } {
-    let Engine { listener, poll, peers, exchanges, ranges, udp, tls, .. } = move engine
+    let Engine { listener, poll, peers, exchanges, links, ranges, udp, tls, .. } = move engine
     if move udp is .Some(fd) { std.sys.Net.close_quiet(move fd) }
     if move listener is .Some(fd) { std.sys.Net.close_quiet(move fd) }
     for p in move ranges { close_web(move p) }
     for x in move exchanges { close_exchange(move x) }
+    for link in move links { close_link(move link) }
     tls.close()
     for peer in move peers { close_peer(move peer) }
     std.sys.Poll.close(mut poll)?
@@ -426,6 +429,10 @@ priv fn run_turn(mut e: Engine, timeout_ns: u64)
         wait = service_datagrams(mut e, now, wait)?
     }
     if online && !e.shutting_down { wait = paced_wait(e.pool, wait) }
+    // Keep connections only across busy turns. Never wake the daemon
+    // solely to service an idle tracker or wait for more work to arrive.
+    if !e.links.is_empty() && (wait != 0 || (e.trackers.ready.is_empty() &&
+        e.work.active.is_empty() && e.work.pending.is_empty())) { discard_links(mut e.links) }
     if wait != 0 && (!e.exchanges.is_empty() || !e.ranges.is_empty()) {
         let before_poll = std.sys.Clock.now()
         for x in e.exchanges {

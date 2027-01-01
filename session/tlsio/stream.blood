@@ -18,6 +18,28 @@ pub fn Stream.off() -> Stream { Stream { session: .None } }
 pub fn Stream.enabled(s: Stream) -> bool { s.session.is_some() }
 pub fn Stream.request_started(s: Stream) -> bool { s.announced }
 
+/// Start one request on a verified persistent connection. A failure
+/// guarantees no request bytes reached the socket; discard this stream.
+/// On success continue the exchange with read and write interest.
+pub fn Stream.send_next(mut s: Stream, fd: std.os.Fd, request: [u8], until: u64)
+    needs { Tls, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(p) = s.session else { fail failed() }
+    if request.is_empty() || request.len() > RECORD || s.phase != .Response || !s.announced ||
+        !s.wire.is_empty() || OpenSsl.has_pending(p.ssl) != 0 || OpenSsl.pending(p.input).to_u64() != 0 ||
+        OpenSsl.pending(p.output).to_u64() != 0 { fail failed() }
+    // Reject even a partial record, TLS control message or EOF between
+    // requests. Never feed leftover data to the next HTTP parser.
+    let probe = try std.sys.Net.recv_upto(fd, mut s.wire, 1)
+    if !(probe is .Err(std.sys.IoError { kind: .WouldBlock, .. })) { fail failed() }
+    s.announced = false
+    OpenSsl.clear()
+    let count = std.ffi.CSize.from_u64(0)
+    if OpenSsl.write(p.ssl, request, mut count) != 1 || count.to_u64() != request.len() { fail failed() }
+    if std.sys.Clock.now() >= until { fail failed() }
+    let _ = flush(p.output, fd, mut s.wire, mut s.sent, s.phase, mut s.announced)?
+    if !s.announced { fail failed() }
+}
+
 @derive(Copy, Eq)
 pub enum Step { Read, Write, Full, End }
 

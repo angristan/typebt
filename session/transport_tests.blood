@@ -103,8 +103,26 @@ test "an interface hold during the TLS handshake restores a pending completion" 
     }
 }
 
+test "persistent responses require explicit single HTTP 1.1 framing" {
+    let length = "HTTP/1.1 200 OK\r\nContent-Length: 42"
+    let field = "cONNection: \tKeep-Alive "
+    let persistent = TrackerFraming.Length { size: 42, keep: true }
+    let once = TrackerFraming.Length { size: 42, keep: false }
+    assert tracker_framing("$length\r\n$field")? == persistent
+    assert tracker_framing("HTTP/1.1 200 OK\r\n$field\r\ncontent-length: 42")? == persistent
+    assert tracker_framing("HTTP/1.0 200 OK\r\n$field\r\nContent-Length: 42")? == once
+    assert tracker_framing("$length\r\nConnection: keep-alive,close")? == once
+    assert tracker_framing("$length\r\nConnection: close\r\n$field")? == once
+    assert tracker_framing("$length\r\n$field\r\n$field")? == once
+    assert tracker_framing("$length\r\n$field\r\nConnection: close")? == once
+    assert tracker_framing("HTTP/1.1 200 OK\r\n$field")? == .Close
+    assert tracker_framing("HTTP/1.1 200 OK\r\n$field\r\nTransfer-Encoding: chunked")? == .Chunked
+    let start: u64 = 0
+    assert tracker_heads("HTTP/1.1 100 Continue\r\n\r\n$length\r\n$field\r\n\r\n", 0, mut start)? == once
+}
+
 test "ambiguous and too large HTTP replies are refused" {
-    assert tracker_framing("HTTP/1.1 200 OK\r\nContent-Length: 42")? == .Length(42)
+    assert tracker_framing("HTTP/1.1 200 OK\r\nContent-Length: 42")? == .Length { size: 42, keep: false }
     assert tracker_framing("HTTP/1.0 200 OK")? == .Close
     assert invalid_http("HTTP/1.1 302 Found", false)
     assert invalid_http("HTTP/1.1 403 Forbidden", true)
