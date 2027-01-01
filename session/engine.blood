@@ -168,6 +168,8 @@ priv fn add_peer(mut e: Engine, move stream: PeerStream, addr: std.sys.SocketAdd
 priv fn disconnect(mut e: Engine, i: u64) needs { std.sys.Net, std.sys.Poll } {
     let peer = e.peers.swap_remove(i) catch { std.NotFound {} => return }
     withdraw_waiter(mut e.pool, peer.token)
+    leave_slot(mut e.pool.upload_slots, mut peer.data)
+    withdraw_upload(mut e.pool, mut peer.data)
     if peer.job is .Some(index) {
         release_fetch(mut peer.data.fetch, mut e.jobs[index], mut e.pool)
         let active = for other in e.peers {
@@ -244,8 +246,8 @@ priv fn start_peer(mut e: Engine, target: Dial, addr: std.sys.SocketAddr, now: u
 priv fn update_interest(mut poll: std.sys.Poller, mut peer: Peer) needs { std.sys.Poll } fails { std.sys.IoError } {
     let .Tcp { fd } = peer.stream else { return }
     let write = wants_write(peer)
-    // A non-reading peer must not repeatedly wake the poller just because
-    // it keeps sending more requests while its receive buffer is full.
+    // Only the proof and metadata queues can block frame parsing with
+    // a full receive buffer. Both keep writable interest until drained.
     let paused = peer.rx.len() >= FRAME_LIMIT + 4 + READ_QUANTUM
     if write == peer.writing && paused == peer.read_paused { return }
     let token = std.sys.Token { raw: peer.token }
@@ -258,6 +260,7 @@ priv fn update_interest(mut poll: std.sys.Poller, mut peer: Peer) needs { std.sy
 priv fn maintain(mut e: Engine, now: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } fails { swarmnet.BindingError } {
     e.next_sample = now + SECOND
+    if e.pool.returning is .Some(r) && now >= r.until { e.pool.repick = true }
     let i = e.peers.len()
     while i > 0 {
         i -= 1
@@ -267,8 +270,7 @@ priv fn maintain(mut e: Engine, now: u64)
         }
         if (e.peers[i].phase != .Ready && now - e.peers[i].opened >= 10 * SECOND) ||
             now - e.peers[i].last_rx >= 180 * SECOND ||
-            ((e.peers[i].data.fetch.index.is_some() || e.peers[i].data.fetch.racing.is_some()) &&
-                now - e.peers[i].data.fetch.progress >= 30 * SECOND) {
+            stalled(e.peers[i].data.fetch, now) {
             disconnect(mut e, i)
             continue
         }
@@ -283,10 +285,24 @@ priv fn maintain(mut e: Engine, now: u64)
                 finish_peer(mut e, i, now)
                 continue
             }
-            if yield_partial(e, i, job, now) {
-                release_fetch(mut e.peers[i].data.fetch, mut e.jobs[job], mut e.pool)
+            if expired_partial(e.peers[i].data.fetch, now) && e.pool.deferred != 0 { e.pool.repick = true }
+            match partial_turn(e, i, job, now) {
+                .Keep => {}
+                .Mirror => {
+                    if e.peers[i].data.fetch.index is .Some(index) { assist_web(mut e, i, job, index) }
+                }
+                .Peer(n) => {
+                    if (try assist_peer(mut e, i, n, job, now)).is_err() {
+                        disconnect(mut e, n)
+                        continue
+                    }
+                }
+                .Release => {
+                    if mirror_can_take(e, job, now) { e.web.due = 0 }
+                    preempt_partial(mut e.peers[i].data.fetch, mut e.jobs[job], mut e.pool)
+                }
             }
-            request_more(mut e.peers[i].data, e.jobs[job], now)
+            request_more(mut e.peers[i].data, e.jobs[job], mut e.pool.download, now)
             if (try offer_contacts(mut e, i, job, now)).is_err() {
                 disconnect(mut e, i)
                 continue
@@ -376,6 +392,11 @@ priv fn run_turn(mut e: Engine, timeout_ns: u64)
     if now >= e.next_sample && e.policy.pinned() { check_network(mut e, now)? }
     let online = !e.network_held()
     if online {
+        if !e.shutting_down {
+            assign_upload_slots(mut e, now)
+            wake_upload(mut e, now)
+            wake_download(mut e, now)
+        }
         schedule_trackers(mut e, now)?
         if now >= e.next_sample {
             if e.shutting_down { e.next_sample = now + SECOND } else { maintain(mut e, now)? }
@@ -399,6 +420,7 @@ priv fn run_turn(mut e: Engine, timeout_ns: u64)
     if online && e.protocol == .Utp {
         wait = service_datagrams(mut e, now, wait)?
     }
+    if online && !e.shutting_down { wait = paced_wait(e.pool, wait) }
     let n = std.sys.Poll.wait(mut e.poll, mut e.events, .Some(wait))?
     let ready = std.sys.Clock.now()
     e.event_time = ready

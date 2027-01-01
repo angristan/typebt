@@ -54,6 +54,10 @@ priv struct ChannelState {
     last_upload: Option<u64> = .None
     last_download: Option<u64> = .None
     token: u64 = 0
+    slot: UploadSlot = .Free
+    missed_slot: bool = false
+    upload_wait: RateWait = RateWait {}
+    upload_admitted: bool = false
     waiting: ReadWait = .Idle
     fetch: Fetch = Fetch {}
     v2: bool = false
@@ -67,7 +71,7 @@ priv struct ChannelState {
     interested: bool = false
     unchoked: bool = false
     seen_message: bool = false
-    blocks: wire.Queue = wire.Queue.new()
+    blocks: wire.UploadQueue = wire.UploadQueue.new()
     tx: std.bytes.Bytes = std.bytes.Bytes.new()
     sent: u64 = 0
     payload_start: u64 = 0
@@ -85,7 +89,8 @@ priv fn protocol_error() -> std.sys.IoError { std.sys.io(.Invalid, "peer protoco
 
 priv fn wants_write(peer: Peer) -> bool {
     peer.phase == .Connecting || peer.data.tx.len() > peer.data.sent || !peer.data.fetch.tx.is_empty() ||
-        !peer.data.ext.queue.is_empty() || !peer.data.proofs.is_empty() || peer.data.blocks.len() > 0
+        !peer.data.ext.queue.is_empty() || !peer.data.proofs.is_empty() ||
+        (!peer.data.blocks.is_empty() && peer.data.upload_wait.ticket == 0)
 }
 
 priv fn interests(write: bool) -> std.sys.Interest {
@@ -98,7 +103,7 @@ priv fn close_peer(move peer: Peer) needs { std.sys.Net } {
     if move stream is .Tcp { fd } { std.sys.Net.close_quiet(move fd) }
 }
 
-priv fn peer_handshake(mut p: Peer, jobs: [Job], by_id: std.SecureMap<str, u64>) fails { std.sys.IoError } {
+priv fn peer_handshake(mut p: Peer, jobs: [Job], by_id: std.SecureMap<str, u64>, grants: bool) fails { std.sys.IoError } {
     let bytes = p.rx.view_range(0, HANDSHAKE)
     if p.job.is_none() { p.job = by_id.get_cloned_str(std.enc.hex_str(bytes[28..48])) }
     let .Some(index) = p.job else { fail protocol_error() }
@@ -116,7 +121,7 @@ priv fn peer_handshake(mut p: Peer, jobs: [Job], by_id: std.SecureMap<str, u64>)
     p.data.v2 = v2
     let key = if v2 { j.meta.v2_key() } else { j.meta.info_hash }
     if p.direction == .Inbound { p.data.tx.push_bytes(peer_hello(j, key)) }
-    advertise(mut p.data, j, p.addr, key, bytes[27])
+    advertise(mut p.data, j, p.addr, key, bytes[27], grants)
     negotiate(mut p.data, j, bytes[25])?
     if jobs[index].state == .Downloading { p.data.tx.push_bytes(wire.encode(.Interested)) }
     p.phase = .Ready
@@ -136,8 +141,8 @@ priv fn accept_message(mut channel: ChannelState, mut job: Job, body: [u8], mut 
     }
     if id >= 13 && id <= 17 {
         handle_fast(mut channel, mut job, mut pool, body, now)?
-    } else if !ordinary_message(mut channel, mut job, body, mut pool, now)? {
-        return false
+    } else {
+        ordinary_message(mut channel, mut job, body, mut pool, now)?
     }
     channel.seen_message = true
     if pool.waiter is .Some(w) && w.token == channel.token && !permitted(channel.fetch, w.index) {
@@ -149,15 +154,16 @@ priv fn accept_message(mut channel: ChannelState, mut job: Job, body: [u8], mut 
         channel.fetch.pending.is_empty() && !permitted(channel.fetch, i) {
         release_fetch(mut channel.fetch, mut job, mut pool)
     }
+    if pool.waiter.is_some() && awaiting_unchoke(channel.fetch) { pool.repick = true }
     if channel.tx.len() > OUTPUT_LIMIT { fail protocol_error() }
     true
 }
 
-priv fn ordinary_message(mut channel: ChannelState, mut job: Job, body: [u8], mut pool: Pool, now: u64) -> bool
+priv fn ordinary_message(mut channel: ChannelState, mut job: Job, body: [u8], mut pool: Pool, now: u64)
     needs { std.sys.Clock } fails { std.sys.IoError } {
     let message = wire.decode(body, job.meta.piece_count()) catch { _ => fail protocol_error() }
     match message {
-        .KeepAlive => return true
+        .KeepAlive => return
         .Bitfield => {
             if channel.seen_message { fail protocol_error() }
             if job.state == .Downloading {
@@ -179,6 +185,9 @@ priv fn ordinary_message(mut channel: ChannelState, mut job: Job, body: [u8], mu
             }
         }
         .Choke => {
+            if !(channel.fetch.index is .Some(i) && channel.fetch.allowed.contains(i.to_u32())) {
+                suspend_requests(mut channel.fetch, now)
+            }
             if accepts_reject(channel) {
                 if channel.fetch.racing.is_some() {
                     channel.fetch.choked = true
@@ -194,21 +203,22 @@ priv fn ordinary_message(mut channel: ChannelState, mut job: Job, body: [u8], mu
             }
         }
         .Unchoke => {
+            if awaiting_unchoke(channel.fetch) { channel.fetch.progress = now }
             channel.fetch.choked = false
             pool.repick = true
         }
         .Piece { block } => receive_piece(mut channel, mut job, mut pool, block, body[9..], now)?
         .Interested => {
             channel.interested = true
-            if job.active() && (job.state == .Seeding || job.verified_pieces > 0) { unchoke(mut channel) }
+            if job.active() && (job.state == .Seeding || job.verified_pieces > 0) {
+                want_upload(mut pool.upload_slots, mut channel)
+            }
         }
         .NotInterested => {
             channel.interested = false
-            release_read(mut pool.budget, mut channel.waiting)
-            while channel.blocks.len() > 0 {
-                let .Some(block) = channel.blocks.pop() else { break }
-                if accepts_reject(channel) { channel.tx.push_bytes(wire.encode(.Reject(block))) }
-            }
+            leave_slot(mut pool.upload_slots, mut channel)
+            channel.missed_slot = false
+            drop_uploads(mut pool, mut channel)
         }
         .Request { block } => {
             let index = block.index.to_u64()
@@ -218,23 +228,29 @@ priv fn ordinary_message(mut channel: ChannelState, mut job: Job, body: [u8], mu
             let size = job.meta.piece_size(index)
             let valid = wire.valid_block(block, job.meta.piece_count(), size)
             if !valid && !accepts_reject(channel) { fail protocol_error() }
-            let slot = (channel.unchoked && channel.interested) || (!channel.unchoked && channel.grants.contains(block.index))
+            let slot = (channel.unchoked && channel.interested) ||
+                (!channel.unchoked && pool.upload_slots.capacity == PEER_LIMIT && channel.grants.contains(block.index))
             if valid && slot && can_send_piece(job, index) {
                 match channel.blocks.offer(block) {
-                    .Full => return false
+                    .Full => {
+                        // Keep this stream responsive to both directions.
+                        // A legacy peer has no explicit reject message.
+                        if !accepts_reject(channel) { fail protocol_error() }
+                    }
                     .Duplicate => {}
                     .Accepted => {
+                        channel.missed_slot = false
                         job.requests += 1
                         // The poll batch may have served earlier peers from disk.
                         job.activity_times.request = .Some(std.sys.Clock.now())
-                        return true
+                        return
                     }
                 }
             }
             if accepts_reject(channel) { channel.tx.push_bytes(wire.encode(.Reject(block))) }
         }
         .Cancel { block } => {
-            if channel.blocks.front() == .Some(block) { release_read(mut pool.budget, mut channel.waiting) }
+            if channel.blocks.front() == .Some(block) { withdraw_upload(mut pool, mut channel) }
             if channel.blocks.cancel(block) {
                 job.canceled += 1
                 if accepts_reject(channel) { channel.tx.push_bytes(wire.encode(.Reject(block))) }
@@ -243,12 +259,13 @@ priv fn ordinary_message(mut channel: ChannelState, mut job: Job, body: [u8], mu
         .Reject { .. } => fail protocol_error()
         .Unknown { .. } => {}
     }
-    true
 }
 
 priv fn frames(mut peer: Peer, mut jobs: Vec<Job>, by_id: std.SecureMap<str, u64>, mut pool: Pool, now: u64)
     needs { std.sys.Clock } fails { std.sys.IoError } {
-    if peer.phase == .Handshake && peer.rx.len() >= HANDSHAKE { peer_handshake(mut peer, jobs, by_id)? }
+    if peer.phase == .Handshake && peer.rx.len() >= HANDSHAKE {
+        peer_handshake(mut peer, jobs, by_id, pool.upload_slots.capacity == PEER_LIMIT)?
+    }
     if peer.phase != .Ready { return }
     let .Some(index) = peer.job else { fail protocol_error() }
     if !jobs[index].active() { fail protocol_error() }
@@ -263,7 +280,7 @@ priv fn frames(mut peer: Peer, mut jobs: Vec<Job>, by_id: std.SecureMap<str, u64
         pos = end
     }
     peer.rx.consume(pos)
-    request_more(mut peer.data, jobs[index], now)
+    request_more(mut peer.data, jobs[index], mut pool.download, now)
 }
 
 priv fn credit(mut c: ChannelState, mut j: Job, n: u64) needs { std.sys.Clock } {
@@ -338,6 +355,7 @@ priv fn send_ready(mut p: Peer, mut job: Job, mut pool: Pool, mut batch: UploadB
     while remaining > 0 && p.data.tx.is_empty() {
         let .Some(block) = p.data.blocks.front() else { return }
         if !can_send_piece(job, block.index.to_u64()) { fail protocol_error() }
+        if !admit_upload(mut pool.upload, mut p.data, block, now) { return }
         let selected = load(mut pool, mut job, block.index.to_u64(), p.token, mut p.data.waiting, mut batch) catch {
             err => {
                 stop_error(mut job, "Storage check failed for piece ${block.index}")
@@ -350,6 +368,7 @@ priv fn send_ready(mut p: Peer, mut job: Job, mut pool: Pool, mut batch: UploadB
         // other page can change LRU position during this send turn.
         let current = block
         loop {
+            p.data.upload_admitted = false
             let _ = p.data.blocks.pop()
             remaining -= 1
             let start = current.begin.to_u64()
@@ -358,6 +377,7 @@ priv fn send_ready(mut p: Peer, mut job: Job, mut pool: Pool, mut batch: UploadB
             if !p.data.tx.is_empty() || remaining == 0 { return }
             let .Some(next) = p.data.blocks.front() else { return }
             if next.index != current.index { break }
+            if !admit_upload(mut pool.upload, mut p.data, next, now) { return }
             job.cache_hits += 1
             current = next
         }

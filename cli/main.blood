@@ -1,6 +1,25 @@
 namespace typebt
 
-priv const USAGE: str = "Usage: typebt inspect META [--json]\n       typebt magnet URI|- --connect IP:PORT [--interface lo]  (loopback; use - for private input)\n       typebt verify META ROOT [--checkpoint DIR [--trust-stat]] [--limit-pieces N] [--json]\n       typebt seed|download META ROOT [--listen IP:PORT] [--interface lo] [--connect IP:PORT] [--announce] [--pex] [--dht IP:PORT] [--web-seed] [--utp]\n       typebt status|metrics --state DIR [--viewer] [--json]\n       typebt add META ROOT --state DIR [--download [--paused]] [--connect IP:PORT] [--announce] [--pex] [--dht IP:PORT] [--web-seed]\n       typebt add - ROOT --state DIR --connect IP:PORT [--download [--paused]] [--pex] [--dht IP:PORT]  (magnet from stdin)\n       typebt files HASH --state DIR [--offset N] [--viewer] [--json]\n       typebt priority HASH INDEX low|normal|high|skip --state DIR [--version HEX] [--json]\n       typebt pause|resume|recheck|remove HASH --state DIR [--version HEX]\n"
+priv const USAGE: str = """
+Usage: typebt inspect META [--json]
+       typebt magnet URI|- --connect IP:PORT [--interface lo]  (loopback; use - for private input)
+       typebt verify META ROOT [--checkpoint DIR [--trust-stat]] [--limit-pieces N] [--json]
+       typebt seed META ROOT [NETWORK] [--upload-kib-s N]
+       typebt download META ROOT [NETWORK] [--web-seed] [--upload-kib-s N] [--download-kib-s N]
+       typebt limits --state DIR [--viewer] [--json]
+       typebt limits --state DIR RATE [RATE] [--version HEX] [--json]
+       typebt status --state DIR [--viewer] [--json]
+       typebt metrics --state DIR [--viewer]
+       typebt add META ROOT --state DIR [--download [--paused] [--web-seed]] [--connect IP:PORT] [--announce] [--pex] [--dht IP:PORT] [--json]
+       typebt add - ROOT --state DIR --connect IP:PORT [--download [--paused]] [--pex] [--dht IP:PORT] [--json]  (magnet from stdin)
+       typebt files HASH --state DIR [--offset N] [--viewer] [--json]
+       typebt priority HASH INDEX low|normal|high|skip --state DIR [--version HEX] [--json]
+       typebt pause|resume|recheck|remove HASH --state DIR [--version HEX] [--json]
+
+NETWORK: [--listen IP:PORT] [--interface lo] [--connect IP:PORT] [--announce] [--pex] [--dht IP:PORT] [--utp]
+RATE: --upload-kib-s N or --download-kib-s N, once per direction. N is 0..4194304 KiB/s; 0 means unlimited.
+
+"""
 
 @derive(Copy)
 priv struct Usage {}
@@ -61,7 +80,7 @@ priv fn run(args: [str]) -> u8
         "--version" => std.sys.Stdio.write_out("typebt 0.1.0-dev\n")?
         "magnet" => return magnet(args)?
         "seed" | "download" => return transfer(args)?
-        "status" | "metrics" | "add" | "files" | "priority" | "pause" | "resume" | "recheck" | "remove" => return remote(args)?
+        "status" | "metrics" | "limits" | "add" | "files" | "priority" | "pause" | "resume" | "recheck" | "remove" => return remote(args)?
         "verify" => return verify(args)?
         "inspect" => {
             if args.len() != 2 && !(args.len() == 3 && args[2] == "--json") { fail Usage {} }

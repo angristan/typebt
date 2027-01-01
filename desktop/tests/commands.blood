@@ -16,6 +16,53 @@ test "disposable Unix daemon accepts desktop commands and preserves the payload"
         assert initial.transfers.is_empty() && !initial.read_only
         let state = State {}
         accept(mut state, move initial, 1)
+        if state.data.limits is .Set(original) {
+            assert original.upload_kib_s == 0 && original.download_kib_s == 0
+            let previous = original.version.clone()
+            update(mut state, .Open(.Limits))
+            update(mut state, .Limit(true, "16384"))
+            update(mut state, .Limit(false, "4096"))
+            update(mut state, .SaveLimits)
+            let assert .Some(save) = std.mem.replace(mut state.queued, .None)
+            assert can_dispatch(state, save)
+            state.writing = true
+            let assert .Ok(reply) = try exchange(target, path, save, input)
+            assert reply is .Accepted
+            receive(mut state, move reply, 1)
+            assert state.panel is .Activity && !state.online && !state.writing
+
+            // The empty library still needs the new limits on its next delta.
+            let poll = poll_request(state)
+            let assert .Ok(.Data(delta)) = try exchange(target, path, poll, input)
+            assert delta.base_cursor is .Set(base) && base == poll.since && delta.transfers.is_empty()
+            receive(mut state, .Data(move delta), 1)
+            assert state.online
+            let assert .Set(saved) = state.data.limits
+            assert saved.upload_kib_s == 4096 && saved.download_kib_s == 16384 && saved.version != previous
+
+            let assert .Ok(.Data(full)) = try exchange(target, viewer, Request {}, input)
+            let assert .Set(visible) = full.limits
+            assert full.read_only && std.json.encode(visible) == std.json.encode(saved)
+            let reader = State { viewer: true }
+            accept(mut reader, move full, 1)
+            update(mut reader, .Open(.Limits))
+            update(mut reader, .Limit(false, "0"))
+            update(mut reader, .SaveLimits)
+            assert reader.panel is .Limits && reader.draft.up == "4096" && reader.queued.is_none()
+
+            // Send a valid reset with the wrong role, then with the old version.
+            let reset = Limits { upload_kib_s: 0, download_kib_s: 0, version: saved.version.clone() }
+            let denied = Request { path: "limits", body: std.json.encode(reset) }
+            let assert .Ok(.Failed(reason)) = try exchange(target, viewer, denied, input)
+            assert reason == "Only an operator can change speed limits."
+            reset.version = move previous
+            let stale = Request { path: "limits", body: std.json.encode(reset) }
+            assert (try exchange(target, path, stale, input)) is .Ok(.LimitsChanged)
+            let assert .Ok(.Data(check)) = try exchange(target, path, Request {}, input)
+            let assert .Set(current) = check.limits
+            assert std.json.encode(current) == std.json.encode(saved)
+            accept(mut state, move check, 1)
+        }
         update(mut state, .Open(.AddForm))
         update(mut state, .Metadata("$dir/data/Operator controls.bin.torrent"))
         update(mut state, .Root("$dir/data"))

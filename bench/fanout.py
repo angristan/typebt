@@ -24,6 +24,10 @@ def p99(samples):
     return sorted(samples)[-1 - len(samples) // 100] / 1e6
 
 
+def jain(values):
+    return sum(values)**2 / (len(values) * sum(v * v for v in values))
+
+
 class Peer:
     def __init__(self, stack, port, image, index, blocks, length, deadline):
         self.index = index
@@ -91,9 +95,18 @@ class Peer:
             self.request(depth)
         elif not self.pending:
             self.finished = now()
+        return arrival
 
 
-def measure(peers, child, phase, depth, deadline, hold_ms):
+def measure(peers, child, phase, depth, deadline, hold_ms, upload_kib_s):
+    rate = upload_kib_s * 1024
+    burst = min(4 * seed.MIB, max(BLOCK, rate // 20))
+    minimum = None
+    received = 0
+    frames = sum(len(p.blocks) for p in peers)
+    quarter = frames // 4
+    middle = [0] * len(peers)
+    early = 0
     with selectors.DefaultSelector() as selector:
         for peer in peers:
             peer.reset()
@@ -122,7 +135,21 @@ def measure(peers, child, phase, depth, deadline, hold_ms):
             for key, _ in selector.select(left):
                 peer = key.data
                 check(peer.finished is None, f"peer {peer.index}: unexpected trailing data or EOF")
-                peer.receive(depth)
+                arrival = peer.receive(depth)
+                if rate and arrival is not None:
+                    # Measure shares in a common window, independently
+                    # of the completion-rate skew from initial credit.
+                    ordinal = received // peer.length
+                    if quarter <= ordinal < frames - quarter:
+                        middle[peer.index] += 1
+                    if peer.finished is not None and ordinal < frames // 2:
+                        early += 1
+                    received += peer.length
+                    # Credit can already be full after setup. Socket delays
+                    # cannot make a frame arrive before its admission.
+                    spare = burst + rate * (arrival - start) // 1_000_000_000 - received
+                    check(spare >= 0, f"{phase}: aggregate cap exceeded by {-spare} bytes")
+                    minimum = spare if minimum is None else min(minimum, spare)
                 if peer.finished is not None:
                     remaining -= 1
         elapsed = now() - start
@@ -144,6 +171,12 @@ def measure(peers, child, phase, depth, deadline, hold_ms):
     total = sum(row["verified_bytes"] for row in details)
     latencies = [ns for peer in peers for ns in peer.latencies]
     counters = seed.metrics(before, after, total, elapsed)
+    if rate:
+        check(received == total and minimum is not None, "missing paced frames")
+        check(sum(middle) == frames - 2 * quarter, "missing middle frames")
+        counters.update(burst_bytes=burst, min_prefix_spare_bytes=minimum,
+                        middle_jain=jain(middle), early_finishers=early,
+                        cap_fraction=total * 1e9 / (rate * elapsed))
     reads = None
     if before[0]["rchar"] is not None and after[0]["rchar"] is not None:
         reads = after[0]["rchar"] - before[0]["rchar"]
@@ -153,7 +186,7 @@ def measure(peers, child, phase, depth, deadline, hold_ms):
                 elapsed_ns=elapsed, initial_issue_ns=issued - start, receiver_cpu_s=receiver_cpu,
                 latest_first_reply_ns=latest_first,
                 mib_s=total / seed.MIB * 1e9 / elapsed, p99_ms=p99(latencies),
-                jain=sum(rates)**2 / (len(rates) * sum(r * r for r in rates)),
+                jain=jain(rates),
                 min_mib_s=min(rates), max_mib_s=max(rates), per_peer=details,
                 expected_piece_read_bytes=expected, rchar=reads, **counters)
 
@@ -174,6 +207,8 @@ def main():
     parser.add_argument("--mib", type=int, choices=(1, 2, 4, 8, 16, 32, 64), default=4)
     parser.add_argument("--piece-kib", type=int, choices=(16, 64, 1024, 2048), default=64)
     parser.add_argument("--depth", type=int, default=16)
+    parser.add_argument("--upload-kib-s", type=int, default=0,
+                        help="session upload limit applied by TypeBT across all sockets")
     layout = parser.add_mutually_exclusive_group()
     layout.add_argument("--disjoint", action="store_true", help="stripe blocks across peers")
     layout.add_argument("--ranges", action="store_true", help="assign contiguous ranges to peers")
@@ -187,6 +222,12 @@ def main():
         parser.error("require hold 0..2000 ms")
     if args.mib == 64 and not (args.disjoint or args.ranges):
         parser.error("64 MiB requires --disjoint or --ranges")
+    if not 0 <= args.upload_kib_s <= 4194304:
+        parser.error("require --upload-kib-s in 0..4194304")
+    copies = 1 if args.disjoint or args.ranges else max(args.peers)
+    size = args.mib * seed.MIB * copies // (BLOCK if args.tiny else 1)
+    if args.upload_kib_s and size > args.upload_kib_s * 1024 * 10:
+        parser.error("choose a fixture and cap allowing at most ten seconds per pass")
     check(Path.cwd() == Path("/workspace") and socket.if_nameindex() == [(1, "lo")],
           "requires offline Dogrun with private loopback")
     binary = args.binary.resolve(strict=True)
@@ -198,18 +239,20 @@ def main():
                           python=sys.version.split()[0], seed=seed.SEED.decode(),
                           fixture_bytes=len(data), piece_bytes=image.size, stride=BLOCK,
                           request_bytes=length, depth=args.depth, disjoint=args.disjoint,
-                          ranges=args.ranges, peer_counts=args.peers, hold_ms=args.hold_ms)), flush=True)
+                          ranges=args.ranges, peer_counts=args.peers, hold_ms=args.hold_ms,
+                          upload_kib_s=args.upload_kib_s)), flush=True)
     for count in args.peers:
         groups = assignments(blocks, count, args.disjoint, args.ranges)
         if args.disjoint or args.ranges:
             check(sorted(i for group in groups for i in group) == list(blocks), "block coverage")
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
-            child, port = stack.enter_context(seed.seeder("typebt", binary, image, Path(tmp)))
+            child, port = stack.enter_context(seed.seeder("typebt", binary, image, Path(tmp),
+                                                         upload_kib_s=args.upload_kib_s))
             deadline = time.monotonic() + LIMIT
             peers = [Peer(stack, port, image, i, group, length, deadline)
                      for i, group in enumerate(groups)]
             for phase in ("fill", "replay"):
-                row = measure(peers, child, phase, args.depth, deadline, args.hold_ms)
+                row = measure(peers, child, phase, args.depth, deadline, args.hold_ms, args.upload_kib_s)
                 print(json.dumps(row), flush=True)
 
 

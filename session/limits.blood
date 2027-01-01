@@ -1,0 +1,273 @@
+namespace session
+
+// Values on disk and in the control API are integral KiB/s. Zero disables
+// that direction. Keep both fields mandatory when the object is present.
+pub const MAX_KIB_S: u64 = 4 * 1024 * 1024
+
+@derive(Copy, Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Limits {
+    pub upload_kib_s: u64
+    pub download_kib_s: u64
+}
+
+pub fn Limits.unlimited() -> Limits { Limits { upload_kib_s: 0, download_kib_s: 0 } }
+
+pub fn Limits.valid(l: Limits) -> bool {
+    l.upload_kib_s <= MAX_KIB_S && l.download_kib_s <= MAX_KIB_S
+}
+
+// Meter whole payload blocks at admission. A partially written frame
+// can always finish, and network retries never charge the application twice.
+// Credit is measured in byte-nanoseconds to retain fractional bytes across
+// short turns. Cap idle credit at 50 ms, with a one-block floor and a 4 MiB
+// ceiling. Even at the maximum rate the arithmetic below fits in u64.
+@derive(Copy)
+priv struct Pacer {
+    rate: u64 = 0
+    burst: u64 = 0
+    credit: u64 = 0
+    at: u64 = 0
+    issued: u64 = 0
+    queued: bool = false
+    idle: bool = false
+    delay: u64 = 0
+    turn: u64 = 0
+}
+
+@derive(Copy)
+priv struct RateWait {
+    ticket: u64 = 0
+    bytes: u64 = 0
+    since: u64 = 0
+}
+
+priv fn refill(mut b: Pacer, now: u64) {
+    if b.rate == 0 || now <= b.at { return }
+    let elapsed = now - b.at
+    b.at = now
+    let full = b.burst * SECOND
+    let missing = full - b.credit
+    if elapsed >= (missing + b.rate - 1) / b.rate { b.credit = full }
+    else { b.credit += elapsed * b.rate }
+}
+
+priv fn set_rate(mut b: Pacer, kib: u64, now: u64) {
+    let rate = kib * 1024
+    if rate == b.rate { return }
+    refill(mut b, now)
+    let block = wire.MAX_BLOCK.to_u64()
+    let burst = std.num.clamp(rate / 20, block, 4 * 1024 * 1024)
+    if b.rate == 0 { b.credit = block * SECOND }
+    b.rate = rate
+    b.burst = burst
+    b.credit = std.num.min(b.credit, burst * SECOND)
+    b.at = now
+    b.delay = 0
+    b.turn = 0
+}
+
+pub fn Engine.limits(e: Engine) -> Limits {
+    Limits { upload_kib_s: e.pool.upload.rate / 1024, download_kib_s: e.pool.download.rate / 1024 }
+}
+
+pub fn Engine.set_limits(mut e: Engine, l: Limits, now: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    if !l.valid() { fail std.sys.io(.Invalid, "speed limit out of range") }
+    set_rate(mut e.pool.upload, l.upload_kib_s, now)
+    set_rate(mut e.pool.download, l.download_kib_s, now)
+    set_upload_slots(mut e, l.upload_kib_s, now)
+    // Drop disabled waits before a subsequent control request can sample
+    // the old cause. Unlimited admissions cannot acquire a new ticket.
+    if l.upload_kib_s == 0 {
+        while e.pool.upload.queued { wake_upload(mut e, now) }
+        e.pool.upload.turn = 0
+    }
+    if l.download_kib_s == 0 {
+        while e.pool.download.queued { wake_download(mut e, now) }
+        for i in 0..e.peers.len() { e.peers[i].data.fetch.suspended_ticket = 0 }
+        e.pool.download.turn = 0
+    }
+}
+
+priv fn time_for(mut b: Pacer, size: u64, now: u64) -> u64 {
+    if b.rate == 0 { return 0 }
+    refill(mut b, now)
+    let missing = (size * SECOND).saturating_sub(b.credit)
+    (missing + b.rate - 1) / b.rate
+}
+
+// A blocked socket keeps its own ticket. Closing it, cancelling the head
+// request or losing a source discards the ticket with no queue to unlink.
+// A grant expires after one poll, so a socket which ceased to be writable
+// cannot hold the budget for other peers.
+priv fn rate_ready(mut b: Pacer, mut w: RateWait, token: u64, size: u64, now: u64) -> bool {
+    if w.ticket != 0 { return false }
+    if b.rate == 0 { return true }
+    if (!b.queued && b.turn == 0) || (b.turn != 0 && b.turn == token) {
+        b.turn = 0
+        if time_for(mut b, size, now) == 0 { return true }
+    }
+    b.issued += 1
+    w = RateWait { ticket: b.issued, bytes: size, since: now }
+    if !b.queued { b.delay = 0 }
+    b.queued = true
+    false
+}
+
+priv fn spend(mut b: Pacer, bytes: u64) {
+    if b.rate != 0 { b.credit -= bytes * SECOND }
+}
+
+// Charge a single queue head before it enters the read scheduler. If it
+// has to wait for the next read turn or an asynchronous fill, keep that
+// admission: rotating both grants independently can starve all readers.
+// Remember even unlimited admissions across a live change of rate.
+priv fn admit_upload(mut b: Pacer, mut c: ChannelState, block: wire.Block, now: u64) -> bool {
+    if c.upload_admitted { return true }
+    if b.rate != 0 {
+        // When several peers resume after a quiet period, the first
+        // readable socket could otherwise spend the entire idle burst
+        // before any other socket has a ticket. Keep one block of it.
+        if b.idle {
+            refill(mut b, now)
+            b.credit = std.num.min(b.credit, wire.MAX_BLOCK.to_u64() * SECOND)
+            b.idle = false
+        }
+        let size = block.length.to_u64()
+        if !rate_ready(mut b, mut c.upload_wait, c.token, size, now) { return false }
+        spend(mut b, size)
+    }
+    c.upload_admitted = true
+    true
+}
+
+// A waiting ticket is free to cancel. Once admitted, the read counts
+// against that turn even if abandoned, just like a download request.
+// Refunding later could add a second burst after refill or a rate cut.
+priv fn withdraw_upload(mut pool: Pool, mut c: ChannelState) {
+    if c.upload_wait.ticket != 0 { pool.upload.delay = 0 }
+    // CANCEL can arrive in the same poll that woke this queue head.
+    if pool.upload.turn == c.token { pool.upload.turn = 0 }
+    c.upload_admitted = false
+    c.upload_wait = RateWait {}
+    release_read(mut pool.budget, mut c.waiting)
+}
+
+@derive(Copy)
+priv struct Candidate {
+    wait: RateWait = RateWait {}
+    token: u64 = 0
+    index: u64 = 0
+    more: bool = false
+}
+
+priv fn consider(mut c: Candidate, w: RateWait, token: u64, index: u64) {
+    if w.ticket == 0 { return }
+    if c.wait.ticket != 0 {
+        c.more = true
+        if c.wait.ticket < w.ticket { return }
+    }
+    c.wait = w
+    c.token = token
+    c.index = index
+}
+
+priv fn grant(mut b: Pacer, c: Candidate, now: u64) -> bool {
+    b.delay = 0
+    if c.wait.ticket == 0 { b.queued = false; return false }
+    // A lower rate can shrink the maximum HTTP range between turns.
+    b.delay = time_for(mut b, std.num.min(c.wait.bytes, b.burst), now)
+    if b.delay > 0 { return false }
+    b.queued = c.more
+    b.turn = c.token
+    true
+}
+
+priv fn wake_upload(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    e.pool.upload.turn = 0
+    if !e.pool.upload.queued {
+        if e.pool.upload.rate != 0 && e.pool.upload.burst > wire.MAX_BLOCK.to_u64() {
+            e.pool.upload.idle = e.peers.len() > 1 && (for p in e.peers {
+                if !p.data.blocks.is_empty() { break false }
+            } else { true })
+        }
+        return
+    }
+    let c = Candidate {}
+    for i in 0..e.peers.len() {
+        consider(mut c, e.peers[i].data.upload_wait, e.peers[i].token, i)
+    }
+    if !grant(mut e.pool.upload, c, now) { return }
+    e.peers[c.index].data.upload_wait = RateWait {}
+    if (try update_interest(mut e.poll, mut e.peers[c.index])).is_err() { disconnect(mut e, c.index) }
+}
+
+priv fn resume_requests(mut f: Fetch, now: u64) {
+    let w = f.limited
+    f.limited = RateWait {}
+    // Exclude only the time spent waiting for local credit with no data
+    // outstanding. A stalled remote request must still reach its timeout.
+    if w.ticket != 0 && f.pending.is_empty() {
+        f.progress += now.saturating_sub(std.num.max(w.since, f.progress))
+    }
+}
+
+// A rotating source can take back its upload slot before we can afford
+// the first block. Preserve its place across that choke, even if an empty
+// assembly is released. Only eligible requests compete for credit.
+priv fn suspend_requests(mut f: Fetch, now: u64) {
+    if f.limited.ticket == 0 { return }
+    f.suspended_ticket = f.limited.ticket
+    resume_requests(mut f, now)
+}
+
+priv fn request_credit(mut b: Pacer, mut f: Fetch, token: u64, size: u64, now: u64) -> bool {
+    let order = std.mem.replace(mut f.suspended_ticket, 0)
+    if !rate_ready(mut b, mut f.limited, token, size, now) {
+        if order != 0 {
+            f.limited.ticket = order
+            b.delay = 0
+        }
+        return false
+    }
+    spend(mut b, size)
+    true
+}
+
+priv fn stalled(f: Fetch, now: u64) -> bool {
+    if f.index.is_none() && f.racing.is_none() { return false }
+    if awaiting_unchoke(f) { return false }
+    let until = if f.limited.ticket != 0 && f.pending.is_empty() { f.limited.since } else { now }
+    until.saturating_sub(f.progress) >= 30 * SECOND
+}
+
+priv fn wake_download(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    e.pool.download.turn = 0
+    if !e.pool.download.queued { return }
+    let c = Candidate {}
+    for i in 0..e.peers.len() {
+        consider(mut c, e.peers[i].data.fetch.limited, e.peers[i].token, i)
+    }
+    for i in 0..e.ranges.len() {
+        consider(mut c, e.ranges[i].limited, WEB_BASE | e.ranges[i].generation, i)
+    }
+    if !grant(mut e.pool.download, c, now) { return }
+    let i = c.index
+    if c.token >= WEB_BASE {
+        // Keep the original range size until web_credit spends the grant.
+        e.ranges[i].limited.ticket = 0
+        return
+    }
+    resume_requests(mut e.peers[i].data.fetch, now)
+    let .Some(job) = e.peers[i].job else { return }
+    request_more(mut e.peers[i].data, e.jobs[job], mut e.pool.download, now)
+    if (try update_interest(mut e.poll, mut e.peers[i])).is_err() { disconnect(mut e, i) }
+}
+
+priv fn paced_wait(pool: Pool, maximum: u64) -> u64 {
+    let delay = maximum
+    if pool.upload.queued { delay = std.num.min(delay, pool.upload.delay) }
+    if pool.download.queued { delay = std.num.min(delay, pool.download.delay) }
+    delay
+}

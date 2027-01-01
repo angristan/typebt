@@ -145,8 +145,8 @@ class Relay:
                     return
         self.forward(raw, outgoing)
 
-    def pump(self, done):
-        deadline = time.monotonic() + LIMIT
+    def pump(self, done, *, timeout=LIMIT):
+        deadline = time.monotonic() + timeout
         while not done():
             if time.monotonic() >= deadline:
                 raise TimeoutError("µTP transfer deadline")

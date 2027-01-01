@@ -1,0 +1,127 @@
+namespace typebtd
+
+test "speed limit saves preserve interface requirements and fence uncertain directory sync" {
+    for at in 2..=3 {
+        provide { std.sim.SimDisk() } {
+            provide { std.sys.SimFs } {
+                let lib = Library { state: "", allowed: "/data" }
+                lib.manifest.version = 4
+                lib.manifest.interface = "lo"
+                let l = session.Limits { upload_kib_s: 333, download_kib_s: 999 }
+                assert !std.json.encode(lib.manifest).contains("limits")
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+                assert (try save_limits(mut lib, l)).is_err()
+                assert lib.manifest.limits.is_none() && lib.manifest.version == 4
+                assert lib.unconfirmed == (at == 3)
+                if at == 3 {
+                    let visible = std.json.decode<Manifest>(std.sys.Fs.read_text("/session.json")?)?
+                    assert visible.limits == .Some(l) && visible.version == 6 && visible.interface == "lo"
+                } else { assert !std.sys.Fs.exists("/session.json")? }
+            }
+        }
+    }
+}
+
+test "ambiguous speed limits never become an accepted update" {
+    let tail = r#""download_kib_s":0,"version":"0123456789abcdef"}"#
+    let valid = "{\"upload_kib_s\":1,$tail"
+    assert std.json.decode<control.LimitChange>(valid)?.upload_kib_s == 1
+    let cases: Vec<str> = [
+        "{$tail", "{\"upload_kib_s\":1,\"other\":0,$tail",
+        "{\"upload_kib_s\":1,\"upload_kib_s\":2,$tail",
+        "{\"upload_kib_s\":1,\"upload_kib_\\u0073\":2,$tail",
+        "{\"upload_kib_s\":-1,$tail", "{\"upload_kib_s\":1.0,$tail",
+        "{\"upload_kib_s\":1e2,$tail", "$valid{}"
+    ]
+    for bad in cases { assert (try std.json.decode<control.LimitChange>(bad)).is_err() }
+}
+
+priv fn large_request(mut out: std.bytes.Bytes, piece: u32, length: u32) {
+    out.push_u32_be(13)
+    out.push_byte(6)
+    out.push_u32_be(piece)
+    out.push_u32_be(0)
+    out.push_u32_be(length)
+}
+
+test "three paced readers retain access to a deferred fill after the previous read is cancelled" {
+    provide { std.sys.Host, std.os.Libc, storage.PublishPosix, swarmnet.Device.Live } {
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.reset()
+            let tmp = std.r#test.TempDir.new_in("/tmp", "typebt-paced")?
+            defer tmp.close_quiet()
+            // Two pieces cannot fit in the 64 MiB incremental read pool.
+            let width: u64 = 33 * 1024 * 1024
+            let size = 4 * width + 16383
+            let fd = std.sys.Fs.open(tmp.join("x")?, .ReadWriteCreateNew)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, size)?
+            let raw = std.bytes.Bytes.new()
+            raw.push_str("d4:infod6:lengthi${size}e4:name1:x12:piece lengthi${width}e6:pieces100:")
+            let hash = std.crypto.sha1(std.bytes.Bytes.zeroed(width))
+            for _ in 0..4 { raw.push_bytes(hash) }
+            raw.push_bytes(std.crypto.sha1(std.bytes.Bytes.zeroed(16383)))
+            raw.push_str("ee")
+            let e = session.Engine.open(std.sys.SocketAddr.localhost(0))?
+            defer { let _ = try e.close() }
+            let job = session.Job.new(torrent.inspect(raw)?, tmp.path(), .Seed, .None)?
+            for _ in 0..1024 { if job.state == .Checking { job.step_verify()? } }
+            assert job.state == .Seeding
+            e.add(move job)?
+            e.set_limits(session.Limits { upload_kib_s: 16, download_kib_s: 0 }, std.sys.Clock.now())?
+            let peers = Vec.new_linear<std.os.Fd>()
+            defer { for peer in move peers { std.sys.Net.close_quiet(move peer) } }
+            for _ in 0..4 { peers.push_linear(std.sys.Net.connect(e.bind, .None)?) }
+            e.tick(1_000_000)?
+            for i in 0..4 {
+                let input = std.bytes.Bytes.new()
+                input.push_str("\x13BitTorrent protocol")
+                input.push_u64_be(0)
+                input.push_bytes(e.jobs[0].meta.info_hash)
+                input.push_str("-PY0001-12345678901${i}")
+                input.push_str("\x00\x00\x00\x01\x02")
+                std.sys.Net.send(peers[i], input)?
+            }
+            e.tick(1_000_000)?
+            // Spend the initial burst on the direct tail and a one-byte
+            // request that starts a large read, then queue three others.
+            let request = std.bytes.Bytes.new()
+            large_request(mut request, 4, 16383)
+            one_byte(mut request, 6, 0, 0)
+            std.sys.Net.send(peers[0], request)?
+            e.tick(1_000_000)?
+            assert e.jobs[0].cache_misses == 2 && e.jobs[0].rates.uploaded == 16383
+            for i in 1..4 {
+                request.clear()
+                large_request(mut request, i.to_u32(), 16384)
+                std.sys.Net.send(peers[i], request)?
+            }
+            e.tick(1_000_000)?
+            assert e.jobs[0].requests == 5
+            // The first grant arrives before the cancelled fill is
+            // dropped. Its owner must be able to use the next read turn.
+            request.clear()
+            one_byte(mut request, 8, 0, 0)
+            std.sys.Net.send(peers[0], request)?
+            for step in 1..4 {
+                std.sys.Clock.Test.advance(std.time.seconds(1))
+                e.tick(1_000_000)?
+                assert e.jobs[0].canceled == 1
+                for _ in 0..12 {
+                    if e.jobs[0].cache_misses == 2 + step { break }
+                    e.tick(0)?
+                }
+                assert e.jobs[0].cache_misses == 2 + step
+                for _ in 0..180 {
+                    e.tick(0)?
+                    if e.jobs[0].rates.uploaded == 16383 + step * 16384 { break }
+                }
+                assert e.jobs[0].rates.uploaded == 16383 + step * 16384
+            }
+            let snapshot = e.observations(std.sys.Clock.now(), true)
+            let a = snapshot.take(e.jobs[0])
+            assert a.peers.len() == 4 && a.pending == 0 && !a.upload_limited && a.io.reads == 0
+            assert e.jobs[0].cache_misses == 5
+        }
+    }
+}

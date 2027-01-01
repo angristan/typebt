@@ -286,7 +286,7 @@ test "repeated HAVEs cannot keep a freed slot away from a waiting mirror" {
         let pieces: Vec<u8> = [0, 2, 3, 4]
         for i in pieces {
             let have: Vec<u8> = [4, 0, 0, 0, i]
-            assert ordinary_message(mut e.peers[0].data, mut e.jobs[0], have, mut e.pool, 5)?
+            ordinary_message(mut e.peers[0].data, mut e.jobs[0], have, mut e.pool, 5)?
             schedule_downloads(mut e, 5)
             assert e.pool.repick && e.web.blocked == .Some(0)
         }

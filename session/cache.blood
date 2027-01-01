@@ -48,6 +48,11 @@ priv struct Pool {
     slots: u64 = 0
     repick: bool = false
     waiter: Option<WaitingPiece> = .None
+    deferred: u64 = 0
+    released: bool = false
+    returning: Option<ReturnTurn> = .None
+    preemptions: u64 = 0
+    preempted_bytes: u64 = 0
     reading: u64 = 0
     turn: Option<ReadTurn> = .None
     handoff: bool = false
@@ -59,6 +64,9 @@ priv struct Pool {
     next_read: u64 = 0
     next_write: u64 = 0
     budget: ReadBudget = ReadBudget {}
+    upload_slots: UploadSlots = UploadSlots {}
+    upload: Pacer = Pacer {}
+    download: Pacer = Pacer {}
 }
 
 // Keys are local generation numbers, never hashes supplied by a peer. Both

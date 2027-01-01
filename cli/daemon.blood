@@ -8,6 +8,8 @@ priv struct Command {
     viewer: bool = false
     body: str = ""
     priority: Option<control.PriorityChange> = .None
+    limits: LimitOptions = LimitOptions {}
+    limit_version: str = ""
 }
 
 priv fn command(args: [str]) -> Command needs { std.sys.Fs, std.sys.Stdio } fails { Usage, std.sys.IoError } {
@@ -39,6 +41,8 @@ priv fn command(args: [str]) -> Command needs { std.sys.Fs, std.sys.Stdio } fail
         cmd.path = "/v1/transfers/${args[1]}/${args[0]}"
         cmd.post = true
         i = 2
+    } else if args[0] == "limits" {
+        cmd.path = "/v1/limits"
     } else if args[0] == "metrics" {
         cmd.path = "/metrics"
     } else if args[0] != "status" { fail Usage {} }
@@ -56,7 +60,12 @@ priv fn command(args: [str]) -> Command needs { std.sys.Fs, std.sys.Stdio } fail
                 i += 1
                 offset = .Some(file_index(args[i])?)
             }
-            "--version" if (args[0] == "priority" || control.action(args[0])) &&
+            "--upload-kib-s" | "--download-kib-s" if args[0] == "limits" && i + 1 < args.len() => {
+                limit_option(mut cmd.limits, args[i], args[i + 1])?
+                cmd.post = true
+                i += 1
+            }
+            "--version" if (args[0] == "priority" || args[0] == "limits" || control.action(args[0])) &&
                 i + 1 < args.len() && version.is_empty() => {
                 i += 1
                 if !control.hex(args[i], 16) { fail Usage {} }
@@ -80,7 +89,10 @@ priv fn command(args: [str]) -> Command needs { std.sys.Fs, std.sys.Stdio } fail
     }
     if cmd.state.is_empty() { fail Usage {} }
     if args[0] == "files" { cmd.path = file_path(args[1], offset ?? 0) }
-    if args[0] == "priority" {
+    if args[0] == "limits" {
+        if (cmd.post && cmd.viewer) || (!cmd.post && !version.is_empty()) { fail Usage {} }
+        cmd.limit_version = move version
+    } else if args[0] == "priority" {
         cmd.priority = .Some(control.PriorityChange {
             index: file_index(args[2])?, priority: args[3].clone(), version: move version
         })
@@ -132,6 +144,9 @@ priv fn status(body: [u8]) needs { std.sys.Stdio } fails { std.json.Bad, std.sys
     let observed = root.field("observed_ms")?.as_u64()?
     let transfers = root.field("transfers")?
     std.sys.Stdio.write_out("Observed $observed ms since epoch\n")?
+    if root.opt_field("limits")? is .Some(l) {
+        show_limits(read_limits(l.raw()?)?, false)?
+    }
     if root.opt_str("interface")? is .Some(name) {
         let note = if root.opt_str("interface_status")? == .Some("held") {
             "required; swarm stopped, retrying on the same port"
@@ -176,6 +191,17 @@ priv fn remote(args: [str]) -> u8
     fails { Usage, std.sys.IoError } {
     let cmd = command(args)?
     let op = if cmd.post { control.Operation.Write } else if cmd.viewer { control.Operation.View } else { control.Operation.Read }
+    if cmd.post && args[0] == "limits" {
+        let current = control.request(cmd.state, .Read, cmd.path, "")?
+        if current.status != 200 { return remote_error(current)? }
+        let edit = read_limits(current.body)?
+        if !cmd.limit_version.is_empty() && cmd.limit_version != edit.version {
+            fail std.sys.io(.Invalid, "speed limits changed; read the current limits and try again")
+        }
+        if cmd.limits.upload is .Some(value) { edit.upload_kib_s = value }
+        if cmd.limits.download is .Some(value) { edit.download_kib_s = value }
+        cmd.body = std.json.encode(edit)
+    }
     if cmd.priority is .Some(request) {
         let edit = request
         if edit.version.is_empty() {
@@ -194,6 +220,8 @@ priv fn remote(args: [str]) -> u8
         if cmd.json { std.sys.Stdio.write_out("\n")? }
     } else if cmd.post {
         std.sys.Stdio.write_out("Accepted.\n")?
+    } else if args[0] == "limits" {
+        show_limits(read_limits(response.body)?, true)?
     } else if args[0] == "files" {
         show_files(response.body) catch {
             std.json.Bad { .. } => fail std.sys.io(.Invalid, "daemon file list")

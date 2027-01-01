@@ -47,7 +47,7 @@ priv fn race_block(c: ChannelState, j: Job, now: u64) -> Option<wire.Block> {
 priv fn idle_helper(c: ChannelState, block: wire.Block, v2: bool) -> bool {
     let i = block.index.to_u64()
     // A hybrid's v1 range can include padding omitted by the v2 picker.
-    c.v2 == v2 && c.fetch.racing.is_none() && c.fetch.index.is_none() && !c.fetch.writing &&
+    c.v2 == v2 && c.fetch.racing.is_none() && c.fetch.index.is_none() && c.fetch.hold == .None &&
         c.fetch.tx.is_empty() && c.fetch.pending.is_empty() && c.fetch.retry.is_empty() &&
         !c.fetch.retired.contains(block) && bit(c.fetch.available, i) && permitted(c.fetch, i) &&
         c.tx.len() <= READ_QUANTUM
@@ -86,6 +86,11 @@ priv fn start_endgames(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Pol
             if n == i || e.peers[n].job != .Some(job) || e.peers[n].phase != .Ready ||
                 !idle_helper(e.peers[n].data, block, e.peers[i].data.v2) { continue }
             let helper = e.peers[n].token
+            // A speculative duplicate can use spare bandwidth, but never
+            // join the queue ahead of a transfer waiting for its own data.
+            if e.pool.download.queued || e.pool.download.turn != 0 ||
+                time_for(mut e.pool.download, block.length.to_u64(), now) != 0 { continue }
+            spend(mut e.pool.download, block.length.to_u64())
             start_race(mut e.peers[i].data.fetch, mut e.pool.endgames, key, block, owner, helper)
             join_race(mut e.peers[n].data.fetch, helper, block, now)
             if (try update_interest(mut e.poll, mut e.peers[n])).is_err() {

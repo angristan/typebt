@@ -37,7 +37,13 @@ priv fn receive(mut s: State, move reply: Reply, now: u64) {
     match move reply {
         .Files | .PageFailed => ()
         .Data(data) => accept(mut s, move data, now)
+        .LimitsChanged => {
+            s.resync = true
+            s.draft.stale = true
+            s.notice = "Speed limits changed. Nothing was saved."
+        }
         .Accepted => {
+            if s.panel is .Limits { s.panel = .Activity }
             if s.panel is .AddForm {
                 s.start_paused = false
                 clear_discovery(mut s)
@@ -69,6 +75,9 @@ priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
     let main = ui.key("root").child("main")
     if msg is .Find { cmds.focus(main.child("toolbar").child("query")) }
     if msg is .Open(.AddForm) { cmds.focus(main.child("inspector").child("paths").child("torrent").child("metadata")) }
+    if msg is .Open(.Limits) && writable(s) {
+        cmds.focus(main.child("inspector").child("limits").child("download").child("input").child("value"))
+    }
     if msg is .Submit {
         if submit_import(mut s) is .Some(field) {
             let form = main.child("inspector")
@@ -179,14 +188,14 @@ priv fn captured_priorities(s: State, scene: ui.Scene<Msg>, page: FilePage) -> s
 }
 
 @derive(Copy)
-priv enum Capture { None, Activity, Files, Priorities, Dark, Add, AddError, Magnet, Trackers, Peers, CompactPeers }
+priv enum Capture { None, Activity, Limits, Files, Priorities, Dark, Add, AddError, Magnet, Trackers, Peers, CompactPeers }
 
 priv fn run(move target: Endpoint, path: str, viewer: bool, capture: Capture) -> u8
     needs { ui.WindowHost, std.sys.Stdio, std.sys.Threads, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let peers = capture is .Peers || capture is .CompactPeers
     let add = capture is .Add || capture is .AddError || capture is .Magnet
     let files = capture is .Files || capture is .Priorities
-    let compact = capture is .Priorities || capture is .CompactPeers || add || capture is .Trackers
+    let compact = capture is .Limits || capture is .Priorities || capture is .CompactPeers || add || capture is .Trackers
     let width: f32 = if compact { 960.0 } else { 1320.0 }
     let height: f32 = if compact { 640.0 } else { 840.0 }
     let window = ui.Window.open(width, height, "TypeBT · Transfers", .Light,
@@ -219,6 +228,16 @@ priv fn run(move target: Endpoint, path: str, viewer: bool, capture: Capture) ->
     loop {
         let now = std.sys.Clock.now()
         if pump(mut s, requests, replies, now) {
+            if capture is .Limits && writable(s) && !(s.panel is .Limits) {
+                // Older review fixtures have no limits. Never submit the preview.
+                if !s.data.limits.is_set() {
+                    s.data.limits = .Set(Limits { download_kib_s: 0, upload_kib_s: 512, version: "0123456789abcdef" })
+                }
+                update(mut s, .Open(.Limits))
+                update(mut s, .Limit(true, "8192"))
+                update(mut s, .Limit(false, "1024"))
+                if pending_limits(s).is_none() { update(mut s, .Limit(false, "2048")) }
+            }
             if peers && s.online && !(s.panel is .Peers) { update(mut s, .Open(.Peers)) }
             if add && writable(s) && !(s.panel is .AddForm) {
                 update(mut s, .Open(.AddForm))
@@ -257,7 +276,8 @@ priv fn run(move target: Endpoint, path: str, viewer: bool, capture: Capture) ->
             if now - started > 10_000_000_000 || !s.page_error.is_empty() { break }
             let ready = if files {
                 !s.selected.is_empty() && s.fetching.is_none() && !need_page(s)
-            } else if add { s.panel is .AddForm }
+            } else if capture is .Limits { s.panel is .Limits && pending_limits(s).is_some() }
+            else if add { s.panel is .AddForm }
             else if capture is .Trackers { s.panel is .Trackers && !s.selected.is_empty() }
             else if peers { s.panel is .Peers && !s.selected.is_empty() }
             else { s.history.len() >= 3 || s.data.transfers.is_empty() }
@@ -294,6 +314,7 @@ pub fn main() -> u8 {
         let extra = render && args.len() == 5
         let capture: Capture = if extra {
             match args[4] {
+                "--limits" => .Limits
                 "--peers" => .Peers
                 "--compact-peers" => .CompactPeers
                 "--files" => .Files

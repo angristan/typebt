@@ -1,0 +1,68 @@
+namespace wire
+
+// Keep the advertised 32 requests inline. A peer can pipeline more,
+// especially without BEP 10. Store only their descriptors so the next
+// CANCEL, NotInterested or download reply is still handled in wire order.
+// The extra deque allocates only when the inline queue is full.
+priv const UPLOAD_QUEUE_LIMIT: u64 = 1024
+
+pub struct UploadQueue {
+    priv ready: Queue = Queue.new()
+    priv extra: std.VecDeque<Block> = std.VecDeque.new()
+}
+
+pub fn UploadQueue.new() -> UploadQueue { UploadQueue {} }
+
+pub fn UploadQueue.len(q: UploadQueue) -> u64 { q.ready.len() + q.extra.len() }
+pub fn UploadQueue.is_empty(q: UploadQueue) -> bool { q.ready.is_empty() }
+pub fn UploadQueue.front(q: UploadQueue) -> Option<Block> { q.ready.front() }
+
+pub fn UploadQueue.payload_bytes(q: UploadQueue) -> u64 {
+    let bytes = q.ready.payload_bytes()
+    for i in 0..q.extra.len() {
+        if q.extra.get(i) is .Some(b) { bytes += b.length.to_u64() }
+    }
+    bytes
+}
+
+priv fn UploadQueue.deferred(q: UploadQueue, block: Block) -> bool {
+    for i in 0..q.extra.len() {
+        if q.extra.get(i) is .Some(b) && b == block { return true }
+    }
+    false
+}
+
+pub fn UploadQueue.offer(mut q: UploadQueue, block: Block) -> Admission {
+    let result = q.ready.offer(block)
+    if result != .Full { return result }
+    if q.deferred(block) { return .Duplicate }
+    if q.len() == UPLOAD_QUEUE_LIMIT { return .Full }
+    q.extra.push_back(block)
+    .Accepted
+}
+
+// A vacancy always goes to the oldest deferred request. Consequently a
+// nonempty extra deque implies a full inline queue, including after CANCEL.
+priv fn UploadQueue.promote(mut q: UploadQueue) {
+    if q.extra.pop_front() is .Some(next) { let _ = q.ready.push(next) }
+}
+
+pub fn UploadQueue.pop(mut q: UploadQueue) -> Option<Block> {
+    let first = q.ready.pop()
+    if !q.extra.is_empty() { q.promote() }
+    first
+}
+
+pub fn UploadQueue.cancel(mut q: UploadQueue, block: Block) -> bool {
+    if q.ready.cancel(block) {
+        q.promote()
+        return true
+    }
+    if !q.deferred(block) { return false }
+    let count = q.extra.len()
+    for _ in 0..count {
+        let .Some(b) = q.extra.pop_front() else { break }
+        if b != block { q.extra.push_back(b) }
+    }
+    true
+}

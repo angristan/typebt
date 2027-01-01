@@ -18,6 +18,16 @@ pub struct PeerInfo {
     pub down_rate: u64
     pub uploaded: u64
     pub downloaded: u64
+    @std.Json(omit_empty)
+    pub upload_limited: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub download_limited: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub waiting_for_buffer: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub waiting_for_unchoke: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub waiting_for_slot: Option<bool> = .None
 }
 
 pub struct Activity {
@@ -27,6 +37,12 @@ pub struct Activity {
     pub pending: u64 = 0
     pub outstanding: u64 = 0
     pub download_queued: u64 = 0
+    pub upload_limited: bool = false
+    priv waiting_slots: u64 = 0
+    priv choked_partials: u64 = 0
+    priv buffer_waiters: u64 = 0
+    pub download_limited: bool = false
+    pub web_limited: bool = false
     pub connecting: u64 = 0
     pub unchoked: u64 = 0
     priv connected: u64 = 0
@@ -68,6 +84,10 @@ priv fn channel_activity(mut a: Activity, c: ChannelState, now: u64) -> (u64, u6
         a.sending = true
     }
     let queued = queued_requests(c.fetch)
+    if upload_limited(c) { a.upload_limited = true }
+    if c.slot is .Waiting { a.waiting_slots += 1 }
+    if awaiting_unchoke(c.fetch) { a.choked_partials += 1 }
+    if c.fetch.limited.ticket != 0 { a.download_limited = true }
     a.download_queued += queued
     if c.fetch.pending.len() > queued && recent(now, c.last_download) { a.receiving = true }
     let pending = c.blocks.len() + if c.payload_end > c.sent { 1 } else { 0 }
@@ -76,13 +96,14 @@ priv fn channel_activity(mut a: Activity, c: ChannelState, now: u64) -> (u64, u6
     (pending, peer_queue(mut a.io, c))
 }
 
-priv fn observe_peer(mut a: Activity, p: Peer, now: u64, details: bool) {
+priv fn observe_peer(mut a: Activity, p: Peer, now: u64, details: bool, waiting: bool) {
     if p.phase != .Ready {
         a.connecting += 1
         return
     }
     let c = p.data
     let (pending, pending_bytes) = channel_activity(mut a, c, now)
+    if waiting { a.buffer_waiters += 1 }
     if !details { return }
     let transport = "tcp"
     let retries: u64 = 0
@@ -100,6 +121,11 @@ priv fn observe_peer(mut a: Activity, p: Peer, now: u64, details: bool) {
         protocol: if c.v2 { "v2" } else { "v1" },
         address: p.addr.text(), direction: if p.direction == .Inbound { "inbound" } else { "outbound" },
         interested: c.interested, unchoked: c.unchoked, pending, pending_bytes,
+        upload_limited: if upload_limited(c) { .Some(true) } else { .None },
+        download_limited: if c.fetch.limited.ticket != 0 { .Some(true) } else { .None },
+        waiting_for_buffer: if waiting { .Some(true) } else { .None },
+        waiting_for_unchoke: if awaiting_unchoke(c.fetch) { .Some(true) } else { .None },
+        waiting_for_slot: if c.slot is .Waiting { .Some(true) } else { .None },
         up_rate: c.rates.up_rate, down_rate: c.rates.down_rate,
         uploaded: c.rates.uploaded, downloaded: c.rates.downloaded
     })
@@ -113,7 +139,19 @@ pub fn Engine.observations(e: Engine, now: u64, details: bool) -> Observations {
         let .Some(index) = p.job else { continue }
         let slot = batch.live.ensure(e.jobs[index].generation, Activity {})
         let rows = batch.live.values_view_mut()
-        observe_peer(mut rows[slot], p, now, details)
+        let waiting = match p.data.fetch.hold {
+            .Capacity { piece, .. } | .Probing { piece, .. } =>
+                e.jobs[index].state == .Downloading && needs_room(e.pool, e.jobs[index], piece)
+            _ => waiting_for_pool(e.pool, p.data, e.jobs[index])
+        }
+        observe_peer(mut rows[slot], p, now, details, waiting)
+    }
+    for r in e.ranges {
+        if r.limited.ticket == 0 { continue }
+        let slot = batch.live.ensure(r.generation, Activity {})
+        let rows = batch.live.values_view_mut()
+        rows[slot].download_limited = true
+        rows[slot].web_limited = true
     }
     batch
 }
@@ -240,7 +278,17 @@ pub fn Engine.metrics(e: Engine, now: u64) -> std.bytes.Bytes {
     let pending: u64 = 0
     let outstanding: u64 = 0
     let queued: u64 = 0
+    let limited_up: u64 = 0
+    let limited_down: u64 = 0
+    let buffer_waiters: u64 = 0
+    let choked_partials: u64 = 0
+    let slot_waiters: u64 = 0
     for a in batch.live.values_view() {
+        buffer_waiters += a.buffer_waiters
+        choked_partials += a.choked_partials
+        slot_waiters += a.waiting_slots
+        if a.upload_limited { limited_up += 1 }
+        if a.download_limited { limited_down += 1 }
         interested += a.interested
         pending += a.pending
         outstanding += a.outstanding
@@ -287,6 +335,10 @@ pub fn Engine.metrics(e: Engine, now: u64) -> std.bytes.Bytes {
     out.push_str("typebt_transfers{state=\"downloading\"} $downloading\ntypebt_transfers{state=\"paused\"} $paused\n")
     out.push_str("typebt_transfers{state=\"error\"} $errors\ntypebt_transfers{state=\"complete\"} $complete\n")
     upload_gauges(mut out, states)
+    metric(mut out, "upload_limit_bytes_per_second", "gauge", "Session upload limit in bytes/s, zero when unlimited.", e.pool.upload.rate)
+    metric(mut out, "download_limit_bytes_per_second", "gauge", "Session download limit in bytes/s, zero when unlimited.", e.pool.download.rate)
+    metric(mut out, "upload_limited_transfers", "gauge", "Transfers waiting for upload credit or a rate-limited slot.", limited_up)
+    metric(mut out, "download_limited_transfers", "gauge", "Transfers waiting for download credit.", limited_down)
     out.push_str("# HELP typebt_peers Handshaken peers by connection initiator.\n# TYPE typebt_peers gauge\n")
     out.push_str("typebt_peers{direction=\"inbound\"} $incoming\ntypebt_peers{direction=\"outbound\"} $outgoing\n")
     metric(mut out, "utp_closing", "gauge", "µTP streams awaiting terminal acknowledgements.", closing)
@@ -300,6 +352,8 @@ pub fn Engine.metrics(e: Engine, now: u64) -> std.bytes.Bytes {
     metric(mut out, "utp_size_reductions_total", "counter", "Fresh µTP DATA payload reductions after a local size error.", e.datagrams.reductions)
     metric(mut out, "utp_timeouts_total", "counter", "µTP transport timeouts.", e.datagrams.timed_out)
     metric(mut out, "interested_peers", "gauge", "Peers interested in our pieces.", interested)
+    metric(mut out, "upload_slot_limit", "gauge", "Maximum interested readers served concurrently.", e.pool.upload_slots.capacity)
+    metric(mut out, "upload_slot_waiters", "gauge", "Interested readers waiting for a rate-limited upload slot.", slot_waiters)
     metric(mut out, "upload_pending", "gauge", "Unfinished upload requests.", pending)
     metric(mut out, "upload_pending_bytes", "gauge", "Requested upload payload awaiting local transport acceptance.", io.pending_bytes)
     metric(mut out, "upload_buffered_bytes", "gauge", "Unsent payload in partial peer frames, included in pending bytes.", io.buffered_bytes)
@@ -311,6 +365,10 @@ pub fn Engine.metrics(e: Engine, now: u64) -> std.bytes.Bytes {
     metric(mut out, "endgame_helped_total", "counter", "Final blocks delivered first by the additional peer.", e.pool.endgames.helped)
     metric(mut out, "endgame_cancels_total", "counter", "Endgame cancellations queued for outstanding requests.", e.pool.endgames.cancels)
     metric(mut out, "download_slots", "gauge", "Pieces being assembled or committed, including detached writes.", e.pool.slots)
+    metric(mut out, "download_buffer_waiters", "gauge", "Peer connections waiting for a download buffer.", buffer_waiters)
+    metric(mut out, "download_choked_partials", "gauge", "Partial pieces held with no outstanding requests while choked.", choked_partials)
+    metric(mut out, "download_preemptions_total", "counter", "Choked partial pieces discarded to admit other work.", e.pool.preemptions)
+    metric(mut out, "download_preempted_bytes_total", "counter", "Received payload discarded by partial piece preemption.", e.pool.preempted_bytes)
     metric(mut out, "download_reserved_bytes", "gauge", "Payload memory reserved for downloads through storage commit.", e.pool.reserved)
     metric(mut out, "pool_bytes", "gauge", "Payload bytes in cached and assembling pieces.", e.pool.bytes + e.pool.reserved + e.pool.reading)
     metric(mut out, "storage_reads_pending", "gauge", "Partial piece reads waiting for a storage turn.", io.reads)

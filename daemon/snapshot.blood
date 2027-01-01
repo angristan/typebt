@@ -44,6 +44,8 @@ priv fn row(mut out: std.bytes.Bytes, j: session.Job, a: session.Activity, port:
     std.json.push_str(mut out, d.heading)
     out.push_str(",\"inspect\":\"${d.inspect}\"")
     if !d.upload_state.is_empty() { out.push_str(",\"upload_state\":\"${d.upload_state}\"") }
+    if a.upload_limited { out.push_str(",\"upload_limited\":true") }
+    if a.download_limited { out.push_str(",\"download_limited\":true") }
     out.push_str(",\"size\":${j.meta.total},\"verified_bytes\":${j.verified_bytes},\"verified_pieces\":${j.verified_pieces}")
     out.push_str(",\"pieces\":${j.meta.piece_count()},\"piece_length\":${j.meta.piece_length},\"listen_port\":$port")
     out.push_str(",\"up_rate\":${j.rates.up_rate},\"down_rate\":${j.rates.down_rate}")
@@ -77,7 +79,7 @@ priv fn row(mut out: std.bytes.Bytes, j: session.Job, a: session.Activity, port:
         out.push_str(",\"web_seed\":true,\"web_seed_mirrors\":${j.web.mirrors}")
         out.push_str(",\"web_seed_requests\":${j.web.requests},\"web_seed_failures\":${j.web.failures}")
         out.push_str(",\"web_seed_bytes\":${j.web.received},\"web_seed_status\":")
-        std.json.push_str(mut out, j.web.phase.label())
+        std.json.push_str(mut out, if a.web_limited { "Waiting for download credit" } else { j.web.phase.label() })
     }
     out.push_str(",\"peer_list\":")
     out.push_str(std.json.encode(a.peers))
@@ -94,7 +96,7 @@ priv fn row(mut out: std.bytes.Bytes, j: session.Job, a: session.Activity, port:
 }
 
 priv fn snapshot(mut history: SnapshotHistory, e: session.Engine, access: Access, since: str,
-    move cursor: str, observed_ms: u64, now: u64) -> Reply {
+    move cursor: str, observed_ms: u64, now: u64, limit_version: str) -> Reply {
     let tick_ms = now / 1_000_000
     let (base, elapsed) = begin_snapshot(mut history, e, access, since, tick_ms)
     if cursor == since || known_cursor(history, cursor) { return problem(503, "Cannot issue a snapshot cursor.") }
@@ -102,6 +104,7 @@ priv fn snapshot(mut history: SnapshotHistory, e: session.Engine, access: Access
     let batch = e.observations(now, true)
     body.push_str("{\"sequence\":${history.sequence},\"observed_ms\":$observed_ms,\"read_only\":${access == .Viewer},\"paused_import\":true,")
     body.push_str("\"cursor\":\"$cursor\",\"transfer_count\":${e.jobs.len()},")
+    body.push_str("\"limits\":${std.json.encode(limit_view(e, limit_version))},")
     if base != 0 { body.push_str("\"base_cursor\":\"$since\",\"elapsed_ms\":$elapsed,") }
     if e.interface_required() {
         let status = if e.network_held() { "held" } else { "bound" }

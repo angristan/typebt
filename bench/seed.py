@@ -138,7 +138,8 @@ def memory_sender(path, image):
 
 
 @contextmanager
-def seeder(name, binary, image, base):
+def seeder(name, binary, image, base, *, upload_kib_s=0):
+    check(not upload_kib_s or name == "typebt", "sender-side limit requires TypeBT")
     root = base / "source"
     root.mkdir()
     (root / "image.bin").write_bytes(image.data)
@@ -151,6 +152,8 @@ def seeder(name, binary, image, base):
         meta.write_bytes(bencode({b"announce": url.encode(), b"info": image.info}))
         if name == "typebt":
             cmd = [binary, "seed", meta, root, "--listen", HOST + ":0"]
+            if upload_kib_s:
+                cmd.extend(("--upload-kib-s", str(upload_kib_s)))
             with process(cmd, base, stdout=subprocess.PIPE) as child:
                 yield child, listening_port(child.stdout)
                 check(not records, "unexpected direct-mode announce")

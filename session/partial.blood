@@ -1,0 +1,94 @@
+namespace session
+
+// A choked Fast/v2 peer may keep a partially received piece while it
+// owes no replies. Hand the reservation to another source of that piece
+// before considering eviction for unrelated work.
+@derive(Copy, Eq)
+priv enum PartialTurn { Keep, Release, Peer(u64), Mirror }
+
+// A probe proves that another seed can send now, not how long the old
+// seed's rotation takes. If the evicted source returns, give its new
+// competitor longer to make progress before allowing it to evict in
+// turn. Never delay admission to free space or a compatible handoff.
+priv fn preempt_partial(mut f: Fetch, mut j: Job, mut pool: Pool) {
+    pool.preemptions += 1
+    pool.preempted_bytes += f.received
+    f.reclaim_delay = std.num.min(MAX_RECLAIM_DELAY, 2 * f.reclaim_delay)
+    release_fetch(mut f, mut j, mut pool)
+}
+
+priv fn mirror_can_take(e: Engine, job: u64, now: u64) -> bool {
+    let w = e.jobs[job].web
+    e.web.waiting.get(job) && (w.phase == .Waiting || w.phase == .Backoff) && w.due <= now &&
+        e.ranges.len() < WEB_LIMIT && (e.web.blocked.is_none() || e.web.blocked == .Some(job))
+}
+
+priv fn partial_turn(e: Engine, i: u64, job: u64, now: u64) -> PartialTurn {
+    let owner = e.peers[i].data.fetch
+    let .Some(index) = owner.index else { return .Keep }
+    if !awaiting_unchoke(owner) { return .Keep }
+    let age = now.saturating_sub(owner.payload_at)
+    if age < 2 * SECOND { return .Keep }
+    let release = false
+    if e.web.blocked is .Some(other) && e.web.blocked_piece is .Some(piece) &&
+        e.pool.waiter.is_none() && age >= RESUME_GRACE && needs_room(e.pool, e.jobs[other], piece) {
+        release = true
+    }
+    for n in 0..e.peers.len() {
+        let p = e.peers[n]
+        if p.phase != .Ready || n == i { continue }
+        let .Some(other) = p.job else { continue }
+        let f = p.data.fetch
+        if f.index.is_some() || f.racing.is_some() || f.available.is_empty() || !e.jobs[other].active() ||
+            e.jobs[other].state != .Downloading || e.jobs[other].ready_to_publish() { continue }
+        if !can_pick(f) { continue }
+        if other == job && bit(f.available, index) && permitted(f, index) {
+            // A hybrid's v1 range can include padding omitted by v2.
+            if !e.jobs[job].single_source && p.data.v2 == e.peers[i].data.v2 &&
+                f.tx.is_empty() && f.pending.is_empty() && f.retry.is_empty() &&
+                p.data.tx.len() <= READ_QUANTUM { return .Peer(n) }
+            release = true
+        }
+        if !waiting_for_pool(e.pool, p.data, e.jobs[other]) { continue }
+        let .Some(w) = e.pool.waiter else { continue }
+        // Only payload progress extends this grace period. A smaller
+        // job or higher-priority piece can use the space immediately.
+        if probed(owner, f, now) { release = true }
+        if other != job {
+            if e.jobs[other].meta.piece_size(w.index) < owner.bytes.len() { release = true }
+        } else if code(piece_priority(e.jobs[job].order, w.index)) >
+            code(piece_priority(e.jobs[job].order, index)) { release = true }
+    }
+    if mirror_can_take(e, job, now) {
+        if !e.jobs[job].single_source { return .Mirror }
+        release = true
+    }
+    if release { .Release } else { .Keep }
+}
+
+// Transfer the validated request state and sole buffer, leaving the
+// connection's credit, grants and availability with the connection.
+priv fn assist_peer(mut e: Engine, i: u64, n: u64, job: u64, now: u64)
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    let bytes = std.mem.replace(mut e.peers[i].data.fetch.bytes, std.bytes.Bytes.new())
+    let retry = std.mem.replace(mut e.peers[i].data.fetch.retry, wire.Queue.new())
+    let index = std.mem.replace(mut e.peers[i].data.fetch.index, .None)
+    let requested = std.mem.replace(mut e.peers[i].data.fetch.requested, 0)
+    let received = std.mem.replace(mut e.peers[i].data.fetch.received, 0)
+    let payload_at = e.peers[i].data.fetch.payload_at
+    withdraw_waiter(mut e.pool, e.peers[n].token)
+    e.peers[n].data.fetch.hold = .None
+    e.peers[n].data.fetch.bytes = move bytes
+    e.peers[n].data.fetch.retry = move retry
+    e.peers[n].data.fetch.retry_at = now
+    e.peers[n].data.fetch.index = index
+    e.peers[n].data.fetch.requested = requested
+    e.peers[n].data.fetch.received = received
+    e.peers[n].data.fetch.payload_at = payload_at
+    e.peers[n].data.fetch.progress = now
+    e.peers[n].data.fetch.mixed = true
+    e.peers[n].data.fetch.duplicated = true
+    e.pool.repick = true
+    request_more(mut e.peers[n].data, e.jobs[job], mut e.pool.download, now)
+    update_interest(mut e.poll, mut e.peers[n])?
+}

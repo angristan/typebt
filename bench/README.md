@@ -46,6 +46,8 @@ average MiB/s target by delaying each block read until its cumulative deadline.
 A late receiver can catch up in bursts. Socket buffers allow the sender to run
 ahead. Choose a target below the slowest sustained rate, with at most 45 s
 of planned transfer per trial. The handshake and transfer share a 60 s limit.
+These comparisons leave TypeBT's own [session speed limits](../docs/control.md#session-speed-limits)
+disabled. The receiver drives `--rate` identically for every sender.
 
 ## Reading the JSON Lines
 
@@ -102,7 +104,7 @@ the driver reports this as a failed trial.
 [Development scorecard](scorecard.md) · [Library scale](library.md) ·
 [Merkle proof replay](proofs.md) · [Concurrent TCP uploads](fanout.md) ·
 [Resident block costs](requests.md) · [Native TCP receiver](receiver.md) ·
-[Daemon churn](churn.md)
+[Daemon churn](churn.md) · [Paced qBittorrent transfers](reference-limits.md)
 
 ## Sustained cache turnover
 

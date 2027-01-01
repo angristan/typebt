@@ -149,6 +149,61 @@ function showDialog(title,content){
   else dialog.showModal();
 }
 const stamp=()=>observed===null?'No observations':new Date(observed).toLocaleTimeString();
+function speedLimits(){
+  if(!limits)return;
+  const opened=limits;
+  const editable=readOnly===false;
+  const formatted=value=>value?`${count(value)} KiB/s`:'Unlimited';
+  showDialog('Speed limits',`<form id="speed">
+    <p>All transfers share these limits.</p>
+    <div id="current-limits"></div>
+    ${editable?`<div class="endpoints">
+      <label>Upload (KiB/s)<input id="upload-limit" inputmode="numeric" autocomplete="off" aria-describedby="limit-range" value="${opened.upload_kib_s}" autofocus></label>
+      <label>Download (KiB/s)<input id="download-limit" inputmode="numeric" autocomplete="off" aria-describedby="limit-range" value="${opened.download_kib_s}"></label>
+    </div><p id="limit-range">Use whole numbers up to ${count(maxLimit)}. Enter 0 in either field to remove that limit.</p>`:''}
+    <p class="limit-help">TypeBT paces the start of each upload block and each new download request, including web seed ranges. Existing requests can finish, so short bursts are normal. Control traffic is exempt.</p>
+    <p role="status"></p><p role="alert"></p>
+    <div class="modal-end"><button type="button" class="control" data-close>${editable?'Cancel':'Done'}</button>
+    ${editable?'<button class="primary" data-write>Save limits</button>':''}</div></form>`);
+  const form=$('#speed'),save=form.querySelector('[data-write]');
+  const fields=[...form.querySelectorAll('input')];
+  const alert=form.querySelector('[role=alert]');
+  // Refresh the observation independently of the draft and its original version.
+  form.refresh=()=>{
+    update($('#current-limits'),limits?
+      `<span>↑ Upload: <b>${formatted(limits.upload_kib_s)}</b></span><span>↓ Download: <b>${formatted(limits.download_kib_s)}</b></span>`:'');
+    const status=!limits?'Speed limits unavailable.':
+      pending?'Saving limits… Closing this dialog won’t cancel the change.':
+      !online?'Showing the last snapshot. Waiting to reconnect…':
+      !editable?'':readOnly?'Viewer access only.':
+      limits.version!==opened.version?'Limits changed. Reopen to edit the latest values.':
+      awaitingLimits?'Waiting for updated limits…':'';
+    const note=form.querySelector('[role=status]');
+    if(note.textContent!==status)note.textContent=status;
+    if(save)save.disabled=!!status;
+    if(editable)form.querySelector('[data-close]').textContent=pending?'Close':'Cancel';
+    for(const field of fields)field.readOnly=pending||readOnly!==false;
+  };
+  form.refresh();
+  form.oninput=()=>{alert.textContent=''};
+  form.onsubmit=e=>{
+    e.preventDefault();
+    if(!save||save.disabled||!dialog.open)return;
+    for(const field of fields){
+      if(!/^\d+$/.test(field.value)||!validLimit(Number(field.value))){
+        alert.textContent=`Enter a whole number from 0 to ${count(maxLimit)}.`;
+        field.focus();
+        return;
+      }
+    }
+    const [upload_kib_s,download_kib_s]=fields.map(field=>Number(field.value));
+    if(upload_kib_s===opened.upload_kib_s&&download_kib_s===opened.download_kib_s){
+      dialog.close();
+      return;
+    }
+    mutate('limits',null,{upload_kib_s,download_kib_s,version:opened.version});
+  };
+}
 function storageSummary(){
   const total=key=>sum(data,t=>t[key]);
   const queued=key=>sum(data,t=>t.io?.[key]??0);

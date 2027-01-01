@@ -13,6 +13,7 @@ function controls(){
   transferControl(selectedItem());
   $('#viewer').hidden=readOnly!==true;
   for(const button of $$('#add,[data-write]'))button.disabled=!online||pending||readOnly!==false;
+  $('#speed')?.refresh?.();
   if($('#recheck')&&stalePriorities.has(selected))$('#recheck').disabled=true;
 }
 function connection(text,snapshot){
@@ -67,7 +68,7 @@ function reconnect(message=''){
   session++;
   resetFiles();
   stalePriorities.clear();
-  readOnly=null;pausedImport=false;
+  readOnly=null;pausedImport=false;limits=null;awaitingLimits=null;
   if(dialog.open)dialog.close();
   stopReading();
   data=[];positions.clear();aging.clear();cursor=null;resetHistory();observed=null;sequence=null;selected=null;
@@ -148,10 +149,17 @@ async function mutate(action,t,body,cancel){
   try{
     const timeout=AbortSignal.timeout(30000);
     const signal=cancel?AbortSignal.any([cancel,timeout]):timeout;
-    const path=t?`transfers/${t.id}/${action}`:action==='paused'?'transfers/paused':'transfers';
+    const path=action==='limits'?'limits':t?`transfers/${t.id}/${action}`:action==='paused'?'transfers/paused':'transfers';
     await request(path,'POST',signal,body);
     if(owner!==session)return;
     if(form?.isConnected)dialog.close();
+    if(action==='limits'){
+      awaitingLimits=body.version;
+      cursor=null;
+      if(document.body.classList.contains('drawer-open'))menu(false);
+      announce('Session speed limits saved.');
+      return;
+    }
     if(!t){filter='all';$('#q').value='';port.scrollTop=0}
     if(action==='priority'){
       stalePriorities.set(t.id,body.version);
@@ -173,7 +181,10 @@ async function mutate(action,t,body,cancel){
       filePage.controller?.abort();
       filePage={...filePage,ready:false,controller:null,error:null};
     }
-    const message=conflict?`Priority not saved. ${error.message}`:
+    const stale=action==='limits'&&error.status===409;
+    if(stale)awaitingLimits=body.version;
+    const message=stale?'Limits not saved. Another edit changed the session limits.':
+      conflict?`Priority not saved. ${error.message}`:
       cancel?.aborted?'Stopped waiting for metadata. Check the session before retrying.':
       error instanceof ApiError?error.message:'No confirmation received. Check the session before trying again.';
     if(form?.isConnected)form.textContent=message;

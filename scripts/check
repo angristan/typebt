@@ -28,6 +28,8 @@ python3 -I -B tests/test_magnet.py build/typebt
 python3 -I -B tests/test_reference_magnet_v2.py
 python3 -I -B tests/interop.py build/typebt
 python3 -I -B tests/test_daemon.py build/typebtd build/typebt build/index.html
+python3 -I -B tests/test_limits.py build/typebtd build/typebt build/index.html
+python3 -I -B tests/test_download_limits.py build/typebtd build/typebt build/index.html
 python3 -I -B tests/test_snapshots.py build/typebtd build/typebt build/index.html
 python3 -I -B tests/test_priority.py build/typebtd build/typebt build/index.html
 python3 -I -B tests/test_selection.py build/typebtd build/typebt build/index.html
@@ -44,11 +46,18 @@ python3 -I -B tests/test_tracker_udp.py build/typebtd build/typebt build/index.h
 python3 -I -B tests/test_seed_resume.py build/typebtd build/typebt build/index.html
 python3 -I -B tests/test_daemon_magnet.py build/typebtd build/typebt build/index.html
 
+if [[ ${TYPEBT_SLOW:-0} == 1 ]]; then
+  python3 -I -B tests/slow_limits.py build/typebtd build/typebt build/index.html
+fi
 if [[ ${TYPEBT_BROWSER:-0} == 1 ]]; then
   TYPEBTD="$PWD/build/typebtd" node --test web/tests/*.test.cjs
 fi
 if [[ ${TYPEBT_REFERENCE:-0} == 1 ]]; then
   python3 -I -B tests/reference_clients.py all build/typebt
+  python3 -I -B tests/reference_limits.py build/typebt
+  if [[ ${TYPEBT_SLOW:-0} == 1 ]]; then
+    python3 -I -B tests/reference_limits.py build/typebt --kib-s 1
+  fi
   python3 -I -B tests/reference_ipv6.py build/typebt
   python3 -I -B tests/reference_ipv6_utp.py build/typebt
   python3 -I -B tests/reference_swarm.py build/typebtd build/typebt build/index.html

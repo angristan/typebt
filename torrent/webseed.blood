@@ -112,6 +112,13 @@ priv fn webseed_token(s: str) -> bool {
 /// Cap n at WEBSEED_HEAD_LIMIT while reading. On success require exactly
 /// length body bytes; total is the file size, not the torrent size.
 pub fn webseed_head(head: [u8], start: u64, length: u64, total: u64) fails { Error } {
+    let _ = webseed_body_size(head, start, length, total, length)?
+}
+
+/// A paced request may cover only the first part of a larger reservation.
+/// A mirror that ignores Range must supply the entire file, and the caller
+/// must already own all the bytes. A 206 must still match the request.
+pub fn webseed_body_size(head: [u8], start: u64, length: u64, total: u64, reserved: u64) -> u64 fails { Error } {
     let last = webseed_end(start, length, total)?
     if head.len() > WEBSEED_HEAD_LIMIT { fail invalid(0, "web seed head too large") }
     let text = std.text.from_utf8_slice(head) catch { _ => fail invalid(0, "invalid web seed head") }
@@ -121,10 +128,12 @@ pub fn webseed_head(head: [u8], start: u64, length: u64, total: u64) fails { Err
     let status = lines[0]
     let whole = status.starts_with("HTTP/1.1 200 ") || status.starts_with("HTTP/1.0 200 ")
     if whole {
-        if start != 0 || length != total { fail invalid(0, "web seed ignored range") }
+        if start != 0 || total > PIECE_LIMIT { fail invalid(0, "web seed ignored range") }
     } else if !status.starts_with("HTTP/1.1 206 ") && !status.starts_with("HTTP/1.0 206 ") {
         fail invalid(0, "unexpected web seed status")
     }
+    let size = if whole { total } else { length }
+    if size > reserved { fail invalid(0, "web seed exceeds reservation") }
     let sized = false
     let ranged = false
     let encoded = false
@@ -144,7 +153,7 @@ pub fn webseed_head(head: [u8], start: u64, length: u64, total: u64) fails { Err
             let value = std.text.ascii_lower_str(line[colon + 1..].trim())
             match name {
                 "content-length" => {
-                    if sized || value != "$length" { fail invalid(at, "invalid web seed length") }
+                    if sized || value != "$size" { fail invalid(at, "invalid web seed length") }
                     sized = true
                 }
                 "content-range" => {
@@ -174,4 +183,5 @@ pub fn webseed_head(head: [u8], start: u64, length: u64, total: u64) fails { Err
         at += line.len() + 2
     }
     if !sized || (!whole && !ranged) { fail invalid(0, "missing web seed range or length") }
+    size
 }

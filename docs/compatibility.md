@@ -22,7 +22,7 @@ whenever the harness establishes the TCP legs or forwards datagrams.
 | [Private torrents](https://www.bittorrent.org/beps/bep_0027.html) | Import, restoration, tracker authorization and refusal tests in [the daemon suite](../tests/test_daemon.py). Private transfers require tracker opt-in. Tracker switches drop peers. | Manual peers, DHT, PEX and HTTP web seeds are prohibited. No live private tracker has been contacted. |
 | [Peer exchange](https://www.bittorrent.org/beps/bep_0011.html) | [Observed bootstrap connection](../tests/reference_pex.py) in both directions with qBittorrent, independent payload check and fresh disk recheck. | Public transfers, explicit opt-in, bounded contacts, existing peer required. A hybrid offers the v2 upgrade using its v1 identity. |
 | [DHT](https://www.bittorrent.org/beps/bep_0005.html) | [Scripted IPv4 and IPv6 nodes](../tests/test_dht.py) and [a real libtorrent node](../tests/reference_dht.py) test lookup, token exchange, announcement and direct peer connections. Hybrid lookups separate the two swarm hashes. | [Read-only mode](https://www.bittorrent.org/beps/bep_0043.html): TypeBT sends queries and announces to other nodes. It does not answer queries or maintain a public routing table. One explicit same-family bootstrap per job. |
-| [HTTP web seeds](https://www.bittorrent.org/beps/bep_0019.html) | [qBittorrent baseline and TypeBT](../tests/reference_webseed.py) use the same local origin for v1, v2 and hybrid, including escaped paths and a 16 MiB plus 37-byte object. [Fault tests](../tests/test_webseed.py) cover cancellation, stall, corrupt mirrors and partial responses. | One mirror must supply a complete piece even across file boundaries. No redirect, TLS or content encoding. An HTTP 200 response is usable only for a complete file. |
+| [HTTP web seeds](https://www.bittorrent.org/beps/bep_0019.html) | [qBittorrent baseline and TypeBT](../tests/reference_webseed.py) use the same local origin for v1, v2 and hybrid, including escaped paths and a 16 MiB plus 37-byte object. [Fault tests](../tests/test_webseed.py) cover cancellation, stall, corrupt mirrors and partial responses. | One mirror per active batch. A mirror can finish a choked peer's partial piece. No redirect, TLS or content encoding. An HTTP 200 response requires a full-file reservation. |
 | [µTP](https://www.bittorrent.org/beps/bep_0029.html) | [Controlled UDP relay](../tests/reference_utp.py) verifies qBittorrent transfers in both directions under clean and loss profiles. [Local tests](../tests/test_utp.py) cover sequencing, delayed traffic and constrained delivery. | The 1,232-byte UDP payload cap is verified with TypeBT sending. In the libtorrent-sender baseline an oversized 1,241-byte datagram was retransmitted. The reverse capped case remains unresolved. |
 
 [Direct IPv6 TCP tests](../tests/reference_ipv6.py) pair TypeBT with
@@ -86,6 +86,33 @@ assert the lifecycle events TypeBT sends.
   files and 64 MiB per piece. Symlink records and conflicting paths are
   rejected. [Padding](https://www.bittorrent.org/beps/bep_0047.html) is
   virtual. A hybrid must have the same aligned file layout in each format.
+- **Session speed limits:** [TCP and µTP tests](../tests/test_limits.py)
+  cover competing readers, live edits, cancellation and simultaneous
+  transfers with a backlog of upload requests. [Download tests](../tests/test_download_limits.py)
+  exercise shared credit across peer requests and HTTP, including a
+  whole-file HTTP 200 response when the first request asks for a prefix
+  or a hole in a peer's partial piece. They also cover cancellation
+  during handoff, short responses and failed mixed-source verification.
+  [Slow rotation tests](../tests/slow_limits.py) use real TypeBT clients
+  with one upload slot, plus two or five jobs competing for 64 MiB.
+  Scripted Fast peers exercise independent upload schedules, alternating
+  32 MiB pieces with a 64 MiB waiter and an unresponsive source during
+  repeated small commits. [Virtual-clock tests](../session/interest_tests.blood)
+  cover the grace periods, preemption backoff and expiration of a
+  returning peer's turn.
+  Scripted and same-engine handoffs do not establish interoperability
+  with other clients in those cases.
+  [Limits apply to payload admissions](control.md#session-speed-limits).
+  Existing work, control traffic and socket buffers affect instantaneous
+  wire rates. [Paced qBittorrent transfers](../bench/reference-limits.md)
+  cover both payload directions over TCP and µTP through a local relay
+  at 128 KiB/s and 1 KiB/s.
+- **Peer requests:** TypeBT advertises `reqq=32` when negotiating BEP 10.
+  It keeps the first 32 requests inline. A peer can have up to 1,024
+  distinct requests queued before transport. Only the block at the front
+  can start a read. A full queue rejects further requests with BEP 6 or
+  BEP 52. A legacy peer that exceeds the bound is disconnected. This
+  keeps cancellations and download replies moving on the same connection.
 - **Download order:** [scripted peers and an HTTP mirror](../tests/test_priority.py)
   check request order across shared v1 pieces, v2 alignment and hybrid
   padding. Changing a priority preserves admitted work.

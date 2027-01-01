@@ -30,6 +30,22 @@ takes an absolute torrent path or a magnet link. Use an absolute data
 directory. Both paths must be under the daemon's allowed root.
 Press **Ctrl/Cmd+Enter** to submit. **Escape** cancels the form before dispatch.
 
+Choose **Speed limits** below the session rates to see both limits.
+Operators can enter whole numbers from 0 to 4,194,304 KiB/s and press
+**Ctrl/Cmd+Enter** to save both together. Set either value to **0** for
+unlimited speed. If the limits change while you edit, **Reload limits**
+discards your draft and shows the latest settings. Older daemons hide
+this control.
+
+All transfers share the limits. A **cap** beside a transfer or peer rate
+means the daemon is delaying work in that direction. It spaces out the
+start of whole upload blocks and new download requests, including web
+seed ranges. Existing requests can finish, so short bursts are normal.
+Control traffic is exempt. In **Peers**, **Slot queued** means an interested
+reader is waiting for a turn under the upload limit. The download line
+distinguishes a wait for buffer space from a wait for the other peer to
+unchoke a partial piece.
+
 To download part of a torrent, choose **Start paused** and open **Files**.
 Choose **Skip** beside files to omit. Keep at least one nonempty payload
 file. Choose **Low**, **Normal** or **High** to include a file again or
@@ -116,8 +132,11 @@ execution has been verified.
 `desktop/tests/live.py` uses Python's standard library. The helper runs it with
 `--native-actions`, which compiles `tests/commands.blood` alongside a
 temporary copy of the desktop sources. That test drives the desktop reducer
-and transport through add, pause, resume, recheck, remove and a viewer read.
-It also rejects a symlinked state directory. A second disposable daemon
+and transport through a speed limit change when supported. It checks the
+incremental update, a viewer read and rejection of viewer and stale writes.
+The harness restores unlimited rates before the upload review. It also tests
+add, pause, resume, recheck, remove and rejection of a symlinked state
+directory. A second disposable daemon
 seeds two generated downloads. One uses a direct peer and one discovers
 the seed through a local HTTP tracker. A third download uses only HTTP byte
 ranges from a generated loopback mirror. A fourth discovers its peer through
@@ -152,8 +171,11 @@ For example, `desktop/tests/offline --review --utp-peers --daemon /workspace/bui
 uses the specified binary inside Dogrun. A TCP reader and a second µTP
 seed connect to the same transfer. The harness saves `peers.png` at
 1320×840 and `compact-peers.png` at 960×640, both at 2× scale.
+With speed limits available, `waiting-peers.png` and
+`waiting-compact-peers.png` show two Fast peers competing for one upload
+slot. One choked us mid-piece; the other needs its download buffer.
 
-The compact renders (960×640 at 2×) include the download form (`add.png`),
+The compact renders (960×640 at 2×) include the speed limit editor (`limits.png`, with simulated limits on older daemons), the download form (`add.png`),
 a simulated metadata lookup (`magnet.png`) and a fixed long private-torrent warning (`add-error.png`). The native action
 test also checks a real private import rejection. With native actions enabled,
 `dht.png` and `trackers.png` show Discovery for the DHT and web seed downloads.

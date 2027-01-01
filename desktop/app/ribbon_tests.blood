@@ -598,6 +598,10 @@ test "mixed peer rows fit both densities and arrow keys still select transfers" 
     p.utp_rtt_us = .Some(38500)
     p.retransmissions = .Some(2)
     p.utp_window = .Some(16384)
+    p.waiting_for_buffer = true
+    p.waiting_for_slot = true
+    p.upload_limited = true
+    s.data.transfers[0].peer_list[0].waiting_for_unchoke = true
     s.data.transfers[0].peer_list.push(move p)
     s.data.transfers[0].peers = 2
     let second = s.data.transfers[0].clone()
@@ -614,6 +618,9 @@ test "mixed peer rows fit both densities and arrow keys still select transfers" 
         let .Some(address) = scene.rect_of(peer.child("link").child("address")) else { assert false; return }
         let .Some(up) = scene.rect_of(peer.child("link").child("up")) else { assert false; return }
         let .Some(signal) = scene.rect_of(peer.child("metrics").child("signal")) else { assert false; return }
+        let line = if width < 1220.0 { "demand" } else { "metrics" }
+        let assert .Some(wait) = scene.rect_of(peer.child(line).child("wait"))
+        assert wait.w >= 205.0 && wait.x + wait.w <= width && wait.y + wait.h <= 620.0
         assert signal.y + signal.h <= 640.0
         assert address.w >= 125.0 && up.x + up.w <= width && signal.w >= 290.0
         assert scene.rect_of(peer.child("demand")).is_some() == (width < 1220.0)

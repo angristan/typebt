@@ -70,8 +70,15 @@ button,input,a{-webkit-tap-highlight-color:transparent}
 #rates{padding:16px 21px 19px;display:flex;flex-direction:column;gap:6px}
 .rate-key,.rate-line{display:flex;align-items:center;gap:5px;font-size:var(--sm);color:var(--secondary)}
 .rate-key{justify-content:space-between;font-size:var(--xs);color:var(--muted)}
-#storage{display:flex;align-items:center;justify-content:space-between;min-height:28px;font-size:var(--sm);color:var(--secondary);margin-top:4px}
-#storage:hover{color:var(--focus);text-decoration:underline}
+.rate-actions{display:grid;margin-top:4px}
+.rate-actions button{display:flex;align-items:center;justify-content:space-between;min-height:28px;font-size:var(--sm);color:var(--secondary)}
+#limits>span{display:flex;align-items:center;gap:2px}
+.rate-actions button:hover{color:var(--focus);text-decoration:underline}
+#speed p{font-size:var(--sm)}
+#speed .limit-help{margin-top:12px}
+#speed .endpoints{margin:14px 0}
+#current-limits{display:flex;flex-wrap:wrap;gap:4px 16px;margin-top:6px;font-size:var(--sm)}
+#speed [role=status]:not(:empty){margin-top:10px;font-weight:600}
 .storage-summary p{font-size:var(--sm)}
 .storage-summary dl{display:grid;grid-template-columns:1fr max-content;gap:7px 12px;font-size:var(--sm);margin:18px 0 12px}
 .storage-summary dt{color:var(--secondary)}

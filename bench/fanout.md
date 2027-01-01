@@ -176,3 +176,103 @@ followed by the arguments on each line:
 --peers 16 --mib 32 --piece-kib 16 --ranges
 --peers 16 --mib 32 --piece-kib 64 --disjoint --tiny
 ```
+
+## Sharing a paced upload after idle time
+
+`--upload-kib-s` sets one TypeBT limit across all sockets. After a pause,
+the first socket could spend the accumulated credit before others joined
+the queue. On a short transfer that could cover a peer's entire assignment.
+The second preview caps credit on resumption at one 16 KiB block when the
+engine has seen multiple peers, no queued upload waiter and no pending
+block requests. It preserves any shortfall. A lone peer can still use the
+full burst.
+
+Both previews start with one block of credit when enabling the limit.
+Setup and the quiet check before replay give the sender time to refill.
+For a rate of `R` bytes/s the full burst is `floor(R / 20)` bytes,
+clamped to 16 KiB through 4 MiB. The driver allows that full burst at
+the start of **each** phase. After every complete frame it checks:
+
+```text
+aggregate payload received <= burst_bytes + floor(R * elapsed_ns / 1e9)
+```
+
+`min_prefix_spare_bytes` is the smallest margin over all these checks.
+`cap_fraction` divides verified payload by rate times phase duration,
+so startup credit can take it above 1. This checks prefixes from the
+common start. Buffering and receiver scheduling can hide earlier sends;
+the check cannot establish admission times or enforce a sliding window.
+
+`early_finishers` counts peers whose last frame arrived among the first
+half of all frames. `middle_jain` uses frame counts per peer after
+dropping the first and last quarters of arrivals (rounded down). This
+gives all peers the same observation window even when a few finish very
+early. Equal totals in that window can still hide gaps in service.
+
+### Two Linux previews
+
+Each CLI ran four repetitions of five workloads in fixed order with
+1, 16 and 64 peers, each with a fill and replay. **All 240 phases**
+verified one fixture of disjoint payload and passed every prefix check.
+Sender `rchar` matched the fixture size on all 120 fills and was zero
+on all 120 replays.
+
+Across the 80 multi-peer phases per CLI, early finishes fell from 60
+to zero. The lowest `middle_jain` rose from 0.8864 to 1.0000. The most
+payload observed ahead of the rate alone fell from 4,178,624 to 15,971
+bytes. With the idle cap these phases delivered 99.89–100.37% of the
+configured rate. Single-peer phases still reached 114.16% of the rate
+with accumulated credit.
+
+Medians for **64 peers**, prior → idle cap. Jain uses completion rates.
+The last first reply includes issuing the initial requests.
+
+| File (MiB) | Cap (MiB/s) | Piece (KiB) | Phase | Jain | Last first reply (ms) | % of cap | Sender CPU (ms) |
+| ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| 4 | 8 | 64 | Fill | 0.0344 → 0.9859 | 120.44 → 125.15 | 104.01 → 100.36 | 18.0 → 17.5 |
+| 4 | 8 | 64 | Replay | 0.0508 → 0.9859 | 120.08 → 125.27 | 104.71 → 100.34 | 8.1 → 9.8 |
+| 32 | 8 | 64 | Fill | 0.9987 → 0.9999 | 125.39 → 125.15 | 100.32 → 100.04 | 124.6 → 128.7 |
+| 32 | 8 | 64 | Replay | 0.9928 → 0.9999 | 126.44 → 125.22 | 100.60 → 100.04 | 67.8 → 73.0 |
+| 32 | 64 | 1024 | Fill | 0.9961 → 0.9997 | 13.64 → 16.59 | 103.26 → 100.03 | 57.7 → 61.1 |
+| 32 | 64 | 1024 | Replay | 0.0572 → 0.9998 | 16.49 → 16.79 | 104.92 → 100.01 | 24.3 → 19.8 |
+| 32 | 256 | 16 | Fill | 0.9592 → 0.9995 | 3.53 → 5.00 | 112.77 → 99.95 | 63.5 → 64.6 |
+| 32 | 256 | 16 | Replay | 0.1982 → 0.9996 | 4.46 → 5.09 | 114.07 → 99.89 | 15.7 → 16.4 |
+| 64 | 128 | 64 | Fill | 0.9887 → 0.9999 | 12.34 → 8.78 | 103.37 → 100.00 | 180.4 → 114.4 |
+| 64 | 128 | 64 | Replay | 0.9665 → 0.9999 | 9.01 → 9.08 | 105.35 → 99.99 | 45.3 → 35.7 |
+
+At 8 MiB/s each peer needed just four blocks on the 4 MiB fixture.
+The prior fill had a median of three early finishers, yet its median
+`middle_jain` was already 0.9481. With 32 MiB at the same rate, peers
+needed 32 blocks each over roughly four seconds. Neither preview had
+early finishes there. Sharing credit more evenly can cost time: on the
+4 MiB fill the last first reply took about 5 ms longer and pooled p99
+latency rose from 476 to 493 ms.
+
+These peers competed for a single seed with no connection churn, held
+readers or other transfers in the workload. The runs cannot establish
+fairness under changing demand or isolate competing host load. Sender
+CPU (`schedstat`) varied widely: the four prior 64 MiB fills at 64 peers
+used 107–260 ms. The two series were separate, and the second tree also
+simplified TCP poll interest updates. They give no clear CPU trend or
+isolated estimate of the cost of the idle check.
+
+Preview Git trees and corresponding CLI SHA-256:
+
+- Prior: `73dbbc2f7be8aaf2b6a4a28931e98e695cdcb3b3`,
+  `a4479ceba6f2529b35d9599e69d7acea31aa818fde222d348c957fd0f6f28eae`
+- Idle cap: `2a9ff42e5b17ab97cd57630181fe7539b9ea85a3`,
+  `89df5dec2565683f4087d035135c2b615688b069c6654c8be0c9404b2d7685e4`
+
+Run once per CLI with the same driver (Python 3.14.10 in these runs).
+Each triple gives fixture MiB, upload KiB/s and piece KiB:
+
+```sh
+dogrun --no-cache --packages python3 -- bash -eu -c '
+  for round in 1 2 3 4; do
+    for profile in 4:8192:64 32:8192:64 32:65536:1024 32:262144:16 64:131072:64; do
+      IFS=: read -r size rate piece <<< "$profile"
+      python3 -I -B bench/fanout.py build/typebt --disjoint --depth 32 \
+        --mib "$size" --upload-kib-s "$rate" --piece-kib "$piece"
+    done
+  done'
+```

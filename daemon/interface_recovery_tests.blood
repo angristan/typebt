@@ -17,7 +17,7 @@ priv fn held_snapshot(e: session.Engine, holds: u64 = 1) -> bool needs { std.sys
     let now = std.sys.Clock.now()
     let metrics = e.metrics(now).to_str()?
     let history = SnapshotHistory {}
-    let body = snapshot(mut history, e, .Viewer, "", "aaaaaaaaaaaaaaaa", 0, now).body.to_str()?
+    let body = snapshot(mut history, e, .Viewer, "", "aaaaaaaaaaaaaaaa", 0, now, "1234567890abcdef").body.to_str()?
     metrics.contains("typebt_interface_bound 0\n") && metrics.contains("typebt_interface_required 1\n") &&
         metrics.contains("typebt_interface_holds_total $holds\n") &&
         metrics.contains("typebt_upload_transfers{state=\"interface\"} 1\n") &&
@@ -52,7 +52,7 @@ priv fn recovery_check(protocol: session.PeerProtocol)
     e.tick(0)?
     assert !e.network_held() && e.interface_bound()
     let history = SnapshotHistory {}
-    let live = snapshot(mut history, e, .Viewer, "", "aaaaaaaaaaaaaaaa", 0, std.sys.Clock.now())
+    let live = snapshot(mut history, e, .Viewer, "", "aaaaaaaaaaaaaaaa", 0, std.sys.Clock.now(), "1234567890abcdef")
     assert live.status == 200
     // A client that misses the entire hold must also get a complete list.
     let missed = history.clone()
@@ -64,7 +64,7 @@ priv fn recovery_check(protocol: session.PeerProtocol)
     }
     assert e.network_held() && !e.interface_bound() && e.interface_required()
     assert held_snapshot(e)?
-    let held = snapshot(mut history, e, .Viewer, "aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb", 0, std.sys.Clock.now())
+    let held = snapshot(mut history, e, .Viewer, "aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb", 0, std.sys.Clock.now(), "1234567890abcdef")
     assert !held.body.to_str()?.contains("base_cursor") && held.body.to_str()?.contains("\"interface_status\":\"held\"")
     assert e.jobs[0].verified_bytes == 1 && e.jobs[0].rates.up_rate == 0
     std.sys.Net.set_nonblocking(before, true)?
@@ -97,9 +97,9 @@ priv fn recovery_check(protocol: session.PeerProtocol)
     std.sys.Clock.Test.advance(std.time.seconds(2))
     e.tick(0)?
     assert e.interface_bound() && e.bind == bound
-    let restored = snapshot(mut history, e, .Viewer, "bbbbbbbbbbbbbbbb", "cccccccccccccccc", 0, std.sys.Clock.now())
+    let restored = snapshot(mut history, e, .Viewer, "bbbbbbbbbbbbbbbb", "cccccccccccccccc", 0, std.sys.Clock.now(), "1234567890abcdef")
     assert !restored.body.to_str()?.contains("base_cursor") && restored.body.to_str()?.contains("\"interface_status\":\"bound\"")
-    let late = snapshot(mut missed, e, .Viewer, "aaaaaaaaaaaaaaaa", "dddddddddddddddd", 0, std.sys.Clock.now())
+    let late = snapshot(mut missed, e, .Viewer, "aaaaaaaaaaaaaaaa", "dddddddddddddddd", 0, std.sys.Clock.now(), "1234567890abcdef")
     assert !late.body.to_str()?.contains("base_cursor") && late.body.to_str()?.contains("\"interface_status\":\"bound\"")
     let after = std.sys.Net.connect(bound, .None)?
     defer std.sys.Net.close_quiet(move after)

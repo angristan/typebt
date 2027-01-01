@@ -29,12 +29,13 @@ test "upload turns cap same-piece bursts after a blocked asynchronous miss and p
         // The large piece goes through the incremental reader. The short
         // final piece takes the direct path in the middle of a send turn.
         let width: u64 = 2 * 1024 * 1024
-        let image = Vec.filled<u8>(width + 1, 0)
+        let image = Vec.filled<u8>(width + 2, 0)
         for i in 0..96 { image[i] = i.to_u8() }
         image[width] = 241
+        image[width + 1] = 242
         std.sys.Fs.write(tmp.join("x")?, image)?
         let raw = std.bytes.Bytes.new()
-        raw.push_str("d4:infod6:lengthi${width + 1}e4:name1:x12:piece lengthi${width}e6:pieces40:")
+        raw.push_str("d4:infod6:lengthi${width + 2}e4:name1:x12:piece lengthi${width}e6:pieces40:")
         raw.push_bytes(std.crypto.sha1(image.view_of()[0..width]))
         raw.push_bytes(std.crypto.sha1(image.view_of()[width..]))
         raw.push_str("ee")
@@ -57,28 +58,32 @@ test "upload turns cap same-piece bursts after a blocked asynchronous miss and p
         for i in 0..96 {
             let tail = i == 42 || i == 75
             let piece: u32 = if tail { 1 } else { 0 }
-            let at = if tail { 0 } else { i.to_u32() }
+            let at = if i == 42 { 0 } else if i == 75 { 1 } else { i.to_u32() }
             one_byte(mut input, 6, piece, at)
             if i == 31 {
                 // A duplicate must not block a cancellation behind it.
                 one_byte(mut input, 6, 0, 26)
                 one_byte(mut input, 8, 0, 7)
             }
+            // Both short-piece requests are still pending in the overflow
+            // queue. The repeated offset must not earn a third response.
+            if i == 75 { one_byte(mut input, 6, 1, 0) }
             if i == 7 { continue }
             one_byte(mut expected, 7, piece, at)
-            expected.push_byte(if tail { 241 } else { i.to_u8() })
+            expected.push_byte(if tail { image[width + at.to_u64()] } else { i.to_u8() })
         }
         std.sys.Net.send(peer, input)?
         std.sys.Net.set_nonblocking(peer, true)?
         provide { StallPiece } {
             for _ in 0..128 {
                 e.tick(1_000_000)?
-                if e.jobs[0].requests == 34 { break }
+                let progress = e.observations(std.sys.Clock.now(), false)
+                if e.jobs[0].requests == 96 && progress.take(e.jobs[0]).io.buffered_bytes == 1 { break }
             }
         }
         let observed = e.observations(std.sys.Clock.now(), true)
         let blocked = observed.take(e.jobs[0])
-        assert blocked.pending == 33 && blocked.io.pending_bytes == 33 && blocked.io.buffered_bytes == 1
+        assert blocked.pending == 95 && blocked.io.pending_bytes == 95 && blocked.io.buffered_bytes == 1
         assert e.jobs[0].rates.uploaded == 0 && e.jobs[0].canceled == 1
         assert e.jobs[0].cache_misses == 1 && e.jobs[0].cache_hits == 0
         let got = std.bytes.Bytes.new()
@@ -98,7 +103,7 @@ test "upload turns cap same-piece bursts after a blocked asynchronous miss and p
         assert got.len() == 68 + expected.len() && std.bytes.eq(got.view_range(68, got.len()), expected)
         assert e.jobs[0].requests == 96 && e.jobs[0].rates.uploaded == 95
         assert e.jobs[0].cache_hits == 93 && e.jobs[0].cache_misses == 2
-        assert e.jobs[0].seed_read_bytes == width + 1
+        assert e.jobs[0].seed_read_bytes == width + 2
         let final = e.observations(std.sys.Clock.now(), true)
         let done = final.take(e.jobs[0])
         assert done.pending == 0 && done.io.pending_bytes == 0 && done.io.buffered_bytes == 0

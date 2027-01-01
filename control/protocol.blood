@@ -20,6 +20,14 @@ pub struct PriorityChange {
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LimitChange {
+    pub upload_kib_s: u64
+    pub download_kib_s: u64
+    pub version: str
+}
+
+@derive(std.Json)
 pub struct ActionVersion {
     pub version: str
 }

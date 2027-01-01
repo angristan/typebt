@@ -1,0 +1,48 @@
+namespace typebtd
+
+priv fn limit_view(e: session.Engine, version: str) -> control.LimitChange {
+    let limits = e.limits()
+    control.LimitChange {
+        upload_kib_s: limits.upload_kib_s, download_kib_s: limits.download_kib_s, version: version.clone()
+    }
+}
+
+priv fn save_limits(mut lib: Library, limits: session.Limits) needs { std.sys.Fs }
+    fails { std.sys.IoError } {
+    let before = lib.manifest.limits
+    let version = lib.manifest.version
+    lib.manifest.version = if lib.manifest.interface.is_empty() { 5 } else { 6 }
+    lib.manifest.limits = .Some(limits)
+    save(mut lib) catch {
+        err => {
+            lib.manifest.limits = before
+            lib.manifest.version = version
+            fail err
+        }
+    }
+}
+
+priv fn change_limits(mut lib: Library, mut e: session.Engine, body: [u8]) -> Reply
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let update = std.json.decode_bytes<control.LimitChange>(body) catch {
+        std.json.Bad {} => return problem(400, "Supply both speed limits and the current version.")
+    }
+    let next = session.Limits { upload_kib_s: update.upload_kib_s, download_kib_s: update.download_kib_s }
+    if !control.hex(update.version, 16) { return problem(400, "Invalid speed limit version.") }
+    if !next.valid() { return problem(400, "Use 0 to 4194304 KiB/s. Zero means unlimited.") }
+    if update.version != lib.limit_version { return problem(409, "Speed limits changed. Refresh and try again.") }
+    if next == e.limits() { return ack() }
+    let version = new_version() catch { std.sys.IoError {} => return problem(503, "Cannot refresh speed limits.") }
+    save_limits(mut lib, next) catch {
+        std.sys.IoError {} => return problem(503, "Could not confirm the speed limit change.")
+    }
+    e.set_limits(next, std.sys.Clock.now()) catch {
+        std.sys.IoError {} => {
+            lib.unconfirmed = true
+            return problem(500, "Restart the daemon to reload the saved session.")
+        }
+    }
+    lib.limit_version = move version
+    lib.revision += 1
+    ack()
+}

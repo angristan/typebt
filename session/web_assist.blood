@@ -1,0 +1,146 @@
+namespace session
+
+// The peer has no outstanding requests. Its retry queue holds all holes
+// below requested; the unrequested suffix is one more hole. Coalesce
+// adjacent ranges so a mirror can finish the piece with at most one GET
+// per gap and file, subject to the normal request credit.
+@derive(Copy)
+priv struct WebGap { start: u64, end: u64 }
+
+@derive(Copy)
+priv struct FileRetry { resume: u64, end: u64 }
+
+// A 200 in response to a hole can conflict with the offset or overlap
+// blocks already received. Discard that response. Only a reservation
+// covering the entire file can restart from zero with fresh credit.
+priv fn can_retry_file(p: WebPipe, head: [u8]) -> bool {
+    if p.batch.owner.is_none() || p.batch.whole.is_some() || p.start > p.batch.filled ||
+        p.total > p.batch.total - (p.batch.filled - p.start) { return false }
+    if !std.bytes.starts_with(head, "HTTP/1.1 200 ") && !std.bytes.starts_with(head, "HTTP/1.0 200 ") { return false }
+    (try torrent.webseed_body_size(head, 0, p.total, p.total, p.total)).is_ok()
+}
+
+priv fn retry_file(mut p: WebPipe) {
+    let start = p.batch.filled - p.start
+    p.batch.whole = .Some(FileRetry { resume: p.batch.filled, end: start + p.total })
+    p.batch.filled = start
+}
+
+priv fn assist_batch(mut c: ChannelState, j: Job, index: u64) -> WebBatch {
+    let b = WebBatch {
+        first: index, width: j.meta.piece_length, total: c.fetch.bytes.len(), owner: .Some(c.token)
+    }
+    let retry = std.mem.replace(mut c.fetch.retry, wire.Queue.new())
+    let holes: Vec<WebGap> = []
+    while retry.pop() is .Some(block) {
+        let start = block.begin.to_u64()
+        holes.push(WebGap { start, end: start + block.length.to_u64() })
+        let _ = c.fetch.retry.push(block)
+    }
+    holes.sort_by { a, b => a.start.cmp(b.start) }
+    if c.fetch.requested < b.total { holes.push(WebGap { start: c.fetch.requested, end: b.total }) }
+    for gap in holes {
+        let n = b.gaps.len()
+        if n > 0 && b.gaps[n - 1].end == gap.start { b.gaps[n - 1].end = gap.end }
+        else { b.gaps.push(gap) }
+    }
+    b.gaps.reverse()
+    // The batch alone owns the bytes and reservation until commit or
+    // rollback. Disconnecting this peer cannot release either one.
+    b.pieces.push(std.mem.replace(mut c.fetch.bytes, std.bytes.Bytes.new()))
+    c.fetch.index = .None
+    c.fetch.hold = .Mirror
+    move b
+}
+
+priv fn assist_web(mut e: Engine, i: u64, job: u64, index: u64) {
+    let batch = assist_batch(mut e.peers[i].data, e.jobs[job], index)
+    let _ = e.web.waiting.clear(job)
+    if e.web.blocked == .Some(job) { e.web.blocked = .None }
+    if e.jobs[job].web.extent_first != index || e.jobs[job].web.extent_pieces != 1 {
+        e.jobs[job].web.tried = 0
+    }
+    e.jobs[job].web.extent_first = index
+    e.jobs[job].web.extent_pieces = 1
+    e.jobs[job].web.phase = .Fetching
+    e.ranges.push_linear(WebPipe {
+        id: e.jobs[job].id.clone(), generation: e.jobs[job].generation, batch: move batch
+    })
+}
+
+// Advance past data we already own only between responses. This keeps
+// HTTP byte accounting independent of the gaps in the destination.
+priv fn next_gap(mut b: WebBatch) {
+    if b.owner.is_none() { return }
+    if b.whole is .Some(file) {
+        if b.filled < file.end { return }
+        b.whole = .None
+    }
+    while !b.gaps.is_empty() {
+        let gap = b.gaps[b.gaps.len() - 1]
+        if b.filled < gap.end {
+            b.filled = std.num.max(b.filled, gap.start)
+            return
+        }
+        let _ = b.gaps.try_pop()
+    }
+    b.filled = b.total
+}
+
+priv fn web_room(b: WebBatch) -> u64 {
+    if b.whole is .Some(file) { return file.end - b.filled }
+    let end = if b.gaps.is_empty() { b.total } else { b.gaps[b.gaps.len() - 1].end }
+    end - b.filled
+}
+
+// Every hole below the HTTP cursor is filled. A short response can end
+// within a block: keep whole blocks and re-request the incomplete one.
+priv fn restore_assist(mut f: Fetch, mut b: WebBatch, now: u64) -> bool {
+    let .Some(bytes) = b.pieces.try_pop() else { return false }
+    f.index = .Some(b.first)
+    f.bytes = move bytes
+    f.progress = now
+    // A truncated full-file response can have filled every hole before
+    // the missing suffix. Roll this response back to its original cursor:
+    // verification must never depend on an incompletely framed final GET.
+    if b.whole is .Some(file) { b.filled = file.resume }
+    let before = f.received
+    let retry = std.mem.replace(mut f.retry, wire.Queue.new())
+    while retry.pop() is .Some(block) {
+        if block.begin.to_u64() + block.length.to_u64() <= b.filled {
+            f.received += block.length.to_u64()
+        } else { let _ = f.retry.push(block) }
+    }
+    let complete = b.filled - b.filled % wire.MAX_BLOCK.to_u64()
+    if complete > f.requested {
+        f.received += complete - f.requested
+        f.requested = complete
+    }
+    if f.received > before {
+        f.mixed = true
+        f.duplicated = true
+        f.payload_at = now
+    }
+    true
+}
+
+priv fn finish_assist(mut e: Engine, job: u64, mut b: WebBatch, restore: bool, now: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll } {
+    let .Some(token) = b.owner else { return false }
+    for i in 0..e.peers.len() {
+        if e.peers[i].token != token || e.peers[i].job != .Some(job) ||
+            e.peers[i].phase != .Ready || e.peers[i].data.fetch.hold != .Mirror { continue }
+        e.peers[i].data.fetch.hold = .None
+        e.pool.repick = true
+        if restore && restore_assist(mut e.peers[i].data.fetch, mut b, now) {
+            request_more(mut e.peers[i].data, e.jobs[job], mut e.pool.download, now)
+            if (try update_interest(mut e.poll, mut e.peers[i])).is_err() { disconnect(mut e, i) }
+            return true
+        }
+        e.peers[i].data.fetch.retry = wire.Queue.new()
+        e.peers[i].data.fetch.requested = 0
+        e.peers[i].data.fetch.received = 0
+        break
+    }
+    false
+}

@@ -36,7 +36,7 @@ commands load credentials from files.
 
 Use one HTTP/1.1 request per connection. Send request bodies as UTF-8
 JSON with `Content-Type: application/json` and `Content-Length` in bytes.
-Imports and priority edits require a body. Pause, resume, recheck and
+Imports, priority edits and speed limit changes require a body. Pause, resume, recheck and
 remove accept an optional version.
 The server closes each connection. Chunked requests,
 upgrades and compressed bodies are unsupported.
@@ -45,6 +45,8 @@ upgrades and compressed bodies are unsupported.
 | --- | --- |
 | `GET /v1/snapshot` | Current session, observation time and access mode |
 | `GET /v1/snapshot?since=CURSOR` | Updated transfer rows, or a full snapshot if the cursor is no longer usable |
+| `GET /v1/limits` | Both session speed limits and their current version |
+| `POST /v1/limits` | `{"ok":true}` after accepting both limits together |
 | `GET /v1/transfers/ID/files?offset=N` | Up to 128 files starting at zero-based index N |
 | `GET /metrics` | Prometheus text when `--metrics` is enabled |
 | `POST /v1/transfers` | `{"ok":true}` after saving and admitting the transfer |
@@ -248,6 +250,101 @@ counts all missing torrent bytes. Reaching 100% of a selection only
 qualifies for `completed` if every torrent piece was verified. Removal
 preserves the published files and private directory.
 
+### Session speed limits
+
+`GET /v1/limits` returns the same object as `limits` in every full and
+incremental snapshot. Both roles can read it. If an older daemon omits
+this field, the graphical clients hide the editor.
+
+```json
+{
+  "upload_kib_s": 4096,
+  "download_kib_s": 16384,
+  "version": "0123456789abcdef"
+}
+```
+
+An operator can change either or both values and send the entire object
+to `POST /v1/limits`. Use integers from 0 to 4,194,304 KiB/s. Zero means
+unlimited. All three fields are required. Duplicate or unknown fields
+return 400. The daemon saves a change before applying it.
+
+Use the **limits** version you read, a string of 16 lowercase hex digits.
+It changes on edit or restart, independently of transfer versions and
+snapshot cursors. A matching write of unchanged values leaves it intact.
+A stale write returns 409. Fetch the latest limits and review both values
+before resubmitting. Never retry a conflict automatically.
+
+The CLI reads the latest pair before an edit and keeps any direction
+you omit. Add `--version HEX` to require the version you saw earlier:
+
+```sh
+typebt limits --state DIR --viewer --json
+typebt limits --state DIR --upload-kib-s 1024 --version 0123456789abcdef
+```
+
+Replace the example version with the value from the first command. The
+second command uses the operator credential. `--viewer` is read-only.
+
+All transfers share two independent allowances. Each starts at 16 KiB
+when enabled and accrues up to 50 ms of payload at the configured rate,
+with a 16 KiB minimum and a 4 MiB maximum. When several connected peers
+resume after all upload queues empty, the first reader can spend at most
+16 KiB of accumulated credit. Waiting channels take turns in order.
+A whole 16 KiB block can take 16 seconds to earn at 1 KiB/s.
+
+- Uploads spend credit when a block enters the read scheduler. A cache
+  miss, partial send or transport retransmission retains that admission.
+  Cancellation before admission costs nothing. An admitted request keeps
+  its charge even if canceled.
+- Downloads spend credit on new peer requests, including retries and
+  endgame duplicates, and HTTP ranges. A mirror that ignores `Range`
+  can supply a whole file only if the batch reserves every byte of it.
+  TypeBT then paces reads from that response using the same allowance.
+- Existing requests can finish after a rate change. Transport buffers can
+  absorb a burst or delay delivery. The limits govern application payload;
+  headers, control traffic, discovery and retransmissions can consume
+  additional network bandwidth. The rate samples use **bytes/s**.
+
+Below 64 KiB/s, the session gives one upload slot per KiB/s to interested
+readers. At 1 KiB/s, for example, three readers sharing each block round
+could wait 48 seconds between replies. Giving one reader the slot lets
+it receive a block every 16 seconds while the others stay choked. Under
+contention, a busy slot rotates after 48 seconds. A reader with no work
+yields after three seconds. If it missed that opportunity, its next idle
+turn can last 18 seconds to accommodate a download limit at the other end.
+With slot limits active, choked requests cannot use Allowed Fast grants.
+TypeBT finishes any partially sent frame and explicitly rejects the
+remaining queued requests for peers supporting BEP 6 or BEP 52.
+
+On download, a Fast or v2 peer that chokes us still owes a reply to each
+request it received. The 30-second progress timeout covers unanswered
+requests. When none remain, TypeBT can keep a partial piece and hand its
+buffer to another compatible peer or an HTTP mirror. The mirror requests
+missing ranges. If it returns a whole file, a retry from offset zero
+requires room for that entire file within the reservation. The retry
+keeps blocks already received, even where the response overlaps them.
+If a mixed piece fails verification, TypeBT retries from a single source
+before assigning blame.
+
+When another piece needs the same space, TypeBT can temporarily withdraw
+interest so the source can offer its slot elsewhere. A peer waiting for a
+comparable piece can ask again once it has waited 66 seconds and the
+choked owner has gone that long without receiving data. To displace the
+partial, the peer must have permission to send and the owner must still
+be stuck. After losing a partial, that connection's own wait to displace
+a competitor doubles, up to 3,072 seconds. A successful piece commit
+resets it. This gives independent upload schedules time to rotate. It
+cannot guarantee progress through arbitrarily long chokes. Smaller jobs
+and higher-priority pieces can get space sooner.
+
+Free space is usable immediately. When active pieces start finishing,
+the oldest deferred peer can have up to five seconds to regain permission,
+even if more space must still drain. For example, two 32 MiB pieces
+could otherwise refill in turn and indefinitely delay a 64 MiB one.
+If the peer misses that opportunity, smaller pieces can keep flowing.
+A later unchoke lets the peer compete again.
+
 ### Required interface
 
 On Linux, start `typebtd` with `--interface lo` to require device binding.
@@ -263,12 +360,16 @@ separate state directory for an unpinned experiment.
 | --- | --- | --- |
 | Original file order or priority changes only | 1 | 2 |
 | Supports file selection | 3 | 4 |
+| Supports file selection and requires saved speed limits | 5 | 6 |
 
 The first import that allows selection upgrades 1 to 3 or 2 to 4.
-Adding a pin upgrades 1 to 2 or 3 to 4. A missing or unrecognized
-interface in 2 or 4 stops startup. Older binaries reject unsupported
-versions. Legacy paused transfers remain locked. The daemon keeps the
-upgraded version after removal. Published subsets use the internal
+The first speed limit change upgrades an unpinned session to 5 or a
+pinned session to 6. Adding a pin upgrades 1 to 2, 3 to 4 or 5 to 6.
+A missing or unrecognized interface in 2, 4 or 6 stops startup. Versions
+5 and 6 require both saved rates, including when both are zero. Older
+versions default to unlimited. Older binaries reject unsupported versions.
+Legacy paused transfers remain locked. The daemon keeps the upgraded
+version after removal or clearing limits. Published subsets use the internal
 manifest mode `selected`; only `seed` and `download` are valid imports.
 
 The session snapshot includes `"interface":"lo"` and
@@ -318,7 +419,7 @@ and desktop clients poll once a second while connected. The CLI asks for
 a full list each time you run `status`.
 
 A snapshot contains `sequence`, `observed_ms` (Unix milliseconds),
-`read_only`, `paused_import`, `transfers`, `transfer_count` and `cursor`.
+`read_only`, `paused_import`, `limits`, `transfers`, `transfer_count` and `cursor`.
 The sequence advances across all clients and resets on restart. Gaps are
 normal. `transfer_count` is the size of the whole library, up to 10,000.
 The cursor is an opaque string of 16 lowercase hex digits. Older daemons
@@ -373,6 +474,12 @@ between observations can be absent. [Measurement procedure](../bench/library.md)
   Received bytes include HTTP bodies and data awaiting verification.
   Rates are bytes per second. Transfer and peer samples have independent
   time windows. A zero rate immediately after connecting is inconclusive.
+- `upload_limited` and `download_limited` appear as `true` on a transfer
+  or peer while work is waiting for session credit in that direction.
+  `upload_limited` also includes waits for a rate-limited upload slot.
+  Both can appear together. HTTP waits appear on the transfer and set
+  `web_seed_status` to `Waiting for download credit`. Other peers may
+  still be moving data. A configured limit alone sets neither flag.
 - `peers` counts handshaken peers; `connecting` counts unfinished handshakes
   and connections. `interested` counts demand for our data. `unchoked`
   counts interested peers with an upload slot. `pending` counts unfinished
@@ -384,6 +491,11 @@ between observations can be absent. [Measurement procedure](../bench/library.md)
   (`v1` or `v2`), rates, totals, interest, slot and queue state. µTP adds
   retransmissions, `utp_rtt_us` and `utp_window` in bytes. Ignore µTP
   fields for TCP and treat a zero RTT as unavailable.
+- A peer can report `waiting_for_slot: true` when queued for an upload
+  slot. `waiting_for_buffer: true` means a missing piece cannot fit in
+  the download pool. `waiting_for_unchoke: true` means TypeBT is holding
+  a partial piece and the peer owes no replies and forbids new requests
+  for it. The daemon omits these flags when false.
 - Tracker fields report counts, outcomes and a short status. Enabled
   discovery methods add `pex_*`, `web_seed_*` or `dht_*` observations.
   A DHT reply can be a protocol error. A confirmed announce means a node
@@ -412,6 +524,7 @@ uploads from cache.
 | `no_peers` | No handshaken peers or connections in progress. Demand is unknown. |
 | `reading` | A verified cache fill is in progress for an upload or proof. |
 | `transport` | A partially sent block still has payload awaiting local transport capacity. |
+| `rate_limit` | At least one peer is waiting for session upload credit or a rate-limited slot. |
 | `sending` | The local transport accepted payload less than one second ago for a connected peer with interest or an Allowed Fast grant. |
 | `pending` | At least one upload request is unfinished. |
 | `proofs` | A peer is waiting for a Merkle proof. |
@@ -498,7 +611,7 @@ Successful writes return HTTP 200 and `{"ok":true}`. Errors normally
 return `{"ok":false,"error":"…"}`. Check status before decoding. Common
 statuses are 400 for invalid options or paths, 401 for a missing or invalid
 credential, 403 for denied access or origin, 404 for an unknown route or
-job, 409 for a duplicate, occupied destination, full session or exhausted
+job, 409 for a stale version, duplicate, occupied destination, full session or exhausted
 metadata budget, and 503 for temporary overload, magnet timeout or
 persistence problems. After a lost reply or a failed persistence operation,
 read a fresh snapshot before deciding whether to repeat the operation.
@@ -525,7 +638,7 @@ removing a transfer and reset on process restart. Gauges describe current
 work. Labels cover bounded state, snapshot kind and direction values. Per-transfer and
 per-peer observations stay in the authenticated API.
 
-`typebt_upload_transfers{state="…"}` counts transfers by the 13
+`typebt_upload_transfers{state="…"}` counts transfers by the 14
 `upload_state` values above. Every scrape includes zero counts. The
 sum equals the combined `typebt_transfers` counts for `seeding`,
 `sharing` and `downloading` in that scrape.
@@ -539,6 +652,11 @@ generation on the daemon; the client may disconnect before delivery.
 | Question | Measurements |
 | --- | --- |
 | Are peers requesting data? | `typebt_peers`, `typebt_interested_peers`, `typebt_requests_total`, `typebt_upload_pending`, `typebt_proofs_pending` |
+| What limits apply? | `typebt_upload_limit_bytes_per_second` and `typebt_download_limit_bytes_per_second` show the configured rates in bytes/s, zero when unlimited. |
+| How many transfers are waiting on a limit? | `typebt_upload_limited_transfers` and `typebt_download_limited_transfers` count waits even when another condition takes precedence in `upload_state`. |
+| How many readers can send requests? | `typebt_upload_slot_limit` gives the session maximum (64 with unlimited speed). `typebt_upload_slot_waiters` counts interested readers queued by that limit. |
+| Which downloads need room or a new turn? | `typebt_download_buffer_waiters` counts peer connections waiting for memory or an assembly slot. `typebt_download_choked_partials` counts partial pieces held while waiting for permission to continue. |
+| Did another download displace a choked piece? | `typebt_download_preemptions_total` counts discarded partial pieces. `typebt_download_preempted_bytes_total` counts the payload they had received. Handing the same buffer to another source increments neither counter. |
 | Have we sent our download requests? | `typebt_download_pending` includes `typebt_download_queued`. Subtract the latter to count requests fully accepted by the local transport. |
 | How much payload is waiting for transport capacity? | `typebt_upload_pending_bytes` includes `typebt_upload_buffered_bytes`. `typebt_utp_buffered_bytes` counts data already accepted by µTP, including framing. |
 | Did the kernel reject a µTP packet as too large? | `typebt_utp_size_errors_total` counts `EMSGSIZE` in the stream send loop. `typebt_utp_size_reductions_total` counts retries scheduled with smaller, previously unsent DATA. Neither measures silent drops or path MTU. |

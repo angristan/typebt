@@ -93,6 +93,7 @@ priv fn reserve_download(mut pool: Pool, size: u64) -> bool {
 priv fn release_download(mut pool: Pool, size: u64) {
     pool.slots -= 1
     pool.reserved -= size
+    if pool.deferred != 0 { pool.released = true }
     pool.repick = true
 }
 
@@ -107,6 +108,10 @@ priv struct WaitingPiece {
 }
 
 priv fn withdraw_waiter(mut pool: Pool, token: u64) {
+    if pool.returning is .Some(r) && r.token == token {
+        pool.returning = .None
+        pool.repick = true
+    }
     if pool.waiter is .Some(w) && w.token == token {
         pool.waiter = .None
         pool.repick = true
@@ -129,7 +134,7 @@ priv enum Admission { Skip, Searching, Full, Assigned }
 
 priv fn assign(mut c: ChannelState, mut j: Job, mut pool: Pool, now: u64) -> Admission {
     if j.state != .Downloading || !j.active() || j.ready_to_publish() ||
-        c.fetch.index.is_some() || c.fetch.racing.is_some() || c.fetch.writing || c.fetch.available.is_empty() || (c.fetch.choked && c.fetch.allowed.is_empty()) {
+        c.fetch.index.is_some() || c.fetch.racing.is_some() || !can_pick(c.fetch) || c.fetch.available.is_empty() || (c.fetch.choked && c.fetch.allowed.is_empty()) {
         return .Skip
     }
     let count = j.meta.piece_count()
@@ -147,6 +152,7 @@ priv fn assign(mut c: ChannelState, mut j: Job, mut pool: Pool, now: u64) -> Adm
         pool.waiter = .Some(WaitingPiece { token: c.token, index: i })
         return .Full
     }
+    c.fetch.hold = .None
     c.fetch.bytes = std.bytes.Bytes.zeroed(size)
     c.fetch.index = .Some(i)
     c.fetch.duplicated = false
@@ -156,40 +162,15 @@ priv fn assign(mut c: ChannelState, mut j: Job, mut pool: Pool, now: u64) -> Adm
     set_bit(mut j.reserved, i, true)
     j.next_piece = (i + 1) % count
     next_search(mut c.fetch.search, j.next_piece, count)
-    request_more(mut c, j, now)
+    request_more(mut c, j, mut pool.download, now)
     .Assigned
-}
-
-// A short choke should cost only the missing requests. Keep partial data
-// until the peer resumes, a competing peer can use the reservation, or
-// the normal progress deadline expires. The engine's fixed peer limit
-// bounds this check, which runs only on the one-second maintenance pass.
-priv fn yield_partial(e: Engine, i: u64, job: u64, now: u64) -> bool {
-    let owner = e.peers[i].data.fetch
-    let .Some(index) = owner.index else { return false }
-    if permitted(owner, index) || !owner.pending.is_empty() || now - owner.progress < 2 * SECOND {
-        return false
-    }
-    if e.web.blocked.is_some() && e.pool.waiter.is_none() { return true }
-    for p in e.peers {
-        if p.phase != .Ready || p.token == e.peers[i].token { continue }
-        let .Some(other) = p.job else { continue }
-        let f = p.data.fetch
-        if f.writing || f.index.is_some() || f.racing.is_some() || f.available.is_empty() || !e.jobs[other].active() ||
-            e.jobs[other].state != .Downloading || e.jobs[other].ready_to_publish() { continue }
-        if other == job && bit(f.available, index) && permitted(f, index) { return true }
-        if !waiting_for_pool(e.pool, p.data, e.jobs[other]) { continue }
-        if other != job { return true }
-        if e.pool.waiter is .Some(w) && code(piece_priority(e.jobs[job].order, w.index)) >
-            code(piece_priority(e.jobs[job].order, index)) { return true }
-    }
-    false
 }
 
 // Return freed capacity to the next eligible peer. Reassigning it directly
 // to the writer that just finished can starve all other large downloads.
 priv fn schedule_downloads(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll } {
     e.pool.repick = false
+    if resume_interest(mut e, now) { return }
     // Preserve the first waiter across transports. After a prior peer gets
     // one admission, give the blocked HTTP job its turn before refilling.
     if e.pool.waiter.is_none() && e.web.blocked is .Some(job) {
@@ -225,6 +206,7 @@ priv fn schedule_downloads(mut e: Engine, now: u64) needs { std.sys.Net, std.sys
                 }
             }
             .Full => {
+                if defer_interest(mut e, i, job, now) { return }
                 // Keep this turn until the next release. Repeated small
                 // allocations must not forever crowd out a larger piece.
                 e.pick_cursor = i

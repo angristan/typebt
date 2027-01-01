@@ -4,12 +4,12 @@ namespace session
 @derive(Copy, Eq)
 priv enum Upload {
     Interface, Tracker, Connecting, NoPeers, NoPieces, Sending, Reading, Transport,
-    Proofs, Pending, NoInterest, Slots, Requests
+    Limited, Proofs, Pending, NoInterest, Slots, Requests
 }
 
-priv const UPLOAD_STATES: [Upload; 13] = [
+priv const UPLOAD_STATES: [Upload; 14] = [
     .Interface, .Tracker, .Connecting, .NoPeers, .NoPieces, .Sending, .Reading, .Transport,
-    .Proofs, .Pending, .NoInterest, .Slots, .Requests
+    .Limited, .Proofs, .Pending, .NoInterest, .Slots, .Requests
 ]
 
 priv fn upload_label(u: Upload) -> str {
@@ -22,6 +22,7 @@ priv fn upload_label(u: Upload) -> str {
         .Sending => "sending"
         .Reading => "reading"
         .Transport => "transport"
+        .Limited => "rate_limit"
         .Proofs => "proofs"
         .Pending => "pending"
         .NoInterest => "no_interest"
@@ -36,6 +37,7 @@ priv fn upload_state(j: Job, a: Activity) -> Upload {
     if a.connected == 0 { return if a.connecting > 0 { .Connecting } else { .NoPeers } }
     if a.io.reads > 0 { return .Reading }
     if a.io.buffered_bytes > 0 { return .Transport }
+    if a.upload_limited { return .Limited }
     if a.sending { return .Sending }
     if a.pending > 0 { return .Pending }
     if a.io.pending_proofs > 0 { return .Proofs }
@@ -101,6 +103,12 @@ priv fn upload_finding(j: Job, a: Activity, u: Upload) -> Diagnosis {
             finding("Reading for upload", text, "peers")
         }
         .Transport => finding("Waiting for transport", "Waiting for the local transport to accept more upload data.", "peers")
+        .Limited => {
+            let text = if a.waiting_slots == 1 { "One peer is waiting for a slot under the session upload limit." }
+                else if a.waiting_slots > 1 { "${a.waiting_slots} peers are waiting for slots under the session upload limit." }
+                else { "The session upload limit is delaying the next block." }
+            finding("Upload limit", text, "peers")
+        }
         .Proofs => finding("Preparing proofs", "Preparing requested Merkle proofs.", "peers")
         .Pending => {
             let text = if a.pending == 1 { "One upload request is pending." } else { "${a.pending} upload requests are pending." }
@@ -113,6 +121,13 @@ priv fn upload_finding(j: Job, a: Activity, u: Upload) -> Diagnosis {
 }
 
 priv fn download_work(j: Job, a: Activity) -> Option<Diagnosis> {
+    if a.web_limited {
+        if a.outstanding > 0 { return .Some(peer_download_work(a)) }
+        return .Some(finding("Download limit", "The session download limit is pacing the web seed transfer.", "sources"))
+    }
+    if a.download_limited && a.outstanding == 0 && j.web.phase != .Fetching && a.io.writes == 0 {
+        return .Some(finding("Download limit", "The session download limit is delaying new peer requests.", "peers"))
+    }
     if j.web.phase == .Fetching { return .Some(finding("HTTP web seeds", "Fetching a byte range from an HTTP web seed.", "sources")) }
     if j.web.pending > 0 { return .Some(finding("HTTP web seeds", "Verifying pieces from an HTTP web seed.", "sources")) }
     if a.io.writes > 0 { return .Some(finding("Saving pieces", "Checking and saving received pieces before sharing them.", "files")) }
@@ -124,7 +139,20 @@ priv fn download_work(j: Job, a: Activity) -> Option<Diagnosis> {
         if j.web.phase == .Waiting { return .Some(finding("HTTP web seeds", "Waiting for a web seed download slot.", "sources")) }
         return .None
     }
-    if a.outstanding == 0 { return .None }
+    if a.outstanding == 0 {
+        if a.buffer_waiters != 0 {
+            return .Some(finding("Waiting for a download buffer",
+                "The next piece needs more room in the session’s download memory pool.", "peers"))
+        }
+        if a.choked_partials == 0 { return .None }
+        let text = if a.choked_partials == 1 { "Keeping one partial piece while the source has us choked." }
+            else { "Keeping ${a.choked_partials} partial pieces while their sources have us choked." }
+        return .Some(finding("Waiting for unchoke", text, "peers"))
+    }
+    .Some(peer_download_work(a))
+}
+
+priv fn peer_download_work(a: Activity) -> Diagnosis {
     let sent = a.outstanding - a.download_queued
     let text = if a.receiving { "Received peer data in the last second. " } else { "" }
     if sent == 1 { text.push("Waiting for one requested block.") }
@@ -135,7 +163,9 @@ priv fn download_work(j: Job, a: Activity) -> Option<Diagnosis> {
         else { text.push("${a.download_queued} download requests are queued locally.") }
     }
     let title = if sent == 0 { "Sending requests" } else if a.receiving { "Receiving data" } else { "Awaiting data" }
-    .Some(finding(title, text, "peers"))
+    if a.web_limited { text.push(" The session download limit is pacing the web seed transfer.") }
+    else if a.download_limited { text.push(" The session download limit is delaying new requests.") }
+    finding(title, text, "peers")
 }
 
 priv fn download_finding(j: Job, a: Activity, u: Upload) -> Diagnosis {
@@ -148,7 +178,7 @@ priv fn download_finding(j: Job, a: Activity, u: Upload) -> Diagnosis {
         return move work
     }
     if u == .Sending { return finding("Uploading verified pieces", "Sent verified data in the last second. No download requests are outstanding.", "peers") }
-    if u == .Tracker || a.connected == 0 || u == .Reading || u == .Transport || u == .Proofs || u == .Pending {
+    if u == .Tracker || a.connected == 0 || u == .Reading || u == .Transport || u == .Limited || u == .Proofs || u == .Pending {
         return upload_finding(j, a, u)
     }
     finding("Waiting to download", "No download requests are outstanding. ${upload_finding(j, a, u).reason}", "peers")

@@ -10,10 +10,10 @@ priv fn unchoke(mut c: ChannelState) {
     c.unchoked = true
 }
 
-priv fn queue_have(mut c: ChannelState, index: u64, have: [u8]) -> bool {
+priv fn queue_have(mut c: ChannelState, index: u64, have: [u8], mut slots: UploadSlots) -> bool {
     let missing = !bit(c.fetch.available, index)
     if missing { c.tx.push_bytes(have) }
-    unchoke(mut c)
+    want_upload(mut slots, mut c)
     missing && c.interested
 }
 
@@ -29,7 +29,7 @@ priv fn announce_piece(mut e: Engine, job: u64, index: u64) -> bool
     while i > 0 {
         i -= 1
         if e.peers[i].job != .Some(job) || e.peers[i].phase != .Ready { continue }
-        let reader = queue_have(mut e.peers[i].data, index, have)
+        let reader = queue_have(mut e.peers[i].data, index, have, mut e.pool.upload_slots)
         if e.peers[i].data.tx.len() > OUTPUT_LIMIT ||
             (try update_interest(mut e.poll, mut e.peers[i])).is_err() {
             e.dropped += 1

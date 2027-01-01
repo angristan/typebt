@@ -1,0 +1,105 @@
+namespace ribbon
+
+priv const MAX_KIB_S: u64 = 4_194_304
+
+@derive(std.Json)
+priv struct Limits {
+    upload_kib_s: u64
+    download_kib_s: u64
+    version: str
+}
+
+priv struct LimitDraft {
+    version: str = ""
+    stale: bool = false
+    down: str = ""
+    up: str = ""
+}
+
+priv fn open_limits(mut s: State) {
+    let .Set(limits) = s.data.limits else { return }
+    if !s.online || s.writing || s.queued.is_some() { return }
+    s.draft = LimitDraft { version: limits.version.clone(), down: "${limits.download_kib_s}", up: "${limits.upload_kib_s}" }
+    s.panel = .Limits
+    s.notice = ""
+}
+
+priv fn parse_limit(value: str) -> Option<u64> {
+    if value.is_empty() { return .None }
+    let n: u64 = 0
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c < 48 || c > 57 { return .None }
+        n = n * 10 + (c - 48).to_u64()
+        if n > MAX_KIB_S { return .None }
+    }
+    .Some(n)
+}
+
+priv fn pending_limits(s: State) -> Option<Limits> {
+    let .Set(current) = s.data.limits else { return .None }
+    if !(s.panel is .Limits) || s.viewer || s.data.read_only || s.draft.stale || current.version != s.draft.version { return .None }
+    let .Some(down) = parse_limit(s.draft.down) else { return .None }
+    let .Some(up) = parse_limit(s.draft.up) else { return .None }
+    if down == current.download_kib_s && up == current.upload_kib_s { return .None }
+    .Some(Limits { download_kib_s: down, upload_kib_s: up, version: s.draft.version.clone() })
+}
+
+priv fn limit_value(n: u64) -> str {
+    if n == 0 { "Unlimited" } else { "$n KiB/s" }
+}
+
+priv fn limit_field(s: State, mut v: ui.View<Msg>, download: bool, current: u64) {
+    let key = if download { "download" } else { "upload" }
+    let name = if download { "↓  Download" } else { "↑  Upload" }
+    let value = if download { s.draft.down.clone() } else { s.draft.up.clone() }
+    v.col(key, ui.Box { gap: 8.0 }) { mut v =>
+        v.row("caption", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            label(mut v, name, 14.0, if download { s.colors.down } else { s.colors.up }, true)
+            if !s.data.read_only { label(mut v, "Current: ${limit_value(current)}", 13.0, s.colors.muted) }
+        }
+        if s.data.read_only { label(mut v, limit_value(current), 18.0, s.colors.ink, true) }
+        else if !writable(s) || s.draft.stale {
+            cell(mut v, "draft", "$value KiB/s", 0.0, s.colors.muted, 14.0)
+        } else {
+            v.row("input", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                field(s, mut v, "value", "0", value, .Fill, { move text => Msg.Limit(download, move text) })
+                v.describe_label(if download { "Download limit in KiB/s" } else { "Upload limit in KiB/s" })
+                label(mut v, "KiB/s", 13.0, s.colors.muted)
+            }
+        }
+    }
+}
+
+priv fn limits_form(s: State, mut v: ui.View<Msg>) {
+    let .Set(current) = s.data.limits else { return }
+    let stale = s.draft.stale || current.version != s.draft.version
+    let invalid = parse_limit(s.draft.down).is_none() || parse_limit(s.draft.up).is_none()
+    v.row("title", ui.Box { align: .Center, gap: 14.0 }) { mut v =>
+        label(mut v, "Speed limits", 20.0, s.colors.ink, true)
+        label(mut v, "Shared across all transfers", 14.0, s.colors.muted)
+    }
+    v.row("limits", ui.Box { gap: 32.0 }) { mut v =>
+        limit_field(s, mut v, true, current.download_kib_s)
+        limit_field(s, mut v, false, current.upload_kib_s)
+    }
+    v.col("help", ui.Box { gap: 5.0 }) { mut v =>
+        label(mut v, "TypeBT paces upload block starts and new download requests, including web seed ranges.", 13.0, s.colors.muted)
+        label(mut v, "Existing requests can finish, so short bursts are normal. Control traffic is exempt.", 13.0, s.colors.muted)
+    }
+    v.rect("space", ui.Box { h: .Fill })
+    rule(s, mut v, "line")
+    v.row("actions", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        let hint = if s.writing { "Saving speed limits…" }
+            else if s.queued.is_some() { "Waiting for the current refresh…" }
+            else if !s.online { "Waiting for the daemon…" }
+            else if s.data.read_only { "Read only" }
+            else if stale { "Limits changed. Reload to discard your edits." }
+            else if invalid { "Enter whole numbers from 0 to 4,194,304." }
+            else { "Enter 0 for unlimited speed." }
+        cell(mut v, "hint", hint, 0.0, if s.online && !s.data.read_only && (stale || invalid) { s.colors.alert } else { s.colors.muted })
+        if !s.writing { button(s, mut v, "cancel", if s.data.read_only { "Close" } else { "Cancel" }, .Cancel) }
+        if writable(s) && stale { button(s, mut v, "reload", "Reload limits", .Open(.Limits)) }
+        else if writable(s) && pending_limits(s).is_some() { button(s, mut v, "save", "Save limits", .SaveLimits, true) }
+    }
+}

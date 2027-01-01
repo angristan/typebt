@@ -44,7 +44,8 @@ priv fn have_after_prefix(payload: bool, sent: u64)
         p.data.fetch.sent = sent
     }
     let have = wire.encode(.Have { index: 0 })
-    assert queue_have(mut p.data, 0, have)
+    let slots = UploadSlots {}
+    assert queue_have(mut p.data, 0, have, mut slots)
     let expected = std.bytes.Bytes.new()
     expected.push_bytes(frame.view_range(if payload { 0 } else { sent }, frame.len()))
     expected.push_bytes(have)
@@ -70,7 +71,7 @@ test "queued availability never splits an outgoing request or counts as upload p
     }
 }
 
-test "a full upload queue consumes duplicate requests before any writes" {
+test "a full inline queue accepts pipelined requests and rejects duplicates before any writes" {
     provide { std.sys.Clock.Fixed } {
         let job = Job {
             id: "local", generation: 1, cost: 0, root: "/", mode: .Seed, state: .Seeding,
@@ -88,16 +89,18 @@ test "a full upload queue consumes duplicate requests before any writes" {
         let queued = wire.Block { index: 0, begin: 7, length: 1 }
         let duplicate = wire.encode(.Request(queued))
         let fresh = wire.encode(.Request(wire.Block { index: 0, begin: 32, length: 1 }))
-        assert !accept_message(mut c, mut job, fresh.view_of()[4..], mut pool, 2)?
+        assert accept_message(mut c, mut job, fresh.view_of()[4..], mut pool, 2)?
         assert c.tx.is_empty()
         assert accept_message(mut c, mut job, duplicate.view_of()[4..], mut pool, 2)?
-        assert job.requests == 32 && c.blocks.len() == 32 && c.blocks.contains(queued)
+        assert job.requests == 33 && c.blocks.len() == 33
         assert std.bytes.eq(c.tx, wire.encode(.Reject(queued)))
         let cancel = wire.encode(.Cancel(queued))
         assert accept_message(mut c, mut job, cancel.view_of()[4..], mut pool, 2)?
-        assert job.canceled == 1 && c.blocks.len() == 31 && !c.blocks.contains(queued)
+        assert job.canceled == 1 && c.blocks.len() == 32
+        c.tx.clear()
         assert accept_message(mut c, mut job, fresh.view_of()[4..], mut pool, 2)?
         assert job.requests == 33 && c.blocks.len() == 32
+        assert std.bytes.eq(c.tx, wire.encode(.Reject(wire.Block { index: 0, begin: 32, length: 1 })))
     }
 }
 
@@ -117,7 +120,8 @@ test "µTP queues a partial PIECE before HAVE and credits just the accepted payl
             let block = wire.Block { index: 0, begin: 0, length: 7 }
             let have = wire.encode(.Have { index: 0 })
             assert send_block(mut p.stream, mut p.data, mut j, block, b"payload")? == cut
-            assert queue_have(mut p.data, 0, have)
+            let slots = UploadSlots {}
+            assert queue_have(mut p.data, 0, have, mut slots)
             assert !flush_frames(mut p, mut j, 2)?
             let remaining = std.num.min(7, 20 - cut)
             assert j.rates.uploaded == 7 - remaining && buffered_payload(p.data) == remaining

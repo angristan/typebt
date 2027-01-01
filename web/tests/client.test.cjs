@@ -73,6 +73,7 @@ test('TypeBT local lab',async t=>{
           return api.page(route,Number(url.searchParams.get('offset')));
         if(req.method()!=='POST'){issues.push('unexpected request');return route.abort()}
         api.writes.push([url.pathname,req.postDataJSON()]);
+        if(url.pathname==='/v1/limits'&&api.limitWrite)return api.limitWrite(route);
         if(api.holdWrite)await api.holdWrite;
         if(url.pathname.endsWith('/priority')&&api.edit)return api.edit(route,req.postDataJSON());
         if(api.error)return route.fulfill({status:400,json:{ok:false,error:api.error}});
@@ -97,6 +98,162 @@ test('TypeBT local lab',async t=>{
     await p.evaluate(async()=>{stopReading();await poll();stopReading()});
     assert.equal(api.since,since);
   }
+  const caps={upload_kib_s:64,download_kib_s:4096,version:'0123456789abcdef'};
+  await example('session limits validate with the entire snapshot, including peer flags',async(p,$,api)=>{
+    assert.ok(await $('#limits').isHidden());
+    const row={...api.items[0],action_version:a};
+    const full={cursor:a,transfer_count:1,paused_import:true,transfers:[row],limits:caps};
+    await tick(p,api,null,full);
+    await $('#limits').click();
+    const delta={...full,base_cursor:a,cursor:b,transfers:[{...row,name:'Rejected'}]};
+    await tick(p,api,a,{...delta,limits:{...caps,download_kib_s:4194305}});
+    assert.ok(await $('#add').isDisabled());
+    for(const limits of [null,{}, {...caps,version:'F'.repeat(16)},{...caps,version:1234567890123456},
+      {...caps,upload_kib_s:-1},{...caps,upload_kib_s:1.5},{...caps,download_kib_s:'0'}]){
+      await tick(p,api,null,{limits,transfers:delta.transfers});
+      assert.ok(await $('#add').isDisabled());
+    }
+    for(const fields of [{download_limited:'yes'},{peer_list:[{...row.peer_list[0],upload_limited:1}]},
+      ...['waiting_for_buffer','waiting_for_slot','waiting_for_unchoke'].map(k=>({peer_list:[{...row.peer_list[0],[k]:'yes'}]}))]){
+      await tick(p,api,null,{limits:{...caps,upload_kib_s:42,version:b},transfers:[{...delta.transfers[0],...fields}]});
+      assert.ok(await $('#add').isDisabled());
+    }
+    assert.equal(await $('#rows button span').innerText(),row.name);
+    assert.match(await $('#current-limits').innerText(),/64 KiB/);
+    await tick(p,api,null,{});
+    assert.ok(await $('#limits').isHidden());
+    assert.ok(await $('#speed [data-write]').isDisabled());
+  },{n:1});
+  await example('limit edits preserve keyboard focus, draft, scope and version across polls and saves',async(p,$,api)=>{
+    const row={...api.items[0],action_version:a};
+    const full={cursor:a,transfer_count:1,paused_import:true,transfers:[row],limits:caps};
+    await tick(p,api,null,full);
+    await $('[data-filter=seed]').click();
+    await $('#q').fill('Lab');
+    await $('#limits').press('Enter');
+    await $('#upload-limit:focus').waitFor();
+    for(const value of ['','1.2','1e3','-1','4194305']){
+      await $('#upload-limit').fill(value);
+      await p.keyboard.press('Enter');
+      assert.match(await $('#speed [role=alert]').innerText(),/whole number/);
+    }
+    await $('#upload-limit').fill('0');
+    await p.keyboard.press('Tab');
+    await $('#download-limit:focus').waitFor();
+    await $('#download-limit').fill('4194304');
+    const delta={...full,cursor:b,base_cursor:a,transfers:[]};
+    await tick(p,api,a,delta);
+    await $('#download-limit:focus').waitFor();
+    const changed={...caps,upload_kib_s:128,version:b};
+    await tick(p,api,b,{...delta,cursor:c,base_cursor:b,limits:changed});
+    assert.match(await $('#current-limits').innerText(),/128 KiB/);
+    assert.equal(await $('#upload-limit').inputValue(),'0');
+    assert.equal(await $('#download-limit').inputValue(),'4194304');
+    assert.ok(await $('#speed [data-write]').isDisabled());
+    await p.keyboard.press('Enter');
+    assert.deepEqual(api.writes,[]);
+    await p.keyboard.press('Escape');
+    await $('#limits:focus').waitFor();
+    await p.keyboard.press('Enter');
+    assert.equal(await $('#upload-limit').inputValue(),'128');
+    await $('#upload-limit').fill('0');
+    await $('#download-limit').fill('4194304');
+    let release;
+    api.holdWrite=new Promise(resolve=>release=resolve);
+    api.snapshot={limits:changed};
+    await p.keyboard.press('Enter');
+    await $('#upload-limit[readonly]').waitFor();
+    assert.equal(await $('#speed [data-close]').innerText(),'Close');
+    assert.match(await $('#speed [role=status]').innerText(),/won’t cancel the change/);
+    await p.keyboard.press('Enter');
+    await $('#speed [data-close]').click();
+    assert.ok(await $('#speed').isHidden());
+    release();
+    await $('#notice').waitFor();
+    await $('#add:enabled').waitFor();
+    assert.deepEqual(api.writes,[['/v1/limits',{upload_kib_s:0,download_kib_s:4194304,version:b}]]);
+    assert.equal(api.since,null);
+    assert.equal(await $('#q').inputValue(),'Lab');
+    assert.equal(await $('[aria-current=true]').getAttribute('data-filter'),'seed');
+    await $('#limits').click();
+    assert.ok(await $('#speed [data-write]').isDisabled());
+    await tick(p,api,null,{limits:{...api.writes[0][1],version:c}});
+    assert.match(await $('#current-limits').innerText(),/Unlimited.*4,194,304/s);
+  },{n:1});
+  await example('limits recover from offline and failed writes; conflicts require a fresh edit',async(p,$,api)=>{
+    await tick(p,api,null,{limits:caps});
+    await $('#limits').click();
+    await $('#upload-limit').fill('512');
+    api.offline=true;
+    await tick(p,api,null,{limits:caps});
+    const save=$('#speed [data-write]');
+    assert.ok(await save.isDisabled());
+    api.offline=false;
+    await tick(p,api,null,{limits:caps});
+    for(const status of [400,403,503,409]){
+      api.limitWrite=route=>{
+        if(status===409)api.snapshot={limits:{...caps,version:b,download_kib_s:80}};
+        return route.fulfill({status,json:{ok:false,error:`Error ${status}`}});
+      };
+      await save.click();
+      await $('#add:enabled').waitFor();
+      assert.equal(await $('#speed [data-close]').innerText(),'Cancel');
+      assert.match(await $('#speed [role=alert]').innerText(),status===409?/not saved/:new RegExp(`Error ${status}`));
+      assert.equal(await $('#upload-limit').inputValue(),'512');
+      assert.equal(await save.isDisabled(),status===409);
+    }
+    assert.equal(api.writes.length,4);
+    assert.match(await $('#current-limits').innerText(),/80 KiB/);
+    await p.keyboard.press('Escape');
+    await $('#limits').click();
+    assert.equal(await $('#download-limit').inputValue(),'80');
+  });
+  for(const [width,height] of [[1280,800],[761,1024],[320,640]])await example(`session limits and peer pacing at ${width}`,async(p,$,api)=>{
+    const row=api.items[0];
+    Object.assign(row,{upload_limited:true,upload_state:'rate_limit',heading:'Upload limit reached',
+      reason:'Waiting to start the next block.',inspect:'peers'});
+    Object.assign(row,{state:'downloading',verified_bytes:MiB,verified_pieces:1,peers:2,interested:1});
+    Object.assign(row.peer_list[0],{upload_limited:true,waiting_for_slot:true,unchoked:false,waiting_for_buffer:true});
+    row.peer_list.push({...fixture(1).peer_list[0],address:'[::1]:49101',interested:false,unchoked:false,
+      up_rate:0,waiting_for_unchoke:true});
+    const capture=async name=>{
+      if(process.env.REVIEW)await p.screenshot({path:`build/web-review/limits-${name}-${width}.png`});
+    };
+    await tick(p,api,null,{limits:caps});
+    if(width===320){
+      await $('#menu').click();
+      await $('#theme').click();
+    }
+    assert.ok(await $('#limits').isVisible());
+    assert.ok(await $('#rates').evaluate(el=>el.scrollWidth<=el.clientWidth));
+    await capture('rates');
+    await $('#limits').click();
+    assert.ok(await $('#dialog').evaluate(el=>el.scrollWidth<=el.clientWidth));
+    await capture('edit');
+    await p.keyboard.press('Escape');
+    if(width===320){
+      await p.keyboard.press('Escape');
+      await $('.record').first().click();
+    }
+    assert.equal(await $('.finding h3').innerText(),row.heading);
+    assert.match(await $('.finding').innerText(),/Session limit: upload/);
+    await $('.finding button').click();
+    const peers=await $(width===320?'.peer-list':'.subtable').innerText();
+    assert.match(peers,/Limited/);
+    assert.match(peers,/queued/i);
+    assert.match(peers,/Waiting for a buffer/);
+    assert.match(peers,/Waiting for unchoke/);
+    assert.ok(await $('#panel').evaluate(el=>el.scrollWidth<=el.clientWidth));
+    await capture('peers');
+    api.snapshot={limits:{...caps,download_kib_s:0,version:b}};
+    await p.evaluate(hash=>location.hash=hash,'token='+viewer);
+    await $('#viewer').waitFor();
+    if(width===320)await $('#menu').click();
+    await $('#limits').click();
+    assert.match(await $('#current-limits').innerText(),/Unlimited/);
+    assert.equal(await $('#speed input,#speed [data-write]').count(),0);
+    await capture('viewer');
+  },{width,height});
   await example('incremental snapshots keep order, history, sort and filter across replacements',async(p,$,api)=>{
     const [first,second]=api.items;
     first.action_version=a;

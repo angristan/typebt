@@ -394,3 +394,28 @@ The same native receiver measured 717 MiB/s on TypeBT's first pass,
 587 MiB/s from qBittorrent 5.3.1 and 137 MiB/s from Transmission 4.1.4.
 Both references used less sender CPU per byte than TypeBT on that pass.
 See the linked experiment for timing, cache differences and limitations.
+
+## Sharing a speed limit
+
+Both [paced fanout previews](fanout.md#sharing-a-paced-upload-after-idle-time)
+passed all 240 phases of payload, read and rate checks. With several peers
+resuming after idle time, limiting accumulated credit to one block reduced
+early finishes from 60 to zero. At 64 peers sharing 4 MiB at 8 MiB/s,
+median fill fairness (Jain's index) rose from 0.0344 to 0.9859. The last
+peer received its first block about 5 ms later. Multi-peer phases delivered
+99.89–100.37% of the cap with this change. Sender CPU varied too much to
+isolate the cost of the new rule.
+
+[qBittorrent transfers](reference-limits.md) passed both ways over TCP
+and µTP at 128 KiB/s and 1 KiB/s. Three TypeBT downloaders sharing a
+1 KiB/s seed also completed without duplicate payload after upload slots
+started rotating. These short tests cover only private loopback.
+
+## Reconnects and control activity
+
+In [two one-hour runs](churn.md#two-one-hour-runs), the viewer stayed
+responsive while a receiver reconnected about once a second and the
+operator added and removed a second seed. Both daemons drained to nine
+file descriptors, one thread and zero queued bytes. Peak sampled PSS
+stayed below 6 MiB. The 24-hour sustained and 72-hour churn and idle
+workloads remain open.

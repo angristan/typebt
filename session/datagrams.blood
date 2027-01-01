@@ -219,6 +219,8 @@ priv fn drive_datagrams(mut p: Peer, mut state: DatagramState, mut budget: u64, 
 priv fn close_stream(mut p: Peer, mut jobs: Vec<Job>, mut pool: Pool, now: u64) {
     if p.phase == .Closing { return }
     withdraw_waiter(mut pool, p.token)
+    leave_slot(mut pool.upload_slots, mut p.data)
+    withdraw_upload(mut pool, mut p.data)
     if p.job is .Some(i) { release_fetch(mut p.data.fetch, mut jobs[i], mut pool) }
     p.data = ChannelState { token: p.token, rates: p.data.rates }
     p.rx = std.bytes.Bytes.new()

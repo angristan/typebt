@@ -55,7 +55,10 @@ function renderRates(){
   update($('#rates'),`<div class="rate-key">All transfers<span title="Seconds observed in the last minute">${points.filter(Boolean).length}/60 s</span></div>
     <svg class="overview" width="100%" height="64" viewBox="0 0 180 64" preserveAspectRatio="none" role="img" aria-label="Session rates over 60 seconds. Upload above, download below. Shared peak scale."><path d="M0 32H180" stroke="currentColor" opacity=".25"/>${shape('up',-1)}${shape('down',1)}</svg>
     ${total('up','Up')}${total('down','Down')}
-    <button id="storage" ${observed===null?'disabled':''} aria-label="Storage activity for all transfers" aria-haspopup="dialog">Storage activity ${icon('chevron',14)}</button>`);
+    <div class="rate-actions">
+    <button id="limits" ${limits?'':'hidden'} aria-haspopup="dialog">Speed limits<span>${limits?.upload_kib_s?'<span class="up">'+icon('up',15)+'<span class="sr">Upload capped</span></span>':''}${limits?.download_kib_s?'<span class="down">'+icon('down',15)+'<span class="sr">Download capped</span></span>':''}${icon('chevron',14)}</span></button>
+    <button id="storage" ${observed===null?'disabled':''} aria-label="Storage activity for all transfers" aria-haspopup="dialog">Storage activity ${icon('chevron',14)}</button></div>`);
+  $('#limits').onclick=speedLimits;
   $('#storage').onclick=storageSummary;
 }
 const statusCell=t=>`<span class="status ${state(t)}">${icon(statusInfo(t)[1],15)}${statusInfo(t)[0]}</span>`;
@@ -208,7 +211,7 @@ function reasonBody(t){
   return `<div class="finding"><h3>${esc(title)}</h3>
     <p>${esc(t.reason)||`${count(t.verified_pieces)} of ${count(requiredPieces(t))} ${t.selection?'required ':''}pieces verified.`}</p>
     ${t.can_select_files?'<p>File selection locks permanently on resume or recheck.</p>':''}
-    <div class="io-observation">${workDetails(t)}</div>
+    <div class="io-observation">${t.upload_limited||t.download_limited?`<div>Session limit: ${[t.upload_limited&&'upload',t.download_limited&&'download'].filter(Boolean).join(' and ')}</div>`:''}${workDetails(t)}</div>
     <button class="link with-icon" data-jump="${target}">${action}${icon('right',15)}</button></div>`;
 }
 const priorityOptions=t=>t.can_select_files?[...priorities,'skip']:priorities;
@@ -275,20 +278,24 @@ function peerRoute(p){
 function peersBody(t){
   const peers=t.peer_list;
   if(!peers.length)return `<div class="blank"><h3>${t.peers?'No peer details':'No connected peers'}</h3><p>${esc(t.reason)}</p></div>`;
+  const limited=flag=>flag?' · Limited':'';
+  const slot=p=>p.waiting_for_slot?'Queued':p.unchoked?'Open':'Closed';
+  const downloadWait=p=>p.waiting_for_buffer?'Waiting for a buffer':p.waiting_for_unchoke?'Waiting for unchoke':'';
   const headers=['Peer','Transport','Interested','Slot','Pending','Download','Upload'];
   const windowText=p=>p.transport==='utp'&&p.utp_window?`Congestion window: ${bytes(p.utp_window)}`:'';
   return `<table class="subtable"><caption class="sr">Connected peers</caption><thead><tr>${headers.map(h=>`<th scope="col">${h}</th>`).join('')}</tr></thead><tbody>${peers.map(p=>`<tr>
     <td><bdi>${esc(p.address)}</bdi><small>${peerRoute(p)}</small></td>
     <td title="${windowText(p)}">${peerTransport(p)}<small>${peerTiming(p)}</small></td>
-    <td>${p.interested?'Yes':'No'}</td><td>${p.unchoked?'Open':'Closed'}</td><td>${count(p.pending)}${p.pending_bytes?`<small>${bytes(p.pending_bytes)}</small>`:''}</td>
-    <td>${rate(p.down_rate)}<small>${bytes(p.downloaded)} total</small></td>
-    <td>${rate(p.up_rate)}<small>${bytes(p.uploaded)} total</small></td></tr>`).join('')}</tbody></table>
+    <td>${p.interested?'Yes':'No'}</td><td>${slot(p)}</td><td>${count(p.pending)}${p.pending_bytes?`<small>${bytes(p.pending_bytes)}</small>`:''}</td>
+    <td>${rate(p.down_rate)}${limited(p.download_limited)}<small>${bytes(p.downloaded)} total</small>${downloadWait(p)?`<small>${downloadWait(p)}</small>`:''}</td>
+    <td>${rate(p.up_rate)}${limited(p.upload_limited)}<small>${bytes(p.uploaded)} total</small></td></tr>`).join('')}</tbody></table>
     <div class="peer-list">${peers.map(p=>`<div>
       <bdi>${esc(p.address)}</bdi> · ${peerRoute(p)}<br>${peerTransport(p)}${peerTiming(p)?` · ${peerTiming(p)}`:''}
       ${windowText(p)?`<br>${windowText(p)}`:''}
-      <br>${p.interested?'Interested':'Not interested'} · Slot ${p.unchoked?'open':'closed'} · ${count(p.pending)} pending${p.pending_bytes?` (${bytes(p.pending_bytes)})`:''}
-      <br>↓ ${rate(p.down_rate)} · ${bytes(p.downloaded)} downloaded
-      <br>↑ ${rate(p.up_rate)} · ${bytes(p.uploaded)} uploaded</div>`).join('')}</div>`;
+      <br>${p.interested?'Interested':'Not interested'} · Slot ${slot(p).toLowerCase()} · ${count(p.pending)} pending${p.pending_bytes?` (${bytes(p.pending_bytes)})`:''}
+      <br>↓ ${rate(p.down_rate)}${limited(p.download_limited)} · ${bytes(p.downloaded)} downloaded
+      ${downloadWait(p)?`<br>${downloadWait(p)}`:''}
+      <br>↑ ${rate(p.up_rate)}${limited(p.upload_limited)} · ${bytes(p.uploaded)} uploaded</div>`).join('')}</div>`;
 }
 function sourcesBody(t){
   const pex=t.pex===undefined?'Not reported':t.pex?'On':'Off';

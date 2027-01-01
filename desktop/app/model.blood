@@ -14,6 +14,11 @@ priv struct Peer {
     utp_window: Option<u64> = .None
     retransmissions: Option<u64> = .None
     interested: bool
+    upload_limited: bool = false
+    download_limited: bool = false
+    waiting_for_slot: bool = false
+    waiting_for_buffer: bool = false
+    waiting_for_unchoke: bool = false
     up_rate: u64
     down_rate: u64
     uploaded: u64
@@ -71,6 +76,8 @@ priv struct Transfer {
     reused_bytes: Option<u64> = .None
     uploaded: u64
     downloaded: u64
+    upload_limited: bool = false
+    download_limited: bool = false
     up_rate: u64
     down_rate: u64
     peers: u64
@@ -119,6 +126,7 @@ priv struct Snapshot {
     base_cursor: std.FieldPatch<str> = .Unchanged
     transfer_count: std.FieldPatch<u64> = .Unchanged
     elapsed_ms: std.FieldPatch<u64> = .Unchanged
+    limits: std.FieldPatch<Limits> = .Unchanged
     sequence: u64
     observed_ms: u64
     read_only: bool
@@ -222,6 +230,9 @@ priv fn event_limit(io: TransferIO) -> u64 {
 
 priv fn valid_envelope(snap: Snapshot) -> bool {
     let n = snap.transfers.len()
+    if snap.limits.is_clear() { return false }
+    if snap.limits is .Set(limits) && (!valid_cursor(limits.version) || limits.upload_kib_s > MAX_KIB_S ||
+        limits.download_kib_s > MAX_KIB_S) { return false }
     if n > 10000 { return false }
     if snap.paused_import.is_clear() || !snap.cursor.is_unchanged() && !snap.paused_import.is_set() { return false }
     if !snap.interface.is_unchanged() || !snap.interface_status.is_unchanged() {

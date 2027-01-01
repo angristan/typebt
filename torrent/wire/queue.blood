@@ -35,8 +35,8 @@ pub fn Queue.contains(q: Queue, block: Block) -> bool {
 @derive(Copy, Eq)
 pub enum Admission { Accepted, Duplicate, Full }
 
-/// A duplicate is consumed even at capacity. Only a new request has
-/// to stay in the input buffer until the peer frees a slot.
+/// A duplicate is detected even at capacity. Only a new request
+/// needs another slot.
 pub fn Queue.offer(mut q: Queue, block: Block) -> Admission {
     if q.contains(block) { return .Duplicate }
     if q.count == q.slots.len() { return .Full }

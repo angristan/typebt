@@ -93,7 +93,7 @@
   .files .piece-meta{flex-wrap:wrap}
   .peer-list>div{color:var(--secondary);line-height:1.8;padding:11px var(--edge);border-bottom:1px solid var(--line);font-size:var(--sm)}
   .peer-list bdi{color:var(--ink)}
-  #storage{min-height:40px}
+  .rate-actions button{min-height:40px}
   .modal-end button{min-height:42px}
   .tracker dl{grid-template-columns:auto;gap:5px}
   .tracker dt:not(:first-child){margin-top:8px}
@@ -177,7 +177,8 @@
   .library .rate-key{display:grid;gap:0;line-height:1.55}
   .library .overview{height:42px}
   .library .rate-line b{margin-left:3px}
-  .library #storage{margin:0;gap:4px;min-height:36px}
+  .library .rate-actions{margin:0}
+  .library .rate-actions button{gap:4px;min-height:28px;outline-offset:-1px}
   .activity:has(.trace){grid-template-columns:minmax(0,1fr);gap:17px}
   .activity:has(.trace) .finding{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:0 20px;max-width:none}
   .activity:has(.trace) .finding p{grid-column:1}

@@ -6,11 +6,12 @@ priv const WEB_STALL: u64 = 4 * SECOND
 priv const WEB_DEADLINE: u64 = 60 * SECOND
 
 @derive(Copy, Eq)
-priv enum RangePhase { Idle, Connecting, Sending, Headers, Body }
+priv enum RangePhase { Idle, Connecting, Sending, Headers, Body, Paused, RetryFile }
 
 // At most one socket per active batch. Each request uses a fresh socket
 // and exact length framing. Never reuse a connection after untrusted data.
 priv linear struct WebPipe {
+    limited: RateWait = RateWait {}
     id: str
     generation: u64
     batch: WebBatch
@@ -23,7 +24,10 @@ priv linear struct WebPipe {
     start: u64 = 0
     length: u64 = 0
     total: u64 = 0
+    // left is charged; deferred is the remainder of an accepted HTTP 200
+    // body that still needs a turn with the session download pacer.
     left: u64 = 0
+    deferred: u64 = 0
     deadline: u64 = 0
     progress: u64 = 0
 }
@@ -38,7 +42,7 @@ priv fn close_web(move p: WebPipe) needs { std.sys.Net } {
 priv fn close_range(mut p: WebPipe, mut poll: std.sys.Poller, mut dropped: u64) needs { std.sys.Net, std.sys.Poll } {
     let current = std.mem.replace(mut p.fd, .None)
     if move current is .Some(fd) {
-        if (try std.sys.Poll.deregister_fd(mut poll, fd.borrow())).is_err() { dropped += 1 }
+        if p.phase != .Paused && (try std.sys.Poll.deregister_fd(mut poll, fd.borrow())).is_err() { dropped += 1 }
         std.sys.Net.close_quiet(move fd)
     }
     p.rx.clear()
@@ -66,6 +70,7 @@ priv fn start_range(mut p: WebPipe, mut poll: std.sys.Poller, policy: swarmnet.P
     p.start = span.offset
     p.length = span.length
     p.left = span.length
+    p.deferred = 0
     p.total = j.meta.files[span.file].length
     p.deadline = now + WEB_DEADLINE
     p.progress = now
@@ -80,7 +85,14 @@ priv fn read_range(mut p: WebPipe, previous: u64) fails { std.sys.IoError } {
             if stop > torrent.WEBSEED_HEAD_LIMIT + 3 { fail web_error() }
             return
         }
-        torrent.webseed_head(p.rx.view_range(0, stop), p.start, p.length, p.total) catch { _ => fail web_error() }
+        let head = p.rx.view_range(0, stop)
+        let size = torrent.webseed_body_size(head, p.start, p.length, p.total, web_room(p.batch)) catch {
+            _ => {
+                if can_retry_file(p, head) { p.phase = .RetryFile; return }
+                fail web_error()
+            }
+        }
+        p.deferred = size - p.length
         p.phase = .Body
         body = stop + 4
     }
@@ -112,7 +124,10 @@ priv fn range_io(mut p: WebPipe, mut poll: std.sys.Poller, mut dropped: u64, eve
         p.progress = now
         return
     }
-    let limit = if p.phase == .Headers { torrent.WEBSEED_HEAD_LIMIT + 4 - p.rx.len() } else { READ_QUANTUM }
+    // A split range always pays for at least 16 KiB, enough to cover
+    // any bytes following the delimiter in the bounded header read.
+    let limit = if p.phase == .Headers { torrent.WEBSEED_HEAD_LIMIT + 4 - p.rx.len() }
+        else if p.deferred != 0 { std.num.min(READ_QUANTUM, p.left) } else { READ_QUANTUM }
     let n = std.sys.Net.recv_upto(fd, mut p.rx, limit) catch {
         std.sys.IoError { kind: .WouldBlock, .. } => return
         err => fail err
@@ -120,6 +135,26 @@ priv fn range_io(mut p: WebPipe, mut poll: std.sys.Poller, mut dropped: u64, eve
     if n == 0 { fail web_error() }
     let previous = p.rx.len() - n
     read_range(mut p, previous)?
+    if p.phase == .RetryFile { return }
     p.progress = now
-    if p.left == 0 { close_range(mut p, mut poll, mut dropped) }
+    if p.left > 0 { return }
+    if p.deferred == 0 { close_range(mut p, mut poll, mut dropped) }
+    else {
+        // The socket may already have the rest of the response. Waiting
+        // for its readability here would spin until credit is available.
+        std.sys.Poll.deregister_fd(mut poll, fd.borrow())?
+        p.phase = .Paused
+    }
+}
+
+priv fn resume_range(mut p: WebPipe, mut poll: std.sys.Poller, n: u64, now: u64)
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    let .Some(fd) = p.fd else { fail web_error() }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: p.token }, interests(false))?
+    // Only the time waiting on our own limit is exempt from both timeouts.
+    p.deadline += now - p.progress
+    p.progress = now
+    p.left = n
+    p.deferred -= n
+    p.phase = .Body
 }

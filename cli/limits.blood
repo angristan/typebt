@@ -1,0 +1,44 @@
+namespace typebt
+
+// Zero explicitly clears a cap. An absent direction preserves the value
+// read from the daemon, or defaults to unlimited in standalone mode.
+@derive(Copy)
+priv struct LimitOptions {
+    upload: Option<u64> = .None
+    download: Option<u64> = .None
+}
+
+priv fn limit_option(mut l: LimitOptions, key: str, raw: str) fails { Usage } {
+    if raw.is_empty() { fail Usage {} }
+    for i in 0..raw.len() {
+        if raw.byte(i) < '0' || raw.byte(i) > '9' { fail Usage {} }
+    }
+    let value = std.num.parse_u64(raw) catch { _ => fail Usage {} }
+    if value > session.MAX_KIB_S { fail Usage {} }
+    match key {
+        "--upload-kib-s" if l.upload.is_none() => l.upload = .Some(value)
+        "--download-kib-s" if l.download.is_none() => l.download = .Some(value)
+        _ => fail Usage {}
+    }
+}
+
+priv fn limit_text(kib: u64) -> str {
+    if kib == 0 { "unlimited" } else { "$kib KiB/s" }
+}
+
+priv fn show_limits(l: control.LimitChange, version: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let up = limit_text(l.upload_kib_s)
+    let down = limit_text(l.download_kib_s)
+    std.sys.Stdio.write_out("Session limits: ↓ $down · ↑ $up\n")?
+    if version { std.sys.Stdio.write_out("Version ${l.version}\n")? }
+}
+
+priv fn read_limits(body: [u8]) -> control.LimitChange fails { std.sys.IoError } {
+    let l = std.json.decode_bytes<control.LimitChange>(body) catch {
+        _ => fail std.sys.io(.Invalid, "invalid speed limits from daemon")
+    }
+    if !control.hex(l.version, 16) || l.upload_kib_s > session.MAX_KIB_S || l.download_kib_s > session.MAX_KIB_S {
+        fail std.sys.io(.Invalid, "invalid speed limits from daemon")
+    }
+    move l
+}

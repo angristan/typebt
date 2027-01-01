@@ -65,7 +65,7 @@ test "upload queue includes only payload still waiting for the local transport" 
     let c = ChannelState { rates: Rates { sampled: 1 }, payload_start: 13, payload_end: 20 }
     let a = wire.Block { index: 0, begin: 0, length: 16_384 }
     let b = wire.Block { index: 1, begin: 0, length: 3 }
-    assert c.blocks.push(a) && c.blocks.push(b) && !c.blocks.push(a)
+    assert c.blocks.offer(a) == .Accepted && c.blocks.offer(b) == .Accepted && c.blocks.offer(a) == .Duplicate
     let io = IoActivity {}
     for i in 0..28 {
         c.sent = i

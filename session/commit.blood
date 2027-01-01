@@ -15,7 +15,7 @@ priv struct Commit {
 @derive(Copy, Eq)
 priv enum Contributor {
     Peer { token: u64, mixed: bool }
-    Web { mirror: u64 }
+    Web { mirror: u64, mixed: bool }
 }
 
 priv fn enqueue_piece(mut pool: Pool, j: Job, index: u64, move bytes: std.bytes.Bytes, source: Contributor) -> bool
@@ -34,7 +34,7 @@ priv fn queue_write(mut c: ChannelState, j: Job, mut pool: Pool, index: u64)
     let source = Contributor.Peer { token: c.token, mixed: c.fetch.mixed }
     if !enqueue_piece(mut pool, j, index, move bytes, source) { fail protocol_error() }
     c.fetch.index = .None
-    c.fetch.writing = true
+    c.fetch.hold = .Writing
     c.fetch.requested = 0
     c.fetch.received = 0
 }
@@ -90,9 +90,9 @@ priv fn advance_write(mut e: Engine)
         e.jobs[job].pick_epoch += 1
         e.jobs[job].hash_failures += 1
     }
-    if source is .Web { mirror } {
+    if source is .Web { mirror, mixed } {
         if step == .Rejected && e.jobs[job].web.phase == .Verifying { e.jobs[job].next_piece = index }
-        web_verified(mut e.jobs[job], mirror, step == .Committed, e.event_time)
+        web_verified(mut e.jobs[job], mirror, step == .Committed, e.event_time, mixed)
         if e.jobs[job].web.pending == 0 && !e.jobs[job].ready_to_publish() {
             web_wake(mut e.web, job)
         }
@@ -115,7 +115,8 @@ priv fn advance_write(mut e: Engine)
             disconnect(mut e, i)
             return
         }
-        e.peers[i].data.fetch.writing = false
+        e.peers[i].data.fetch.hold = .None
+        if step == .Committed { e.peers[i].data.fetch.reclaim_delay = RESUME_GRACE }
         return
     }
 }

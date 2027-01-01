@@ -161,13 +161,21 @@ priv fn rail(s: State, mut v: ui.View<Msg>) {
             down += std.num.min(std.u64.MAX - down, t.down_rate)
             up += std.num.min(std.u64.MAX - up, t.up_rate)
         }
-        v.col("session", ui.Box { gap: 12.0, pad: ui.Insets.xy(10.0, 20.0) }) { mut v =>
+        let gap: f32 = if s.data.limits.is_set() && v.height() < 700.0 { 8.0 } else { 12.0 }
+        v.col("session", ui.Box { gap, pad: ui.Insets.xy(10.0, 20.0) }) { mut v =>
             // Snapshot polling pauses during writes, including magnet resolution.
             if s.online && !s.writing && s.queued.is_none() && s.data.interface_status is .Set("bound") && s.data.interface is .Set(device) {
                 cell(mut v, "bound", "Swarm · $device", 0.0, s.colors.muted, 13.0)
             }
             label(mut v, "↓   ${rate(down)}", 14.0, rate_color(s.colors, down, false), true)
             label(mut v, "↑   ${rate(up)}", 14.0, rate_color(s.colors, up, true), true)
+            if s.data.limits.is_set() {
+                if s.panel is .Limits || s.panel is .AddForm || s.panel is .Confirm || !s.online || s.writing || s.queued.is_some() {
+                    label(mut v, "Speed limits", 13.0, if s.panel is .Limits { s.colors.down } else { s.colors.muted }, true)
+                } else {
+                    button(s, mut v, "limits", "Speed limits", .Open(.Limits))
+                }
+            }
             rule(s, mut v, "split")
             button(s, mut v, "theme", if s.colors.dark { "☀  Light mode" } else { "☾  Dark mode" }, .Theme)
             label(mut v, if s.data.read_only { "Local · Read only" } else { "Local daemon" }, 13.0, s.colors.muted)
@@ -187,6 +195,10 @@ priv fn heading(s: State, mut v: ui.View<Msg>, key: str, name: str, width: f32) 
     }
 }
 
+priv fn shown_rate(n: u64, limited: bool) -> str {
+    if limited { "${rate(n)} · cap" } else { rate(n) }
+}
+
 priv fn columns(s: State, mut v: ui.View<Msg>, wide: bool, t: Option<view Transfer>) {
     if t is .Some(item) {
         cell(mut v, "name", item.name, 0.0, s.colors.ink, 14.0)
@@ -203,8 +215,8 @@ priv fn columns(s: State, mut v: ui.View<Msg>, wide: bool, t: Option<view Transf
         }
         cell(mut v, "state", title(item.state), 112.0, tint(s, item.state))
         cell(mut v, "peers", "${item.peers}", 58.0, s.colors.ink)
-        cell(mut v, "down", rate(item.down_rate), 100.0, rate_color(s.colors, item.down_rate, false))
-        cell(mut v, "up", rate(item.up_rate), 100.0, rate_color(s.colors, item.up_rate, true))
+        cell(mut v, "down", shown_rate(item.down_rate, item.download_limited), 100.0, rate_color(s.colors, item.down_rate, false), if item.download_limited { 11.0 } else { 13.0 })
+        cell(mut v, "up", shown_rate(item.up_rate, item.upload_limited), 100.0, rate_color(s.colors, item.up_rate, true), if item.upload_limited { 11.0 } else { 13.0 })
         if wide { cell(mut v, "ratio", ratio(item), 50.0, s.colors.ink) }
     } else {
         heading(s, mut v, "name", "Name", 0.0)
@@ -239,7 +251,7 @@ priv fn library(s: State, mut v: ui.View<Msg>, scroll: f32) {
         label(mut v, "$count", 14.0, s.colors.muted)
         v.rect("space", ui.Box {})
         field(s, mut v, "query", "Search transfers", s.search, .fixed(220.0), { move q => Msg.Search(move q) })
-        if writable(s) && !(s.panel is .AddForm) { button(s, mut v, "add", "+  Add torrent", .Open(.AddForm), true) }
+        if writable(s) && !(s.panel is .AddForm || s.panel is .Limits) { button(s, mut v, "add", "+  Add torrent", .Open(.AddForm), true) }
     }
     let row = ui.Box { align: .Center, pad: ui.Insets.xy(24.0, 0.0), gap: 8.0 }
     v.row("headers", ui.Box { h: .fixed(36.0), style: fill(mut v, s.colors.well), ..row }) { mut v =>
@@ -279,6 +291,7 @@ priv fn draw_at(s: State, mut v: ui.View<Msg>, scroll: f32) {
         // Blood maps the primary modifier (Linux Ctrl, macOS Command) to cmd.
         v.key(.Enter, ui.Mods { cmd: true }, .Submit)
     } else {
+        if s.panel is .Limits { v.key(.Enter, ui.Mods { cmd: true }, .SaveLimits) }
         v.key(.Char { ch: 102 }, ui.Mods { cmd: true }, .Find)
         v.key(.Down, ui.Mods {}, .Step(true))
         v.key(.Up, ui.Mods {}, .Step(false))

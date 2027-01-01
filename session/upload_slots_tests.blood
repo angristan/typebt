@@ -1,0 +1,197 @@
+namespace session
+
+test "slow upload slots rotate busy readers in order, yield idle slots and survive a swap removal" {
+    provide { std.sys.Host, NoDevice } {
+        let e = Engine.open(std.sys.SocketAddr.localhost(0))?
+        defer { let _ = try e.close() }
+        e.add(priority_job()?)?
+        e.set_limits(Limits { upload_kib_s: 1, download_kib_s: 0 }, 0)?
+        for i in 0..3 {
+            competing_peer(mut e, 10 + i, 128, 0)?
+            e.peers[i].data.interested = true
+        }
+        let order: [u64; 3] = [2, 0, 1]
+        for i in order { want_upload(mut e.pool.upload_slots, mut e.peers[i].data) }
+        assign_upload_slots(mut e, 0)
+        assert e.peers[2].data.unchoked && upload_limited(e.peers[0].data) && upload_limited(e.peers[1].data)
+        let queued = wire.Block { index: 0, begin: 0, length: 1 }
+        assert e.peers[2].data.blocks.offer(queued) == .Accepted
+        e.peers[2].data.fast = true
+        e.peers[2].data.tx.clear()
+        e.peers[2].data.tx.push_str("suffix")
+        e.peers[2].data.payload_end = 6
+        assign_upload_slots(mut e, 47 * SECOND)
+        assert e.peers[2].data.unchoked
+        assign_upload_slots(mut e, 48 * SECOND)
+        assert e.peers[0].data.unchoked && !e.peers[1].data.unchoked && !e.peers[2].data.unchoked
+        let expected = std.bytes.Bytes.new()
+        expected.push_str("suffix")
+        expected.push_bytes(wire.encode(.Choke))
+        expected.push_bytes(wire.encode(.Reject(queued)))
+        assert std.bytes.eq(e.peers[2].data.tx, expected)
+        assert e.peers[2].data.blocks.is_empty() && buffered_payload(e.peers[2].data) == 6
+        assign_upload_slots(mut e, 50 * SECOND)
+        assert e.peers[0].data.unchoked
+        assign_upload_slots(mut e, 51 * SECOND)
+        assert !e.peers[0].data.unchoked && e.peers[1].data.unchoked
+        disconnect(mut e, 1)
+        assign_upload_slots(mut e, 51 * SECOND)
+        assert e.peers[1].token == 12 && e.peers[1].data.unchoked && !e.peers[0].data.unchoked
+        // Peer 0 missed a short slot. On its next turn a downloader at
+        // 1 KiB/s needs enough time to earn a full block of local credit.
+        assign_upload_slots(mut e, 54 * SECOND)
+        assert e.peers[0].data.unchoked && !e.peers[1].data.unchoked
+        assign_upload_slots(mut e, 71 * SECOND)
+        assert e.peers[0].data.unchoked
+        assign_upload_slots(mut e, 72 * SECOND)
+        assert e.peers[1].data.unchoked
+        e.set_limits(Limits.unlimited(), 72 * SECOND)?
+        for p in e.peers {
+            assert p.data.unchoked && p.data.slot is .Free && !upload_limited(p.data)
+        }
+    }
+}
+
+test "a repeated choke parks a single FIFO ticket and never holds download credit" {
+    provide { std.sys.Clock.Fixed } {
+        let j = priority_job()?
+        let pool = Pool {}
+        let c = ChannelState { token: 1, rates: Rates { sampled: 1 }, fast: true, seen_message: true }
+        c.fetch.available = [128]
+        set_rate(mut pool.download, 1, 0)
+        spend(mut pool.download, 16384)
+        let older = RateWait {}
+        let younger = RateWait {}
+        assert !rate_ready(mut pool.download, mut older, 2, 16384, 0)
+        let now: u64 = 0
+        for i in 0..3 {
+            assert accept_message(mut c, mut j, b"\x01", mut pool, now)?
+            assert assign(mut c, mut j, mut pool, now) == .Assigned
+            assert c.fetch.limited.ticket == 2 && c.fetch.suspended_ticket == 0
+            if i == 2 { break }
+            assert accept_message(mut c, mut j, b"\x00", mut pool, now)?
+            assert accept_message(mut c, mut j, b"\x00", mut pool, now)?
+            assert c.fetch.limited.ticket == 0 && c.fetch.suspended_ticket == 2
+            assert pool.reserved == 0 && pool.download.credit == 0
+            if i == 0 {
+                assert !rate_ready(mut pool.download, mut younger, 3, 16384, now)
+                now = 16 * SECOND
+                assert grant(mut pool.download, Candidate { token: 2, wait: older, more: true }, now)
+                older = RateWait {}
+                assert rate_ready(mut pool.download, mut older, 2, 16384, now)
+                spend(mut pool.download, 16384)
+            }
+        }
+        let next = Candidate {}
+        consider(mut next, younger, 3, 0)
+        consider(mut next, c.fetch.limited, 1, 1)
+        assert grant(mut pool.download, next, now + SECOND)
+        assert pool.download.turn == 1
+        resume_requests(mut c.fetch, now + SECOND)
+        request_more(mut c, j, mut pool.download, now + SECOND)
+        assert c.fetch.pending.len() == 1 && pool.download.credit == 1020 * SECOND
+    }
+}
+
+test "a reject before a choke preserves order and prices the retry ahead of a short tail" {
+    provide { std.sys.Clock.Fixed } {
+        let pool = Pool {}
+        let j = race_fixture()?
+        let c = ChannelState { token: 1, rates: Rates { sampled: 1 }, fast: true, seen_message: true }
+        let block = wire.Block { index: 0, begin: 2, length: 4 }
+        c.fetch = Fetch {
+            index: .Some(0), choked: false, requested: 6, received: 2, available: [128],
+            bytes: std.bytes.Bytes.zeroed(7), progress: SECOND
+        }
+        assert c.fetch.pending.push(block)
+        set_rate(mut pool.download, 1, SECOND)
+        spend(mut pool.download, 16384)
+        request_more(mut c, j, mut pool.download, SECOND)
+        assert c.fetch.limited.bytes == 1 && c.fetch.limited.ticket == 1
+        let next = RateWait {}
+        assert !rate_ready(mut pool.download, mut next, 2, 1, SECOND)
+        let reject = wire.encode(.Reject(block))
+        assert accept_message(mut c, mut j, reject.view_of()[4..], mut pool, SECOND)?
+        assert accept_message(mut c, mut j, b"\x00", mut pool, SECOND)?
+        assert c.fetch.suspended_ticket == 1 && awaiting_unchoke(c.fetch)
+        let now = 2 * SECOND
+        assert accept_message(mut c, mut j, b"\x01", mut pool, now)?
+        request_more(mut c, j, mut pool.download, now)
+        assert c.fetch.limited.bytes == 4 && c.fetch.limited.ticket == 1
+        let chosen = Candidate {}
+        consider(mut chosen, next, 2, 1)
+        consider(mut chosen, c.fetch.limited, 1, 0)
+        assert grant(mut pool.download, chosen, now)
+        assert pool.download.turn == 1
+        resume_requests(mut c.fetch, now)
+        request_more(mut c, j, mut pool.download, now)
+        assert c.fetch.pending.front() == .Some(block) && pool.download.credit == 1020 * SECOND
+        assert c.fetch.limited.bytes == 1 && c.fetch.limited.ticket > next.ticket
+    }
+}
+
+test "a full download pool preserves a rotating partial but expires it for a waiting piece" {
+    provide { std.sys.Host, NoDevice } {
+        let e = Engine.open(std.sys.SocketAddr.localhost(0))?
+        defer { let _ = try e.close() }
+        e.add(priority_job()?)?
+        let other = mirror_fixture()?
+        other.id = other.meta.id()
+        other.web = WebDownload {}
+        e.add(move other)?
+        competing_peer(mut e, 10, 128, 0)?
+        competing_peer(mut e, 11, 128, 1)?
+        competing_peer(mut e, 12, 64, 0)?
+        e.peers[0].data.fetch = Fetch {
+            index: .Some(0), choked: true, requested: 2, received: 2,
+            bytes: std.bytes.Bytes.zeroed(4), progress: 50 * SECOND, payload_at: SECOND
+        }
+        e.peers[0].data.last_download = .Some(SECOND)
+        e.jobs[0].reserved = [128]
+        e.pool.reserved = DOWNLOAD_LIMIT
+        e.pool.slots = 2
+        for i in 1..3 {
+            let job = 2 - i
+            assert assign(mut e.peers[i].data, mut e.jobs[job], mut e.pool, 2 * SECOND) == .Full
+            assert partial_turn(e, 0, 0, 66 * SECOND) == .Keep
+            assert partial_turn(e, 0, 0, 67 * SECOND) == .Keep
+            e.peers[i].data.fetch.hold = .Probing { piece: i - 1, ticket: i, since: 68 * SECOND }
+            assert partial_turn(e, 0, 0, 68 * SECOND) == .Release
+            e.peers[i].data.fetch.hold = .None
+            withdraw_waiter(mut e.pool, e.peers[i].token)
+            assert partial_turn(e, 0, 0, 120 * SECOND) == .Keep
+        }
+        e.peers[2].data.fetch.available = [128]
+        assert partial_turn(e, 0, 0, 4 * SECOND) == .Peer(2)
+    }
+}
+
+test "slow upload slot changes retain partial downloads only once the last request is answered" {
+    provide { std.sys.Clock.Fixed } {
+        for allowed in [false, true] {
+            let pool = Pool {}
+            let j = race_fixture()?
+            let c = ChannelState { token: 1, rates: Rates { sampled: 1 }, fast: true, seen_message: true }
+            let b = wire.Block { index: 0, begin: 4, length: 3 }
+            c.fetch = Fetch {
+                index: .Some(0), choked: false, requested: 7, received: 4, available: [128],
+                bytes: std.bytes.Bytes.zeroed(7), progress: SECOND
+            }
+            c.fetch.bytes.copy_from_slice(0, b"abcd", 0, 4)
+            assert c.fetch.pending.push(b)
+            assert accept_message(mut c, mut j, b"\x00", mut pool, 2 * SECOND)?
+            assert stalled(c.fetch, 31 * SECOND)
+            let reject = wire.encode(.Reject(b))
+            assert accept_message(mut c, mut j, reject.view_of()[4..], mut pool, 3 * SECOND)?
+            assert awaiting_unchoke(c.fetch) && !stalled(c.fetch, 100 * SECOND)
+            assert c.fetch.received == 4 && c.fetch.retry.front() == .Some(b)
+            let resume = if allowed { wire.encode_fast(.Allowed { index: 0 }) } else { wire.encode(.Unchoke) }
+            assert accept_message(mut c, mut j, resume.view_of()[4..], mut pool, 100 * SECOND)?
+            request_more(mut c, j, mut pool.download, 100 * SECOND)
+            assert !awaiting_unchoke(c.fetch) && c.fetch.pending.front() == .Some(b)
+            assert std.bytes.eq(c.fetch.tx, wire.encode(.Request(b)))
+            assert accept_message(mut c, mut j, b"\x01", mut pool, 110 * SECOND)?
+            assert !stalled(c.fetch, 129 * SECOND) && stalled(c.fetch, 130 * SECOND)
+        }
+    }
+}

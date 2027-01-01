@@ -731,7 +731,11 @@ class Daemon(DaemonHarness):
                 big = offer(first, big_id, b"\xc0")
                 self.assertEqual(big.receive(), struct.pack("!BIII", 6, 0, 0, len(block)))
                 small = offer(second, small_id, b"\x80")
-                until(lambda: self.transfer(hash_=small_id.hex())["peers"] == 1)
+                waiting = until(lambda: (r := self.transfer(hash_=small_id.hex()))["heading"] ==
+                                "Waiting for a download buffer" and r)
+                self.assertIs(waiting["peer_list"][0].get("waiting_for_buffer"), True)
+                self.assertFalse(waiting.get("download_limited"))
+                self.assertIn(b"typebt_download_buffer_waiters 1\n", self.request("/metrics"))
                 self.assertIn(b"typebt_download_reserved_bytes 67108864\n", self.request("/metrics"))
                 for at in range(0, size, len(block)):
                     if at:
@@ -746,6 +750,7 @@ class Daemon(DaemonHarness):
                 self.action("pause", big_id.hex())
                 stats = self.request("/metrics")
                 self.assertIn(b"typebt_download_slots 0\n", stats)
+                self.assertIn(b"typebt_download_buffer_waiters 0\n", stats)
                 self.assertIn(b"typebt_download_reserved_bytes 0\n", stats)
                 self.assertFalse((self.data / "large").exists())
 
@@ -1276,8 +1281,8 @@ class Daemon(DaemonHarness):
                 self.assertIn(b'typebt_upload_transfers{state="waiting_request"} 1\n', metrics)
                 self.assertIn(b'typebt_upload_transfers{state="no_interest"} 1\n', metrics)
                 labels = [line.split() for line in metrics.splitlines() if line.startswith(b"typebt_upload_transfers{")]
-                self.assertEqual(len(labels), 13)
-                self.assertEqual(len({name for name, value in labels}), 13)
+                self.assertEqual(len(labels), 14)
+                self.assertEqual(len({name for name, value in labels}), 14)
                 self.assertEqual(sum(int(value) for name, value in labels), 2)
                 self.action("remove")
                 self.assertEqual(first.recv(1), b"")

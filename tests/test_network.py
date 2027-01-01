@@ -274,7 +274,10 @@ class Fast(TransferFixture):
             a.message(b"\x07" + requests[0][1:9] + self.f.pieces[0][:BLOCK])
             a.send(frame(b"\x00") + b"".join(frame(b"\x10" + block[1:]) for block in requests[1:]))
             b.send(frame(b"\x05\x80") + frame(b"\x01"))
-            serve_piece(b, self.f, 0)
+            for n in range(1, 4):
+                begin = n * BLOCK
+                self.assertEqual(b.receive(), struct.pack("!BIII", 6, 0, begin, BLOCK))
+                b.message(struct.pack("!BII", 7, 0, begin) + self.f.pieces[0][begin:begin + BLOCK])
             b.send(b"".join(self.indexed(4, i) for i in (1, 2, 3)))
             for i in (1, 2, 3):
                 serve_piece(b, self.f, i)

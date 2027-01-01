@@ -17,6 +17,8 @@ scripts/offline --browser --reference
 
 For the core checks alone, run `scripts/offline` without switches. It runs Blood checks, lint, development and optimized native tests, builds both release binaries and the web bundle, then runs the independent fixture, network, magnet and daemon suites. Output is in `build/`.
 
+Add `--slow` to exercise real clients at 1 KiB/s. With `--reference`, that also runs four [paced qBittorrent transfers](bench/reference-limits.md). Allow about 40 extra minutes for both sets of slow cases in sequence.
+
 To run the underlying `scripts/check` directly, mount the checkout at `/workspace` in an isolated Linux environment with only interface `(1, "lo")`. Put the matching `blood` and compiler tools on `PATH`. Some tests check the working directory and interface list before opening sockets.
 
 The reference tests use qBittorrent and Transmission with new profiles and generated payloads. Transmission can connect directly to a listening TypeBT seed using its own saved peer list. A separate test uses a TCP relay. See [the interoperability notes](docs/compatibility.md) for what each test establishes.
@@ -78,6 +80,21 @@ build/typebt metrics --state "$PWD/lab/state" --viewer
 ```
 
 `add` defaults to checking an existing seed. Add `--download` for a new destination. The daemon shares verified pieces after publication. `pause`, `resume`, `recheck` and `remove` take the transfer ID shown by `status` and the same `--state DIR`. Removal keeps the original torrent, stage and payload. The daemon stores its own metadata copy and a durable session manifest.
+
+### Limit transfer speed
+
+Open **Speed limits** in either graphical client or use `typebt limits`. The daemon saves one upload limit and one download limit for the entire library. Values are whole KiB/s. Zero removes the limit in that direction.
+
+```sh
+state="$PWD/lab/state"
+build/typebt limits --state "$state" --viewer
+build/typebt limits --state "$state" --upload-kib-s 4096 --download-kib-s 16384
+build/typebt limits --state "$state" --upload-kib-s 0
+```
+
+The last command leaves downloads at 16 MiB/s. Standalone `seed` and `download` accept `--upload-kib-s`; `download` also accepts `--download-kib-s`. Those values last for one invocation.
+
+TypeBT spaces out upload blocks and new requests. Work already in progress can finish, so a short sample can exceed the limit. At low rates, interested readers take turns. **Peers** shows who is waiting for an upload slot, a download buffer or permission from the other peer to resume a partial piece. [Pacing, concurrent edits and metrics](docs/control.md#session-speed-limits).
 
 ### Add a magnet
 

@@ -31,6 +31,7 @@ priv enum Reply {
     Data(Snapshot)
     Files(FilePage)
     PageFailed
+    LimitsChanged
     Accepted
     Failed(str)
 }
@@ -81,6 +82,12 @@ priv fn wire(host: str, token: str, req: Request) -> std.bytes.Bytes {
 }
 
 priv fn interpret(status: str, body: str, token: str, req: Request) -> Reply {
+    if req.path == "limits" {
+        if status == "409" { return .LimitsChanged }
+        if status == "403" { return .Failed("Only an operator can change speed limits.") }
+        if status == "400" { return .Failed("The daemon rejected these limits. Check both values.") }
+        if status == "503" { return .Failed("Save unconfirmed. Check speed limits after reconnecting.") }
+    }
     if status == "401" || status == "403" { return .Failed("Token rejected. Check the token file.") }
     if req.page {
         if status != "200" { return .PageFailed }

@@ -1,0 +1,273 @@
+namespace session
+
+// A four-byte piece uses the last space in a full pool. The first
+// connection still has a second piece to request after that one.
+priv fn held_peers(mut e: Engine) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, torrent.Error } {
+    e.add(priority_job()?)?
+    let other = mirror_fixture()?
+    other.web = WebDownload {}
+    other.id = other.meta.id()
+    e.add(move other)?
+    competing_peer(mut e, 10, 192, 0)?
+    competing_peer(mut e, 11, 128, 1)?
+    e.peers[0].data.fetch = Fetch {
+        index: .Some(0), choked: true, requested: 2, received: 2, available: [192],
+        bytes: std.bytes.Bytes.zeroed(4), progress: SECOND, payload_at: SECOND
+    }
+    e.jobs[0].reserved = [128]
+    e.pool.reserved = DOWNLOAD_LIMIT
+    e.pool.slots = 2
+    schedule_downloads(mut e, 2 * SECOND)
+    assert e.peers[1].data.fetch.hold is .Capacity
+    assert std.bytes.eq(e.peers[1].data.tx, wire.encode(.NotInterested))
+    assert e.pool.waiter.is_none() && e.pool.repick
+    e.peers[1].data.fetch.choked = true
+    e.peers[1].data.tx.clear()
+}
+
+test "expired grace restores interest but cannot release a partial to another choked source" {
+    provide { std.sys.Host, NoDevice } {
+        let e = Engine.open(std.sys.SocketAddr.localhost(0))?
+        defer { let _ = try e.close() }
+        held_peers(mut e)?
+        let now = 2 * SECOND + RESUME_GRACE
+        schedule_downloads(mut e, now - 1)
+        assert e.peers[1].data.fetch.hold is .Capacity && e.peers[1].data.tx.is_empty()
+        assert partial_turn(e, 0, 0, now) == .Keep
+        schedule_downloads(mut e, now)
+        assert e.peers[1].data.fetch.hold is .Probing
+        assert std.bytes.eq(e.peers[1].data.tx, wire.encode(.Interested))
+        assert partial_turn(e, 0, 0, now + 40 * SECOND) == .Keep
+        assert e.pool.waiter.is_none() && e.pool.returning.is_none()
+        e.peers[1].data.fetch.choked = false
+        schedule_downloads(mut e, now + 40 * SECOND)
+        assert e.pool.waiter is .Some(w) && w.token == 11
+        assert partial_turn(e, 0, 0, now + 40 * SECOND) == .Release
+    }
+}
+
+test "a long first choke cannot make the very first slot eligible for eviction" {
+    provide { std.sys.Host, NoDevice } {
+        let e = Engine.open(std.sys.SocketAddr.localhost(0))?
+        defer { let _ = try e.close() }
+        held_peers(mut e)?
+        let first = e.peers[1].data.fetch.hold
+        let assert .Capacity { ticket, .. } = first
+        for round in 1..=4 {
+            let now = round * 300 * SECOND
+            schedule_downloads(mut e, now)
+            assert e.peers[1].data.fetch.hold is .Probing
+            // The original job regains its turn first. Two unrelated
+            // readers then have their 48-second turns before our other job.
+            e.peers[0].data.fetch.payload_at = now + 16 * SECOND
+            e.peers[1].data.fetch.choked = false
+            e.peers[1].data.tx.clear()
+            schedule_downloads(mut e, now + 112 * SECOND)
+            assert e.peers[1].data.fetch.hold is .Capacity { ticket: saved, .. } && saved == ticket
+            assert std.bytes.eq(e.peers[1].data.tx, wire.encode(.NotInterested))
+            assert partial_turn(e, 0, 0, now + 113 * SECOND) == .Keep
+            schedule_downloads(mut e, now + 113 * SECOND)
+            assert !e.pool.repick && e.peers[1].data.fetch.hold is .Capacity
+            e.peers[1].data.fetch.choked = true
+        }
+    }
+}
+
+test "a grace probe keeps its ticket until capacity actually frees" {
+    provide { std.sys.Host, NoDevice } {
+        let e = Engine.open(std.sys.SocketAddr.localhost(0))?
+        defer { let _ = try e.close() }
+        held_peers(mut e)?
+        schedule_downloads(mut e, 2 * SECOND + RESUME_GRACE)
+        assert e.peers[1].data.fetch.hold is .Probing
+        e.peers[1].data.tx.clear()
+        e.peers[0].data.fetch.choked = false
+        e.jobs[0].bitfield = [128]
+        release_fetch(mut e.peers[0].data.fetch, mut e.jobs[0], mut e.pool)
+        e.pick_cursor = 0
+        schedule_downloads(mut e, 150 * SECOND)
+        assert e.pool.returning is .Some(r) && r.token == 11 && e.peers[1].data.tx.is_empty()
+        assert e.peers[0].data.fetch.index.is_none()
+        e.peers[1].data.fetch.choked = false
+        schedule_downloads(mut e, 151 * SECOND)
+        assert e.peers[1].data.fetch.index == .Some(0) && e.peers[0].data.fetch.index.is_none()
+    }
+}
+
+test "a returning peer gets one bounded opportunity before the previous owner can refill" {
+    provide { std.sys.Host, NoDevice } {
+        for outcome in 0..3 {
+            let e = Engine.open(std.sys.SocketAddr.localhost(0))?
+            defer { let _ = try e.close() }
+            held_peers(mut e)?
+            e.peers[0].data.fetch.choked = false
+            e.jobs[0].bitfield = [128]
+            release_fetch(mut e.peers[0].data.fetch, mut e.jobs[0], mut e.pool)
+            e.pick_cursor = 0
+            let now = 5 * SECOND
+            schedule_downloads(mut e, now)
+            assert e.pool.returning is .Some(r) && r.token == 11
+            assert std.bytes.eq(e.peers[1].data.tx, wire.encode(.Interested))
+            assert e.peers[0].data.fetch.index.is_none() && !e.pool.repick
+            schedule_downloads(mut e, now + 5 * SECOND - 1)
+            assert e.peers[0].data.fetch.index.is_none()
+            if outcome == 0 { e.peers[1].data.fetch.choked = false }
+            if outcome == 1 { disconnect(mut e, 1) }
+            let at = if outcome == 2 { now + 5 * SECOND } else { now + 5 * SECOND - 1 }
+            schedule_downloads(mut e, at)
+            assert e.pool.returning.is_none() && e.pool.reserved == DOWNLOAD_LIMIT
+            if outcome == 0 {
+                assert e.peers[1].data.fetch.index == .Some(0) && e.peers[0].data.fetch.index.is_none()
+            } else { assert e.peers[0].data.fetch.index == .Some(1) }
+        }
+    }
+}
+
+test "a disconnected waiter cannot inherit a returning peer's grant after a slot swap" {
+    provide { std.sys.Host, NoDevice } {
+        let e = Engine.open(std.sys.SocketAddr.localhost(0))?
+        defer { let _ = try e.close() }
+        held_peers(mut e)?
+        competing_peer(mut e, 12, 64, 1)?
+        schedule_downloads(mut e, 2 * SECOND)
+        e.peers[2].data.fetch.choked = true
+        assert e.peers[2].data.fetch.hold is .Capacity
+        release_fetch(mut e.peers[0].data.fetch, mut e.jobs[0], mut e.pool)
+        schedule_downloads(mut e, 3 * SECOND)
+        assert e.pool.returning is .Some(r) && r.token == 11
+        disconnect(mut e, 1)
+        assert e.peers[1].token == 12 && e.pool.returning.is_none() && e.pool.repick
+        e.peers[1].data.fetch.choked = false
+        schedule_downloads(mut e, 4 * SECOND)
+        assert e.peers[1].data.fetch.index == .Some(1)
+    }
+}
+
+// An independent seed can assign another slot every 70 seconds, just
+// beyond the initial grace. Displacing a blocked partial must not let
+// that same connection immediately displace the new owner in return.
+test "a discarded partial backs off only its own next eviction" {
+    provide { std.sys.Host, NoDevice } {
+        let e = Engine.open(std.sys.SocketAddr.localhost(0))?
+        defer { let _ = try e.close() }
+        held_peers(mut e)?
+        let now = 2 * SECOND + RESUME_GRACE
+        schedule_downloads(mut e, now)
+        e.peers[1].data.fetch.choked = false
+        schedule_downloads(mut e, now)
+        assert partial_turn(e, 0, 0, now) == .Release
+        preempt_partial(mut e.peers[0].data.fetch, mut e.jobs[0], mut e.pool)
+        schedule_downloads(mut e, now)
+        assert e.pool.preemptions == 1 && e.pool.preempted_bytes == 2
+        assert e.peers[1].data.fetch.index == .Some(0)
+        assert e.peers[0].data.fetch.reclaim_delay == 2 * RESUME_GRACE
+        assert e.peers[1].data.fetch.reclaim_delay == RESUME_GRACE
+        now += 2 * SECOND
+        e.peers[1].data.fetch = Fetch {
+            index: .Some(0), choked: true, requested: 2, received: 2, available: [128],
+            bytes: std.bytes.Bytes.zeroed(4), progress: now, payload_at: now
+        }
+        e.peers[0].data.fetch.choked = false
+        schedule_downloads(mut e, now)
+        assert e.peers[0].data.fetch.hold is .Capacity
+        e.peers[0].data.fetch.choked = true
+        schedule_downloads(mut e, now + 70 * SECOND)
+        assert e.peers[0].data.fetch.hold is .Capacity && !e.pool.repick
+        // No more progress. The extra time is bounded even when the
+        // stalled owner stays connected and keeps sending keepalives.
+        now += 2 * RESUME_GRACE
+        schedule_downloads(mut e, now)
+        assert e.peers[0].data.fetch.hold is .Probing
+        e.peers[0].data.fetch.choked = false
+        schedule_downloads(mut e, now)
+        assert partial_turn(e, 1, 1, now) == .Release
+        for _ in 0..10 {
+            preempt_partial(mut e.peers[1].data.fetch, mut e.jobs[1], mut e.pool)
+            assert reserve_download(mut e.pool, 4)
+            e.peers[1].data.fetch.index = .Some(0)
+            e.peers[1].data.fetch.bytes = std.bytes.Bytes.zeroed(4)
+            e.peers[1].data.fetch.received = 2
+            e.jobs[1].reserved = [128]
+        }
+        assert e.peers[1].data.fetch.reclaim_delay == MAX_RECLAIM_DELAY
+    }
+}
+
+test "partial space protects a larger deferred turn and a failed early unchoke expires" {
+    provide { std.sys.Host, NoDevice } {
+        for resume in [true, false] {
+            let e = Engine.open(std.sys.SocketAddr.localhost(0))?
+            defer { let _ = try e.close() }
+            held_peers(mut e)?
+            e.peers[0].data.fetch.choked = false
+            let small = mirror_fixture()?
+            small.meta = torrent.inspect("d4:infod6:lengthi2e4:name1:z12:piece lengthi2e6:pieces20:xxxxxxxxxxxxxxxxxxxxee")?
+            small.id = small.meta.id()
+            small.web = WebDownload {}
+            e.add(move small)?
+            competing_peer(mut e, 12, 128, 2)?
+            e.pick_cursor = 2
+            // Only half of the four bytes needed by the first waiter.
+            release_download(mut e.pool, 2)
+            let now = 4 * SECOND
+            schedule_downloads(mut e, now)
+            assert e.pool.returning is .Some(r) && r.token == 11
+            assert e.peers[2].data.fetch.index.is_none() && !e.pool.repick
+            assert std.bytes.eq(e.peers[1].data.tx, wire.encode(.Interested))
+            e.peers[1].data.fetch.choked = !resume
+            schedule_downloads(mut e, now + SECOND)
+            if resume {
+                assert e.pool.waiter is .Some(w) && w.token == 11
+                assert e.peers[2].data.fetch.index.is_none()
+                release_fetch(mut e.peers[0].data.fetch, mut e.jobs[0], mut e.pool)
+                schedule_downloads(mut e, now + 2 * SECOND)
+                assert e.peers[1].data.fetch.index == .Some(0)
+            } else {
+                assert e.pool.returning.is_some() && e.peers[2].data.fetch.index.is_none()
+                schedule_downloads(mut e, now + 5 * SECOND)
+                assert e.pool.returning.is_none() && e.peers[2].data.fetch.index == .Some(0)
+                // A slow owner remains active while a smaller companion
+                // turns over. A missed opportunity is spent, even when
+                // the larger waiter still cannot fit.
+                for turn in 1..=4 {
+                    release_fetch(mut e.peers[2].data.fetch, mut e.jobs[2], mut e.pool)
+                    schedule_downloads(mut e, now + (5 + turn) * SECOND)
+                    assert e.pool.returning.is_none() && e.peers[2].data.fetch.index == .Some(0)
+                }
+                e.peers[1].data.fetch.choked = false
+                schedule_downloads(mut e, now + 10 * SECOND)
+                assert e.pool.waiter is .Some(w) && w.token == 11
+                release_fetch(mut e.peers[0].data.fetch, mut e.jobs[0], mut e.pool)
+                schedule_downloads(mut e, now + 11 * SECOND)
+                assert e.peers[1].data.fetch.index == .Some(0)
+            }
+        }
+    }
+}
+
+test "a probe against an old partial does not evict a younger one" {
+    provide { std.sys.Host, NoDevice } {
+        let e = Engine.open(std.sys.SocketAddr.localhost(0))?
+        defer { let _ = try e.close() }
+        held_peers(mut e)?
+        competing_peer(mut e, 12, 64, 0)?
+        let now = 2 * SECOND + RESUME_GRACE
+        e.peers[2].data.fetch = Fetch {
+            index: .Some(1), choked: true, requested: 2, received: 2, available: [64],
+            bytes: std.bytes.Bytes.zeroed(4), progress: now - 3 * SECOND, payload_at: now - 3 * SECOND
+        }
+        e.jobs[0].reserved = [192]
+        schedule_downloads(mut e, now)
+        assert e.peers[1].data.fetch.hold is .Probing
+        e.peers[1].data.fetch.choked = false
+        schedule_downloads(mut e, now)
+        assert e.pool.waiter is .Some(w) && w.token == 11 && !e.pool.repick
+        assert partial_turn(e, 2, 0, now) == .Keep
+        assert partial_turn(e, 0, 0, now) == .Release
+        preempt_partial(mut e.peers[0].data.fetch, mut e.jobs[0], mut e.pool)
+        assert partial_turn(e, 2, 0, now + RESUME_GRACE) == .Keep
+        schedule_downloads(mut e, now)
+        assert e.peers[1].data.fetch.index == .Some(0)
+        assert e.peers[2].data.fetch.received == 2 && e.pool.preemptions == 1
+    }
+}

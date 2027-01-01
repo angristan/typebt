@@ -94,7 +94,7 @@ priv fn web_failed(mut w: WebDownload, count: u64, now: u64, corrupt: bool) {
     w.phase = .Exhausted
 }
 
-priv fn web_verified(mut j: Job, mirror: u64, ok: bool, now: u64) {
+priv fn web_verified(mut j: Job, mirror: u64, ok: bool, now: u64, mixed: bool = false) {
     if j.web.pending == 0 { return }
     j.web.pending -= 1
     // Commit order is independent of piece order. Any verified sibling
@@ -109,7 +109,11 @@ priv fn web_verified(mut j: Job, mirror: u64, ok: bool, now: u64) {
     }
     // A batch can have several failed pieces. Quarantine that mirror once
     // and finish independent verification of the remaining pieces.
-    if !ok && (j.web.bad & (1 << mirror)) == 0 {
+    if !ok && mixed {
+        // A bad peer prefix and a bad HTTP range are indistinguishable
+        // until we retry the whole piece from a single source.
+        j.single_source = true
+    } else if !ok && (j.web.bad & (1 << mirror)) == 0 {
         web_failed(mut j.web, j.meta.web_seeds.len(), now, true)
     }
     if j.web.pending == 0 && j.web.phase == .Verifying {
@@ -124,16 +128,19 @@ priv struct WebBatch {
     total: u64 = 0
     filled: u64 = 0
     pieces: Vec<std.bytes.Bytes> = []
+    owner: Option<u64> = .None
+    gaps: Vec<WebGap> = []
+    whole: Option<FileRetry> = .None
 }
 
-priv enum WebAdmission { Skip, Searching, Full, Ready(WebBatch) }
+priv enum WebAdmission { Skip, Searching, Full(u64), Ready(WebBatch) }
 
 priv fn web_batch(mut j: Job, mut pool: Pool) -> WebAdmission {
     let count = j.meta.piece_count()
     let selected = scan(mut j.web.search, [], j.bitfield, j.reserved, count, j.next_piece, j.pick_epoch,
         j.order, .None, j.selection.mask())
     let .Some(first) = selected else { return if j.web.search.left > 0 { .Searching } else { .Skip } }
-    if pool.waiter.is_some() { return .Full }
+    if pool.waiter.is_some() || pool.returning.is_some() { return .Full(first) }
     let b = WebBatch { first, width: j.meta.piece_length }
     // Crossing into another file always requires a second GET. Commit
     // complete pieces from this file first so an unavailable neighbour
@@ -153,7 +160,7 @@ priv fn web_batch(mut j: Job, mut pool: Pool) -> WebAdmission {
         b.total += size
         if size < b.width { break }
     }
-    if b.pieces.is_empty() { return .Full }
+    if b.pieces.is_empty() { return .Full(first) }
     // A peer may have reserved or finished the previous extent between
     // attempts. Refusals apply only to the same start and length.
     if j.web.extent_first != first || j.web.extent_pieces != b.pieces.len() {
@@ -179,8 +186,9 @@ priv fn web_span(mut b: WebBatch, m: torrent.Meta) -> Option<torrent.Span> fails
     // Limit a work turn even on a long sequence of virtual files. Padding
     // already contains zeros, and never needs an HTTP request.
     for _ in 0..16 {
+        next_gap(mut b)
         if b.filled == b.total { break }
-        let .Some(part) = m.span(b.first * b.width + b.filled, b.total - b.filled) else { fail web_error() }
+        let .Some(part) = m.span(b.first * b.width + b.filled, web_room(b)) else { fail web_error() }
         if !m.files[part.file].padding { return .Some(part) }
         b.filled += part.length
     }
@@ -188,7 +196,18 @@ priv fn web_span(mut b: WebBatch, m: torrent.Meta) -> Option<torrent.Span> fails
 }
 
 priv fn web_copy(mut b: WebBatch, payload: [u8]) fails { std.sys.IoError } {
-    if payload.len() > b.total - b.filled { fail web_error() }
+    if payload.len() > web_room(b) { fail web_error() }
+    if b.whole is .Some(file) {
+        // Charge and count every response byte, but write only into the
+        // missing ranges. Even a failed retry leaves peer bytes intact.
+        for gap in b.gaps {
+            let start = std.num.max(std.num.max(b.filled, file.resume), gap.start)
+            let end = std.num.min(b.filled + payload.len(), gap.end)
+            if start < end { b.pieces[0].copy_from_slice(start, payload, start - b.filled, end - start) }
+        }
+        b.filled += payload.len()
+        return
+    }
     let pos: u64 = 0
     while pos < payload.len() {
         let part = b.filled / b.width
@@ -201,7 +220,7 @@ priv fn web_copy(mut b: WebBatch, payload: [u8]) fails { std.sys.IoError } {
 }
 
 priv fn web_commit(mut pool: Pool, mut j: Job, move b: WebBatch) needs { std.sys.Clock } {
-    let source = Contributor.Web { mirror: j.web.mirror }
+    let source = Contributor.Web { mirror: j.web.mirror, mixed: b.owner.is_some() }
     j.web.phase = .Verifying
     let index = b.first
     for piece in move b.pieces {

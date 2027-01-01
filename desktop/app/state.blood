@@ -1,6 +1,6 @@
 namespace ribbon
 
-priv enum Panel { Activity, Peers, Trackers, Files, AddForm, Confirm(str) }
+priv enum Panel { Activity, Peers, Trackers, Files, Limits, AddForm, Confirm(str) }
 
 priv enum Msg {
     Sort(str)
@@ -22,6 +22,8 @@ priv enum Msg {
     StartPaused
     Priority(str, u64, Priority)
     Page(u64)
+    Limit(bool, str)
+    SaveLimits
     Submit
     Change(str, str)
     Cancel
@@ -47,6 +49,7 @@ priv struct State {
     selected: str = ""
     reveal: bool = false
     history: Vec<Point> = []
+    draft: LimitDraft = LimitDraft {}
     panel: Panel = .Activity
     metadata: str = ""
     root: str = ""
@@ -134,7 +137,7 @@ priv fn choose(mut s: State, id: str) {
         s.reveal = true
         s.history.clear()
         reset_page(mut s, 0)
-        if !(s.panel is .AddForm) { s.panel = .Activity }
+        if !(s.panel is .AddForm || s.panel is .Limits) { s.panel = .Activity }
     }
 }
 
@@ -171,6 +174,7 @@ priv fn poll_request(s: State) -> Request {
 priv fn merge_delta(mut current: Snapshot, mut snap: Snapshot) -> bool {
     let .Set(count) = snap.transfer_count else { return false }
     let .Set(elapsed) = snap.elapsed_ms else { return false }
+    if snap.limits.is_set() != current.limits.is_set() { return false }
     if count != current.transfers.len() || snap.sequence <= current.sequence { return false }
     let changes = Map.new<str, u64>()
     for i in 0..snap.transfers.len() { changes.insert(snap.transfers[i].id.clone(), i) }
@@ -233,6 +237,11 @@ priv fn accept(mut s: State, move snap: Snapshot, now: u64) {
             s.notice = "Files changed. Review the transfer before removing it."
         }
     }
+    if s.panel is .Limits {
+        if !snap.limits.is_set() { s.panel = .Activity }
+        if snap.read_only || s.data.read_only || !snap.limits.is_set() { s.draft = LimitDraft {} }
+        if snap.limits is .Set(limits) && limits.version != s.draft.version { s.draft.stale = true }
+    }
     s.data = move snap
     if sort { reorder(mut s) }
     reconcile(mut s)
@@ -249,7 +258,8 @@ priv fn accept(mut s: State, move snap: Snapshot, now: u64) {
         }
     }
     if s.queued is .Some(req) && !can_dispatch(s, req) {
-        s.notice = if req.path == "transfers/paused" { "Paused import is unavailable. Nothing was added." }
+        s.notice = if req.path == "limits" { "Speed limits changed. Nothing was saved." }
+            else if req.path == "transfers/paused" { "Paused import is unavailable. Nothing was added." }
             else if req.revision.is_some() { "File selection or priorities changed. Action cancelled." }
             else { "Selection changed. Action cancelled." }
         s.queued = .None
@@ -470,6 +480,10 @@ priv fn set_priority(mut s: State, id: str, change: Priority) {
 }
 
 priv fn can_dispatch(s: State, req: Request) -> bool {
+    if req.path == "limits" {
+        let .Some(limits) = pending_limits(s) else { return false }
+        return req.body == std.json.encode(limits)
+    }
     if req.path == "transfers" { return true }
     if req.path == "transfers/paused" { return supports_paused(s.data) }
     if !req.path.starts_with("transfers/${s.selected}/") { return false }
@@ -489,7 +503,7 @@ priv fn update(mut s: State, move msg: Msg) {
             clear_discovery(mut s)
             if is_magnet(s) { s.metadata = "" }
         }
-    } else if (s.queued.is_some() || s.writing) && s.panel is .AddForm { return }
+    } else if (s.queued.is_some() || s.writing) && (s.panel is .AddForm || s.panel is .Limits) { return }
     match move msg {
         .Theme => s.colors = if s.colors.dark { Palette {} } else { dark_palette() }
         .Sort(key) => {
@@ -512,7 +526,15 @@ priv fn update(mut s: State, move msg: Msg) {
             s.panel = .Activity
             s.notice = ""
         }
+        .Limit(download, value) => if s.panel is .Limits && writable(s) && !s.draft.stale {
+            if download { s.draft.down = move value } else { s.draft.up = move value }
+            s.notice = ""
+        }
+        .SaveLimits => if writable(s) && pending_limits(s) is .Some(limits) {
+            s.queued = .Some(Request { path: "limits", body: std.json.encode(limits) })
+        }
         .Open(p) => {
+            if p is .Limits { open_limits(mut s); return }
             if (p is .AddForm || p is .Confirm) && !writable(s) { return }
             if p is .Files { reset_page(mut s, 0) }
             s.panel = move p
@@ -542,7 +564,7 @@ priv fn update(mut s: State, move msg: Msg) {
         .Priority(id, generation, change) => if generation == s.generation { set_priority(mut s, id, change) }
         .Submit => { let _ = submit_import(mut s) }
         .Change(id, action) => {
-            if !writable(s) || s.selected != id { return }
+            if s.panel is .Limits || !writable(s) || s.selected != id { return }
             if action == "remove" {
                 let .Confirm(target) = s.panel else { return }
                 if target != id { return }

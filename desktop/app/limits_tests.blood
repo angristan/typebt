@@ -1,0 +1,147 @@
+namespace ribbon
+
+priv fn with_limits(body: str, version: str) -> str {
+    let limits = Limits { version: version.clone(), download_kib_s: 0, upload_kib_s: 4194304 }
+    body.replace("\"sequence\":", "\"limits\":${std.json.encode(limits)},\"sequence\":")
+}
+
+test "limits require both bounds and a lowercase version; invalid deltas preserve the library" {
+    let body = with_limits(full_body(example(), 1), "0123456789abcdef")
+    for bad in ["null", "{}", "-1", "1.5", "4194305", "\"2\""] {
+        assert decode(body.replace("4194304", bad)).is_none()
+    }
+    assert decode(body.replace("\"limits\":", "\"limits\":null,\"unused\":")).is_none()
+    assert decode(body.replace("\"download_kib_s\":", "\"unused\":")).is_none()
+    for bad in ["", "0123456789ABCDEF", "0123456789abcdeg", "0123456789abcde"] {
+        assert decode(with_limits(example(), bad)).is_none()
+    }
+    let s = State {}
+    deliver(mut s, body, 1)
+    assert s.online && s.data.limits.is_set()
+    deliver(mut s, with_limits(idle_body(), "1123456789abcdef").replace("4194304", "4194305"), 2)
+    assert !s.online && s.resync && s.data.sequence == 7
+    let assert .Set(current) = s.data.limits
+    assert current.version == "0123456789abcdef"
+}
+
+test "an empty delta can invalidate a queued save without rebasing the draft" {
+    let s = State {}
+    deliver(mut s, full_body(with_limits(example(), "0123456789abcdef"), 1), 1)
+    update(mut s, .Open(.Limits))
+    update(mut s, .Limit(true, "8192"))
+    update(mut s, .SaveLimits)
+    assert s.queued.is_some()
+    deliver(mut s, with_limits(idle_body(), "1123456789abcdef"), 2)
+    assert s.online && s.queued.is_none() && s.data.sequence == 11
+    assert s.draft.down == "8192" && s.draft.version == "0123456789abcdef" && s.draft.stale
+    update(mut s, .SaveLimits)
+    assert s.queued.is_none()
+    update(mut s, .Open(.Limits))
+    assert s.draft.down == "0" && s.draft.version == "1123456789abcdef" && !s.draft.stale
+}
+
+test "legacy, viewer and disconnected sessions cannot queue limits" {
+    let s = fixture()
+    update(mut s, .Open(.Limits))
+    assert s.panel is .Activity
+    let body = with_limits(example(), "0123456789abcdef")
+    deliver(mut s, body, 12)
+    update(mut s, .Open(.Limits))
+    update(mut s, .Limit(false, "1"))
+    receive(mut s, .Failed("Offline"), 13)
+    update(mut s, .SaveLimits)
+    assert s.queued.is_none()
+    s.viewer = true
+    deliver(mut s, body, 14)
+    update(mut s, .Open(.Limits))
+    update(mut s, .Limit(false, "1"))
+    update(mut s, .SaveLimits)
+    assert s.panel is .Limits && s.data.read_only && s.draft.up == "4194304" && s.queued.is_none()
+    deliver(mut s, example(), 15)
+    assert s.panel is .Activity
+}
+
+test "speed limit shortcuts submit both values once, allow cancellation and require reload after conflict" {
+    let body = with_limits(example(), "0123456789abcdef")
+    let s = State {}
+    deliver(mut s, body, 1)
+    update(mut s, .Open(.Limits))
+    assert pending_limits(s).is_none()
+    update(mut s, .Limit(true, "4194304"))
+    for bad in ["", "-1", "+1", " 1", "1.0", "4194305", "18446744073709551616"] {
+        update(mut s, .Limit(false, bad.clone()))
+        update(mut s, .SaveLimits)
+        assert s.queued.is_none()
+    }
+    update(mut s, .Limit(false, "0"))
+    let scene = ui.Scene.open<Msg>(256, 960.0, 640.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let assert .Some(area) = scene.rect_of(transfer_list())
+    assert area.h > 160.0
+    scene.input_with(mut s, .Key { key: .Enter, mods: ui.engine.mac_mods(1) }, draw, on)
+    let assert .Some(req) = s.queued.clone()
+    assert can_dispatch(s, req)
+    assert (wire("typebt", "fixture", req).to_str() ?? "").starts_with("POST /v1/limits HTTP/1.1")
+    assert req.body == r#"{"upload_kib_s":0,"download_kib_s":4194304,"version":"0123456789abcdef"}"#
+    update(mut s, .Limit(false, "9"))
+    assert s.draft.up == "0"
+    scene.input_with(mut s, .Key { key: .Escape, mods: ui.Mods {} }, draw, on)
+    assert s.queued.is_none() && s.panel is .Activity
+    for status in ["400", "403"] { assert interpret(status, "{}", "fixture", req) is .Failed }
+    let assert .Failed(message) = interpret("503", "{}", "fixture", req)
+    assert message.contains("unconfirmed") && message.contains("reconnecting")
+    assert interpret("200", r#"{"ok":true}"#, "fixture", req) is .Accepted
+    update(mut s, .Open(.Limits))
+    s.writing = true
+    receive(mut s, interpret("409", "{}", "fixture", req), 2)
+    assert s.resync && !s.online && !s.writing
+    deliver(mut s, body, 3)
+    update(mut s, .Limit(false, "1"))
+    update(mut s, .SaveLimits)
+    assert s.draft.stale && s.queued.is_none()
+}
+
+test "peer rows distinguish upload slots, buffer pressure and a choked partial" {
+    let body = example().replace(r#""direction":"inbound""#,
+        r#""direction":"inbound","waiting_for_slot":true,"upload_limited":true,"waiting_for_buffer":true"#)
+    let assert .Some(data) = decode(body)
+    let p = data.transfers[0].peer_list[0]
+    assert peer_slot(p) == "Slot queued" && p.upload_limited && !p.download_limited
+    assert peer_wait(p) == "Download · Waiting for a buffer"
+    let assert .Some(choked) = decode(body.replace("waiting_for_buffer", "waiting_for_unchoke"))
+    assert peer_wait(choked.transfers[0].peer_list[0]) == "Download · Waiting for unchoke"
+    assert decode(body.replace("waiting_for_buffer\":true", "waiting_for_buffer\":1")).is_none()
+    assert decode(body.replace("waiting_for_slot\":true", "waiting_for_slot\":\"yes\"")).is_none()
+    assert decode(body.replace("waiting_for_buffer\":true", "waiting_for_unchoke\":[]")).is_none()
+    let assert .Some(legacy) = decode(example())
+    assert peer_wait(legacy.transfers[0].peer_list[0]).is_empty()
+}
+
+test "the compact sidebar opens the editor with a bound interface and preserves daemon diagnosis" {
+    let s = State {}
+    let body = with_limits(example(), "0123456789abcdef")
+        .replace("\"sequence\":", r#""interface":"lo","interface_status":"bound","sequence":"#)
+        .replace("\"reason\":", r#""heading":"Upload limited","upload_state":"rate_limit","inspect":"peers","reason":"#)
+        .replace("\"up_rate\":", r#""upload_limited":true,"download_limited":true,"up_rate":"#)
+    deliver(mut s, body, 1)
+    let t = s.data.transfers[0]
+    assert diagnosis(t) == "Upload limited" && t.inspect == "peers" && t.reason == "Receiving blocks"
+    assert t.upload_limited && t.download_limited && t.peer_list[0].upload_limited && t.peer_list[0].download_limited
+    let scene = ui.Scene.open<Msg>(256, 960.0, 640.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let rail = ui.key("root").child("rail")
+    let assert .Some(session) = scene.rect_of(rail.child("session"))
+    let assert .Some(last) = scene.rect_of(rail.child("error"))
+    assert session.y >= last.y + last.h && session.y + session.h <= 640.0
+    let assert .Some(box) = scene.rect_of(rail.child("session").child("limits"))
+    let x = box.x + 5.0
+    let y = box.y + 5.0
+    scene.input_with(mut s, .Down { x, y }, draw, on)
+    scene.input_with(mut s, .Up { x, y }, draw, on)
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert s.panel is .Limits
+    let form = ui.key("root").child("main").child("inspector")
+    assert scene.focused() == form.child("limits").child("download").child("input").child("value")
+}

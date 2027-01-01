@@ -69,7 +69,7 @@ async function start(root,hooks){
     throw Error('Local daemon did not become ready');
   }finally{clearTimeout(timer)}
 }
-test('real daemon: operator lifecycle, file pagination, viewer and preserved source',async t=>{
+test('real daemon: operator lifecycle, speed limits, file pagination, viewer and preserved source',async t=>{
   const root=fs.realpathSync(fs.mkdtempSync('/tmp/typebt-web-'));
   const hooks=[];
   // Close the browser before terminating the daemon and deleting its private state.
@@ -192,6 +192,64 @@ test('real daemon: operator lifecycle, file pagination, viewer and preserved sou
   await page.getByText('Reused 0 pieces (0 B) from checkpoint.').waitFor();
   await $('#tab0').click();
   await capture('operator-light');
+  // Compare the editor's snapshot with the daemon's independent limits endpoint.
+  const endpoint=`${origin}/v1/limits`;
+  const auth=file=>({Authorization:`Bearer ${fs.readFileSync(`${root}/state/${file}`,'utf8').trim()}`});
+  async function readLimits(file,upload_kib_s,download_kib_s){
+    const reply=await fetch(endpoint,{headers:auth(file)});
+    assert.equal(reply.status,200);
+    const current=await reply.json();
+    assert.match(current.version,/^[a-f0-9]{16}$/);
+    assert.deepEqual(current,{upload_kib_s,download_kib_s,version:current.version});
+    return current;
+  }
+  const initial=await readLimits('token',0,0);
+  await $('#limits').press('Enter');
+  const upload=page.getByLabel('Upload (KiB/s)',{exact:true});
+  const download=page.getByLabel('Download (KiB/s)',{exact:true});
+  assert.equal(await upload.inputValue(),'0');
+  assert.equal(await download.inputValue(),'0');
+  assert.match(await $('#limit-range').innerText(),/0 in either field/);
+  await upload.fill('128');
+  const saved=page.waitForResponse(endpoint);
+  await upload.press('Enter');
+  const reply=await saved;
+  assert.equal(reply.status(),200);
+  assert.deepEqual(reply.request().postDataJSON(),{...initial,upload_kib_s:128});
+  assert.deepEqual(await reply.json(),{ok:true});
+  await confirmed('Session speed limits saved.');
+  const applied=await readLimits('token',128,0);
+  assert.notEqual(applied.version,initial.version);
+  await $('#limits .up').waitFor();
+  await $('#limits').click();
+  await $('#speed [data-write]:enabled').waitFor();
+  assert.equal(await upload.inputValue(),'128');
+  assert.deepEqual(await $('#current-limits b').allTextContents(),['128 KiB/s','Unlimited']);
+  await upload.fill('256');
+  // Let a second operator win after submission, before the real POST reaches
+  // the daemon. Both writes and the conflict response go over private loopback.
+  let competingStatus;
+  await page.route(endpoint,async route=>{
+    const other=await fetch(endpoint,{method:'POST',headers:{...auth('token'),'Content-Type':'application/json'},
+      body:JSON.stringify({version:applied.version,upload_kib_s:0,download_kib_s:2048})});
+    competingStatus=other.status;
+    await route.continue();
+  },{times:1});
+  const conflict=page.waitForResponse(endpoint);
+  await $('#speed [data-write]').click();
+  const rejected=await conflict;
+  assert.equal(competingStatus,200);
+  assert.equal(rejected.status(),409);
+  assert.deepEqual(rejected.request().postDataJSON(),{...applied,upload_kib_s:256});
+  await $('#speed [role=alert]').filter({hasText:'Limits not saved'}).waitFor();
+  await $('#speed [role=status]').filter({hasText:'Reopen'}).waitFor();
+  assert.deepEqual(await $('#current-limits b').allTextContents(),['Unlimited','2,048 KiB/s']);
+  assert.equal(await upload.inputValue(),'256');
+  assert.equal(await download.inputValue(),'0');
+  assert.ok(await $('#speed [data-write]').isDisabled());
+  if(process.env.REVIEW)await $('#dialog').screenshot({path:'build/web-live/limits-conflict.png'});
+  await page.keyboard.press('Escape');
+  await $('#limits:focus').waitFor();
   await $('#session').click();
   await connect('viewer-token');
   await $('#viewer').waitFor();
@@ -201,6 +259,13 @@ test('real daemon: operator lifecycle, file pagination, viewer and preserved sou
   assert.ok(await $('#recheck').isDisabled()&&await $('#remove').isDisabled());
   await page.keyboard.press('Escape');
   await $('#theme').click();
+  const winning=await readLimits('viewer-token',0,2048);
+  assert.notEqual(winning.version,applied.version);
+  await $('#limits').click();
+  assert.deepEqual(await $('#current-limits b').allTextContents(),['Unlimited','2,048 KiB/s']);
+  assert.equal(await $('#speed input,#speed [data-write]').count(),0);
+  if(process.env.REVIEW)await $('#dialog').screenshot({path:'build/web-live/limits-viewer.png'});
+  await $('#speed [data-close]').click();
   await $('#tab3').click();
   await $('.file-rows li').nth(127).waitFor({state:'attached'});
   assert.equal(await $('.file-rows li').count(),128);
@@ -269,7 +334,7 @@ test('real daemon: operator lifecycle, file pagination, viewer and preserved sou
     assert.ok(!(await $('#panel').innerText()).includes(endpoint));
     await capture('web-seed');
   }finally{await new Promise(resolve=>mirror.close(resolve))}
-  assert.deepEqual(posts,['transfers','pause','resume','recheck','remove','paused','resume']);
+  assert.deepEqual(posts,['transfers','pause','resume','recheck','limits','limits','remove','paused','resume']);
   assert.equal(issues,0);
   source.verify();
 });

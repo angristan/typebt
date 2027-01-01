@@ -318,13 +318,13 @@ priv fn detail(s: State, t: Transfer, mut v: ui.View<Msg>) {
             .Peers => peer_rows(s, t, mut v)
             .Trackers => discovery_details(s, t, mut v)
             .Files => files(s, t, mut v)
-            .AddForm | .Confirm => ()
+            .AddForm | .Limits | .Confirm => ()
         }
     }
 }
 
 priv fn inspector(s: State, mut v: ui.View<Msg>) {
-    if s.selected.is_empty() && !(s.panel is .AddForm) { return }
+    if s.selected.is_empty() && !(s.panel is .AddForm || s.panel is .Limits) { return }
     rule(s, mut v, "split")
     let gap: f32 = if s.panel is .AddForm { 9.0 } else { 16.0 }
     for t in s.data.transfers {
@@ -333,8 +333,10 @@ priv fn inspector(s: State, mut v: ui.View<Msg>) {
         if s.panel is .Activity && t.io.is_some() { gap = 10.0 }
         break
     }
-    v.col("inspector", ui.Box { h: .fixed(if s.panel is .AddForm { 326.0 } else { 306.0 }), pad: ui.Insets.xy(24.0, 18.0), gap }) { mut v =>
+    let height: f32 = if s.panel is .AddForm { 326.0 } else if s.panel is .Limits { 280.0 } else { 306.0 }
+    v.col("inspector", ui.Box { h: .fixed(height), pad: ui.Insets.xy(24.0, 18.0), gap }) { mut v =>
         if s.panel is .AddForm { add_form(s, mut v) }
+        else if s.panel is .Limits { limits_form(s, mut v) }
         else {
             for t in s.data.transfers { if t.id == s.selected { detail(s, t, mut v) } }
         }
@@ -477,8 +479,15 @@ priv fn peer_link(p: Peer) -> str {
 }
 
 priv fn peer_slot(p: Peer) -> str {
+    if p.waiting_for_slot { return "Slot queued" }
     let .Some(open) = p.unchoked else { return "Slot —" }
     if open { "Upload open" } else { "Choked" }
+}
+
+priv fn peer_wait(p: Peer) -> str {
+    if p.waiting_for_buffer { return "Download · Waiting for a buffer" }
+    if p.waiting_for_unchoke { return "Download · Waiting for unchoke" }
+    ""
 }
 
 priv fn peer_queue(p: Peer) -> str {
@@ -514,6 +523,7 @@ priv fn peer_rows(s: State, t: Transfer, mut v: ui.View<Msg>) {
     }
     for i in 0..t.peer_list.len() {
         let p = t.peer_list[i]
+        let wait = peer_wait(p)
         if i > 0 { rule(s, mut v, "separator-$i") }
         v.col("peer-$i", ui.Box { gap: 4.0 }) { mut v =>
             v.row("link", ui.Box { gap: 10.0, align: .Center }) { mut v =>
@@ -521,12 +531,13 @@ priv fn peer_rows(s: State, t: Transfer, mut v: ui.View<Msg>) {
                 cell(mut v, "transport", peer_link(p), 84.0, s.colors.ink)
                 cell(mut v, "direction", if p.direction == "inbound" { "Inbound" } else { "Outbound" }, 78.0, s.colors.muted)
                 if !narrow { peer_demand(s, p, mut v) }
-                cell(mut v, "down", "↓ ${rate(p.down_rate)}", 108.0, rate_color(s.colors, p.down_rate, false))
-                cell(mut v, "up", "↑ ${rate(p.up_rate)}", 108.0, rate_color(s.colors, p.up_rate, true))
+                cell(mut v, "down", "↓ ${shown_rate(p.down_rate, p.download_limited)}", 108.0, rate_color(s.colors, p.down_rate, false), if p.download_limited { 11.0 } else { 13.0 })
+                cell(mut v, "up", "↑ ${shown_rate(p.up_rate, p.upload_limited)}", 108.0, rate_color(s.colors, p.up_rate, true), if p.upload_limited { 11.0 } else { 13.0 })
             }
             if narrow {
                 v.row("demand", ui.Box { gap: 10.0, align: .Center }) { mut v =>
                     peer_demand(s, p, mut v)
+                    if !wait.is_empty() { cell(mut v, "wait", wait, 0.0, s.colors.muted, 12.0) }
                 }
             }
             v.row("metrics", ui.Box { gap: 16.0, align: .Center }) { mut v =>
@@ -537,6 +548,7 @@ priv fn peer_rows(s: State, t: Transfer, mut v: ui.View<Msg>) {
                 if p.transport == "utp" {
                     cell(mut v, "signal", peer_signal(p), 0.0, s.colors.muted, 12.0)
                 }
+                if !narrow && !wait.is_empty() { cell(mut v, "wait", wait, 218.0, s.colors.muted, 12.0) }
             }
         }
     }

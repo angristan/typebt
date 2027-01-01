@@ -1,0 +1,125 @@
+namespace session
+
+priv const UPLOAD_ROUND: u64 = 16 * SECOND
+priv const UPLOAD_TURN: u64 = 3 * UPLOAD_ROUND
+
+// Below 1 KiB/s per reader a round of full blocks can exceed a peer's
+// progress deadline. Queue interest before inviting requests. With one
+// slot per KiB/s a continuously writable reader can earn a 16 KiB block
+// in one 16-second round. The byte pacer still applies to every block.
+@derive(Copy)
+priv enum UploadSlot {
+    Free
+    Waiting(u64)
+    Active { ticket: u64, since: u64 }
+}
+
+@derive(Copy)
+priv struct UploadSlots {
+    capacity: u64 = PEER_LIMIT
+    issued: u64 = 0
+    dirty: bool = false
+    due: u64 = 0
+}
+
+priv fn want_upload(mut slots: UploadSlots, mut c: ChannelState) {
+    if !c.interested { return }
+    if slots.capacity == PEER_LIMIT { unchoke(mut c); return }
+    if !(c.slot is .Free) { return }
+    slots.issued += 1
+    c.slot = .Waiting(slots.issued)
+    slots.dirty = true
+}
+
+priv fn drop_uploads(mut pool: Pool, mut c: ChannelState) {
+    withdraw_upload(mut pool, mut c)
+    if pool.upload_slots.capacity < PEER_LIMIT && c.unchoked {
+        c.tx.push_bytes(wire.encode(.Choke))
+        c.unchoked = false
+    }
+    // A partially transmitted PIECE remains ahead of this control traffic.
+    // Explicit-reject peers require exactly one answer per accepted request.
+    while c.blocks.pop() is .Some(block) {
+        if accepts_reject(c) { c.tx.push_bytes(wire.encode(.Reject(block))) }
+    }
+}
+
+priv fn leave_slot(mut slots: UploadSlots, mut c: ChannelState) {
+    if c.slot is .Free { return }
+    c.slot = .Free
+    slots.dirty = true
+}
+
+// Rotate a busy reader after three nominal block rounds. If an idle
+// reader misses its first short opportunity, allow time to earn a full
+// request at the minimum download limit on the next turn.
+priv fn slot_ticket(mut slots: UploadSlots, mut c: ChannelState, now: u64) -> u64 {
+    if c.slot is .Active { ticket, since } {
+        let timeout = if c.missed_slot { UPLOAD_ROUND + 2 * SECOND } else { 3 * SECOND }
+        let idle = c.blocks.is_empty() && now.saturating_sub(std.num.max(since, c.last_upload ?? 0)) >= timeout
+        if !idle && now.saturating_sub(since) < UPLOAD_TURN { return ticket }
+        c.missed_slot = idle
+        slots.issued += 1
+        c.slot = .Waiting(slots.issued)
+    }
+    if c.slot is .Waiting(ticket) { return ticket }
+    0
+}
+
+priv fn assign_upload_slots(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let capacity = e.pool.upload_slots.capacity
+    if !e.pool.upload_slots.dirty && (capacity == PEER_LIMIT || now < e.pool.upload_slots.due) { return }
+    e.pool.upload_slots.dirty = false
+    e.pool.upload_slots.due = now + SECOND
+    let tickets: Vec<u64> = []
+    for i in 0..e.peers.len() {
+        let ticket = slot_ticket(mut e.pool.upload_slots, mut e.peers[i].data, now)
+        if ticket != 0 { tickets.push(ticket) }
+    }
+    let last = std.u64.MAX
+    if tickets.len() > capacity {
+        tickets.sort()
+        last = tickets[capacity - 1]
+    }
+    let i = e.peers.len()
+    while i > 0 {
+        i -= 1
+        if e.peers[i].phase != .Ready { continue }
+        let ticket = match e.peers[i].data.slot {
+            .Active { ticket, .. } | .Waiting(ticket) => ticket
+            .Free => 0
+        }
+        if ticket != 0 && ticket <= last {
+            if capacity == PEER_LIMIT { e.peers[i].data.slot = .Free }
+            else if e.peers[i].data.slot is .Waiting {
+                e.peers[i].data.slot = .Active { ticket, since: now }
+            }
+            unchoke(mut e.peers[i].data)
+        } else if capacity < PEER_LIMIT {
+            if ticket != 0 { e.peers[i].data.slot = .Waiting(ticket) }
+            if e.peers[i].data.unchoked || !e.peers[i].data.blocks.is_empty() {
+                drop_uploads(mut e.pool, mut e.peers[i].data)
+            }
+        }
+        if e.peers[i].data.tx.len() > OUTPUT_LIMIT ||
+            (try update_interest(mut e.poll, mut e.peers[i])).is_err() {
+            e.dropped += 1
+            disconnect(mut e, i)
+        }
+    }
+}
+
+priv fn set_upload_slots(mut e: Engine, kib: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let capacity = if kib == 0 { PEER_LIMIT } else { std.num.min(PEER_LIMIT, kib) }
+    if e.pool.upload_slots.capacity == capacity { return }
+    e.pool.upload_slots.capacity = capacity
+    e.pool.upload_slots.dirty = true
+    for i in 0..e.peers.len() {
+        if e.peers[i].data.unchoked { want_upload(mut e.pool.upload_slots, mut e.peers[i].data) }
+    }
+    assign_upload_slots(mut e, now)
+}
+
+priv fn upload_limited(c: ChannelState) -> bool {
+    c.upload_wait.ticket != 0 || c.slot is .Waiting
+}

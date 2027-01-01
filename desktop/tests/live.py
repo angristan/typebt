@@ -13,14 +13,16 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 from contextlib import contextmanager
 
 DESKTOP = Path(__file__).resolve().parents[1]
-BLOCK = 16 * 1024
-DATA = bytes(range(256)) * 64
+sys.path.insert(0, str(DESKTOP.parent / "tests"))
+from lab import BLOCK, connect
+from pool_peer import DATA, FastSource, piece_hash
 
 
 def check(ok, message):
@@ -218,7 +220,7 @@ def render(client, lab, directory, name, count=10, *, capture=None):
     with png.open("rb") as stream:
         check(stream.read(8) == b"\x89PNG\r\n\x1a\n", "invalid PNG")
         stream.seek(16)
-        size = (1920, 1280) if name in ("compact-peers", "trackers", "add", "add-error", "magnet", "priorities") else (2640, 1680)
+        size = (1920, 1280) if name in ("compact-peers", "trackers", "add", "add-error", "magnet", "limits", "priorities") else (2640, 1680)
         check(struct.unpack("!II", stream.read(8)) == size, "unexpected viewport")
     print(name + ": " + summary)
 
@@ -472,6 +474,44 @@ def peer_review(client, lab, directory, port, binary):
         render(client, lab, directory, "compact-peers")
 
 
+def peer_waits(client, lab, directory, port):
+    # Two equal pieces each need the whole pool. Commit a short tail so
+    # both sources can also compete for a real upload slot.
+    size = 64 * 1024 * 1024
+    info = {"name": "Acoustic survey.flac", "length": 2 * size + BLOCK, "piece length": size,
+            "pieces": piece_hash(size) * 2 + hashlib.sha1(DATA).digest()}
+    digest = hashlib.sha1(encode(info)).digest()
+    meta = lab.data / "survey.torrent"
+    meta.write_bytes(encode({"info": info}))
+    lab.request("limits", post=True, body={**lab.request("limits"), "upload_kib_s": 1})
+    lab.request("transfers", post=True, body={
+        "metadata": str(meta), "root": str(lab.data), "mode": "download", "connect": "",
+    })
+    lab.wait(lambda rows: rows and rows[0]["state"] == "downloading")
+
+    with connect(port) as tail:
+        seed = FastSource(tail)
+        seed.offer(digest, 32, identity=2)
+        seed.finish(BLOCK, piece=2)
+        lab.wait(lambda rows: rows[0]["verified_pieces"] == 1)
+    lab.wait(lambda rows: rows[0]["peers"] == 0)
+    with connect(port) as a, connect(port) as b:
+        first, second = FastSource(a), FastSource(b)
+        first.offer(digest, 128, committed=32)
+        first.hold_first_block()
+        lab.wait(lambda rows: rows[0]["peer_list"][0].get("waiting_for_unchoke"))
+        second.offer(digest, 64, committed=32, identity=1)
+        check(second.receive() == b"\x03", "full pool should yield the second turn")
+        first.message(b"\x02")
+        check(first.receive() == b"\x01", "expected first upload slot")
+        second.message(b"\x02")
+        rows = lab.wait(lambda rows: any(p.get("waiting_for_slot") and p.get("waiting_for_buffer")
+                                         for p in rows[0]["peer_list"]))
+        check(rows[0]["outstanding"] == 0 and rows[0]["unchoked"] == 1, "wrong slot or request count")
+        for name in ("peers", "compact-peers"):
+            render(client, lab, directory, name, count=1, capture="waiting-" + name)
+
+
 def priority_review(client, lab, directory, source_port):
     name = "Coastal survey · Field notes"
     digest = lab.add(name, 129, "download", many=True, stage_only=True)
@@ -572,6 +612,16 @@ def exercise(client, lab, port, directory, peer_binary):
         render(client, lab, directory, "files")
     lab.wait(lambda rows: not rows[0]["peer_list"])
     render(client, lab, directory, "viewer")
+    saved = lab.request("snapshot").get("limits")
+    if saved:
+        # Match the usual capture draft. The preview must still show an
+        # editable change, without submitting anything to the daemon.
+        lab.request("limits", post=True, body={**saved, "download_kib_s": 8192, "upload_kib_s": 1024})
+        current = lab.request("limits")
+    render(client, lab, directory, "limits")
+    if saved:
+        check(lab.request("limits") == current, "limits preview mutated the daemon")
+        lab.request("limits", post=True, body={**saved, "version": current["version"]})
     render(client, lab, directory, "add")
     render(client, lab, directory, "add-error")
     render(client, lab, directory, "magnet")
@@ -602,14 +652,24 @@ def main():
         binary = args.daemon.resolve()
         if args.native_actions:
             with daemon(binary, lab):
+                supports_limits = "limits" in lab.request("snapshot")
                 discovery(binary, lab, directory, args.client.resolve())
+                if supports_limits:
+                    saved = lab.request("snapshot", viewer=True)["limits"]
+                    check((saved["upload_kib_s"], saved["download_kib_s"]) == (4096, 16384),
+                          "desktop limits did not survive the transfer actions")
+                    lab.request("limits", post=True, body={**saved, "upload_kib_s": 0, "download_kib_s": 0})
+                    reset = lab.request("snapshot")["limits"]
+                    check(reset["version"] != saved["version"] and reset["upload_kib_s"] == reset["download_kib_s"] == 0,
+                          "could not restore unlimited rates before the upload review")
+                    print("Desktop limits: operator save, delta, viewer read, 403 and stale 409 verified")
         target = directory / "priority"
         target.mkdir()
         pinned = Lab(target)
         source = directory / "priority-source"
         source.mkdir()
         seed = Lab(source)
-        with daemon(binary, pinned, pinned=True), daemon(binary, seed) as source_port:
+        with daemon(binary, pinned, pinned=True) as pinned_port, daemon(binary, seed) as source_port:
             snap = pinned.request("snapshot")
             check(snap.get("interface") == "lo" and snap.get("interface_status") == "bound",
                   "expected swarm bound to loopback")
@@ -617,16 +677,20 @@ def main():
             seed.add("Coastal survey · Field notes", 129, many=True)
             seed.wait(lambda rows: rows and rows[0]["state"] == "seeding")
             priority_review(args.client.resolve(), pinned, directory, source_port)
+            if "limits" in snap:
+                peer_waits(args.client.resolve(), pinned, directory, pinned_port)
         with daemon(binary, lab, utp=args.utp_peers) as port:
             exercise(args.client.resolve(), lab, port, directory, binary if args.utp_peers else None)
         if args.review:
             review = DESKTOP / ".tools/review"
             review.mkdir(exist_ok=True)
-            names = ["activity", "dark", "files", "viewer", "add", "add-error", "magnet", "priorities", "sharing"]
+            names = ["activity", "dark", "files", "viewer", "add", "add-error", "magnet", "limits", "priorities", "sharing"]
             if args.native_actions:
                 names.extend(["trackers", "dht"])
             if args.utp_peers:
                 names.extend(["peers", "compact-peers"])
+            if "limits" in snap:
+                names.extend(["waiting-peers", "waiting-compact-peers"])
             for name in names:
                 image = directory / (name + ".png")
                 (review / image.name).write_bytes(image.read_bytes())

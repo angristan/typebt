@@ -29,6 +29,8 @@ priv struct Manifest {
     version: u64
     @std.Json(omit_empty)
     interface: str = ""
+    @std.Json(omit_empty)
+    limits: Option<session.Limits> = .None
     transfers: Vec<Entry>
 }
 
@@ -40,6 +42,7 @@ priv struct Library {
     held: std.BitSet = std.BitSet.new()
     unconfirmed: bool = false
     revision: u64 = 0
+    limit_version: str = ""
 }
 
 priv fn inside(path: str, parent: str) -> bool {
@@ -152,16 +155,18 @@ priv fn read_manifest(state: str) -> Manifest needs { std.sys.Fs } fails { std.s
     let manifest = std.json.decode_bytes<Manifest>(data) catch {
         _ => fail std.sys.io(.Invalid, "damaged session manifest")
     }
-    // Keep distinct pinned versions: a missing interface in v2 or v4
-    // must stop startup. Only v3 and v4 can describe file selections.
+    // Paired versions prevent a missing field from silently turning off a
+    // required interface or the session's bandwidth limits.
     let supported = match manifest.version {
-        1 | 3 => manifest.interface.is_empty()
-        2 | 4 => manifest.interface == "lo"
+        1 | 3 | 5 => manifest.interface.is_empty()
+        2 | 4 | 6 => manifest.interface == "lo"
         _ => false
     }
-    if !supported || manifest.transfers.len() > LIBRARY_LIMIT {
+    if !supported || (manifest.version >= 5) != manifest.limits.is_some() ||
+        manifest.transfers.len() > LIBRARY_LIMIT {
         fail std.sys.io(.Invalid, "unsupported session manifest")
     }
+    if manifest.limits is .Some(l) && !l.valid() { fail std.sys.io(.Invalid, "invalid saved speed limits") }
     manifest
 }
 
@@ -192,7 +197,9 @@ priv fn recovery_mode(root: str, name: str, subset: bool) -> session.Mode
 }
 
 priv fn restore(mut lib: Library, mut e: session.Engine)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    lib.limit_version = new_version()?
+    if lib.manifest.limits is .Some(l) { e.set_limits(l, std.sys.Clock.now())? }
     for i in 0..lib.manifest.transfers.len() {
         let entry = lib.manifest.transfers[i]
         let invalid = "invalid saved transfer $i"

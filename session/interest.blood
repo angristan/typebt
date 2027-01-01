@@ -1,0 +1,142 @@
+namespace session
+
+priv const RESUME_GRACE: u64 = UPLOAD_TURN + UPLOAD_ROUND + 2 * SECOND
+priv const MAX_RECLAIM_DELAY: u64 = PEER_LIMIT * UPLOAD_TURN
+
+@derive(Copy)
+priv struct ReturnTurn {
+    token: u64
+    index: u64
+    until: u64
+}
+
+priv fn expired_partial(f: Fetch, now: u64) -> bool {
+    awaiting_unchoke(f) && now.saturating_sub(f.payload_at) >= RESUME_GRACE
+}
+
+priv fn oldest_partial(e: Engine, now: u64) -> Option<u64> {
+    let age: Option<u64> = .None
+    for p in e.peers {
+        if p.phase == .Ready && awaiting_unchoke(p.data.fetch) {
+            age = .Some(std.num.max(age ?? 0, now.saturating_sub(p.data.fetch.payload_at)))
+        }
+    }
+    age
+}
+
+// Two jobs sharing a seed can each be choked for several full rotations
+// before the other even gets a slot. Yield the first unusable slot after
+// every advance by the owner. Only a renewed opportunity can replace it.
+priv fn probed(owner: Fetch, waiter: Fetch, now: u64) -> bool {
+    waiter.hold is .Probing { since, .. } && since != 0 && since >= owner.payload_at &&
+        awaiting_unchoke(owner) && now.saturating_sub(owner.payload_at) >= waiter.reclaim_delay
+}
+
+priv fn needs_room(pool: Pool, j: Job, index: u64) -> bool {
+    !bit(j.bitfield, index) && !bit(j.reserved, index) &&
+        (pool.slots == PEER_LIMIT || j.meta.piece_size(index) > DOWNLOAD_LIMIT - pool.reserved)
+}
+
+// If several jobs from a rotating seed need the entire download pool,
+// asking it for another slot while the current piece is choked can leave
+// every slot idle. Relinquish this unusable turn until a reservation can
+// fit. Smaller requests can still preempt a large, stuck assembly.
+priv fn defer_interest(mut e: Engine, i: u64, job: u64, now: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let .Some(w) = e.pool.waiter else { return false }
+    if w.token != e.peers[i].token { return false }
+    let size = e.jobs[job].meta.piece_size(w.index)
+    let blocked = false
+    for p in e.peers {
+        if p.phase != .Ready || !awaiting_unchoke(p.data.fetch) { continue }
+        let .Some(piece) = p.data.fetch.index else { continue }
+        let f = e.peers[i].data.fetch
+        if probed(p.data.fetch, f, now) { return false }
+        if p.job == .Some(job) {
+            if (bit(f.available, piece) && permitted(f, piece)) ||
+                code(piece_priority(e.jobs[job].order, w.index)) > code(piece_priority(e.jobs[job].order, piece)) {
+                return false
+            }
+        } else if p.data.fetch.bytes.len() > size { return false }
+        blocked = true
+    }
+    if !blocked { return false }
+    let ticket = if e.peers[i].data.fetch.hold is .Probing { ticket, .. } { ticket } else {
+        e.pool.deferred += 1
+        e.pool.deferred
+    }
+    e.peers[i].data.fetch.hold = .Capacity { piece: w.index, ticket, since: now }
+    e.peers[i].data.tx.push_bytes(wire.encode(.NotInterested))
+    withdraw_waiter(mut e.pool, w.token)
+    if e.peers[i].data.tx.len() > OUTPUT_LIMIT ||
+        (try update_interest(mut e.poll, mut e.peers[i])).is_err() { disconnect(mut e, i) }
+    true
+}
+
+// A timeout lets us ask another peer for a slot. Only a real unchoke
+// can make it a contender for a still-occupied reservation. When the
+// space actually frees up, give the oldest returning peer a bounded
+// chance to get unchoked before the previous owner can refill.
+priv fn resume_interest(mut e: Engine, now: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let released = std.mem.replace(mut e.pool.released, false)
+    if e.pool.deferred == 0 && e.pool.returning.is_none() { return false }
+    let age = oldest_partial(e, now)
+    let oldest = std.u64.MAX
+    let offer = e.pool.returning.is_none() && e.pool.waiter.is_none() && e.web.blocked.is_none()
+    // Two smaller pieces can alternately finish and refill without ever
+    // freeing the whole pool at once. Once the owners have resumed, let
+    // the oldest deferred peer claim the first release and wait for the
+    // rest in the ordinary admission queue. This is not an eviction probe.
+    let drain = offer && released && age.is_none()
+    let held = false
+    let i = e.peers.len()
+    while i > 0 {
+        i -= 1
+        let hold = e.peers[i].data.fetch.hold
+        let (piece, ticket) = match hold {
+            .Capacity { piece, ticket, .. } | .Probing { piece, ticket, .. } => (piece, ticket)
+            _ => continue
+        }
+        let .Some(job) = e.peers[i].job else { continue }
+        if e.peers[i].phase != .Ready || e.jobs[job].state != .Downloading ||
+            !e.jobs[job].active() || e.jobs[job].ready_to_publish() { continue }
+        let full = needs_room(e.pool, e.jobs[job], piece)
+        if full { held = true }
+        if hold is .Capacity { since, .. } {
+            let delay = e.peers[i].data.fetch.reclaim_delay
+            if full && !drain && ((age ?? 0) < delay || now.saturating_sub(since) < delay) { continue }
+            e.peers[i].data.tx.push_bytes(wire.encode(.Interested))
+            if e.peers[i].data.tx.len() > OUTPUT_LIMIT ||
+                (try update_interest(mut e.poll, mut e.peers[i])).is_err() { disconnect(mut e, i); continue }
+            if full { e.peers[i].data.fetch.hold = .Probing { piece, ticket, since: if drain { 0 } else { now } } }
+        }
+        if full && !drain { continue }
+        if !full { e.peers[i].data.fetch.hold = .None }
+        if offer && ticket < oldest && !bit(e.jobs[job].reserved, piece) && !bit(e.jobs[job].bitfield, piece) {
+            oldest = ticket
+            e.pool.returning = .Some(ReturnTurn { token: e.peers[i].token, index: piece, until: now + 5 * SECOND })
+        }
+    }
+    if !held { e.pool.deferred = 0 }
+    let .Some(r) = e.pool.returning else { return false }
+    e.pool.returning = .None
+    for n in 0..e.peers.len() {
+        let p = e.peers[n]
+        if p.token != r.token || p.phase != .Ready { continue }
+        let .Some(job) = p.job else { break }
+        if !can_pick(p.data.fetch) || p.data.fetch.racing.is_some() || p.data.fetch.index.is_some() ||
+            !e.jobs[job].active() || bit(e.jobs[job].bitfield, r.index) || bit(e.jobs[job].reserved, r.index) { break }
+        if permitted(p.data.fetch, r.index) {
+            e.pool.waiter = .Some(WaitingPiece { token: r.token, index: r.index })
+        } else if now < r.until {
+            e.pool.returning = .Some(r)
+            return true
+        } else {
+            // A partial release can leave this piece too large for the
+            // available space. Consume the opportunity once. Interest
+            // stays on the wire, so a later UNCHOKE can compete normally.
+            e.peers[n].data.fetch.hold = .None
+        }
+        break
+    }
+    false
+}

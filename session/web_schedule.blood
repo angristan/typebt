@@ -4,6 +4,7 @@ priv struct WebSchedule {
     waiting: std.BitSet = std.BitSet.new()
     cursor: u64 = 0
     blocked: Option<u64> = .None
+    blocked_piece: Option<u64> = .None
     due: u64 = 0
     window: u64 = 0
     requests: u64 = 0
@@ -46,10 +47,14 @@ priv fn web_attempt(mut e: Engine, i: u64, now: u64, retry: bool = false) {
             // this turn, but never scan the same job twice in one tick.
             if retry {
                 e.web.blocked = .Some(i)
+                e.web.blocked_piece = .None
                 e.pool.repick = true
             }
         }
-        .Full => e.web.blocked = .Some(i)
+        .Full(piece) => {
+            e.web.blocked = .Some(i)
+            e.web.blocked_piece = .Some(piece)
+        }
         .Ready(batch) => {
             let _ = e.web.waiting.clear(i)
             e.ranges.push_linear(WebPipe {
@@ -83,7 +88,9 @@ priv fn web_abort(mut e: Engine, pos: u64, failed: bool, now: u64) needs { std.s
     close_range(mut p, mut e.poll, mut e.dropped)
     let .Some(i) = e.find(p.id) else { return }
     if e.jobs[i].generation != p.generation { return }
-    abandon_batch(mut e.pool, mut e.jobs[i], p.batch)
+    if !finish_assist(mut e, i, mut p.batch, failed, now) {
+        abandon_batch(mut e.pool, mut e.jobs[i], p.batch)
+    }
     if failed {
         // Retry this extent on the next mirror before rotating to another.
         e.jobs[i].next_piece = p.batch.first
@@ -110,7 +117,7 @@ priv fn cancel_web(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Poll 
 
 priv fn dispatch_web(mut e: Engine, event: std.sys.PollEvent, now: u64) needs { std.sys.Net, std.sys.Poll } {
     for pos in 0..e.ranges.len() {
-        if e.ranges[pos].token != event.token.raw || e.ranges[pos].phase == .Idle { continue }
+        if e.ranges[pos].token != event.token.raw || e.ranges[pos].phase == .Idle || e.ranges[pos].phase == .Paused { continue }
         let .Some(job) = e.find(e.ranges[pos].id) else { return }
         if e.ranges[pos].generation != e.jobs[job].generation || !e.jobs[job].active() { return }
         let before = e.ranges[pos].batch.filled
@@ -118,11 +125,28 @@ priv fn dispatch_web(mut e: Engine, event: std.sys.PollEvent, now: u64) needs { 
             web_abort(mut e, pos, true, now)
             return
         }
+        if e.ranges[pos].phase == .RetryFile {
+            close_range(mut e.ranges[pos], mut e.poll, mut e.dropped)
+            retry_file(mut e.ranges[pos])
+            return
+        }
         let n = e.ranges[pos].batch.filled - before
         e.jobs[job].web.received += n
         e.jobs[job].rates.downloaded += n
         return
     }
+}
+
+priv fn web_credit(mut b: Pacer, mut p: WebPipe, bytes: u64, now: u64) -> u64 {
+    let token = WEB_BASE | p.generation
+    let size = if b.rate > 0 { std.num.min(bytes, b.burst) } else { bytes }
+    // A higher rate can enlarge the next range. Finish this turn at its
+    // original size instead of losing it to a younger, smaller request.
+    if b.rate > 0 && b.turn == token { size = std.num.min(size, p.limited.bytes) }
+    if !rate_ready(mut b, mut p.limited, token, size, now) { return 0 }
+    p.limited = RateWait {}
+    spend(mut b, size)
+    size
 }
 
 priv fn service_web(mut e: Engine, now: u64, maximum: u64) -> u64
@@ -145,6 +169,15 @@ priv fn service_web(mut e: Engine, now: u64, maximum: u64) -> u64
             web_abort(mut e, pos, false, now)
             continue
         }
+        if e.ranges[pos].phase == .Paused {
+            let remaining = e.ranges[pos].deferred
+            let n = web_credit(mut e.pool.download, mut e.ranges[pos], remaining, now)
+            if n == 0 { continue }
+            if (try resume_range(mut e.ranges[pos], mut e.poll, n, now)).is_err() {
+                web_abort(mut e, pos, true, now)
+                continue
+            }
+        }
         if e.ranges[pos].phase != .Idle {
             let due = std.num.min(e.ranges[pos].deadline, e.ranges[pos].progress + WEB_STALL)
             if now >= due { web_abort(mut e, pos, true, now) }
@@ -162,6 +195,7 @@ priv fn service_web(mut e: Engine, now: u64, maximum: u64) -> u64
                 let p = e.ranges.swap_remove(pos) catch { std.NotFound {} => continue }
                 let WebPipe { fd, batch, .. } = move p
                 if move fd is .Some(sock) { std.sys.Net.close_quiet(move sock) }
+                let _ = finish_assist(mut e, i, mut batch, false, now)
                 web_commit(mut e.pool, mut e.jobs[i], move batch)
                 e.web.due = 0
             }
@@ -173,6 +207,8 @@ priv fn service_web(mut e: Engine, now: u64, maximum: u64) -> u64
             wait = std.num.min(wait, e.web.window - now)
             continue
         }
+        span.length = web_credit(mut e.pool.download, mut e.ranges[pos], span.length, now)
+        if span.length == 0 { continue }
         e.web.requests += 1
         e.jobs[i].web.requests += 1
         let token = WEB_BASE | e.next_token

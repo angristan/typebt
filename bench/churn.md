@@ -81,3 +81,40 @@ Compare `baseline`, `sample` and `drained` rows:
 This is a warm-cache reliability workload. It cannot establish peak
 throughput, prove cancellation won a race, validate bytes discarded on
 close or rule out leaks from a short run.
+
+## Two one-hour runs
+
+Both daemons completed the paced workload with zero errors, zero peers and
+zero pending bytes at drain. Each used one thread throughout sampling and
+exited cleanly. After warm-up, sampled PSS fell in the initial run and
+stayed near 6,100 KiB with fair reads. Neither showed sustained growth.
+
+| Measurement | Initial | Fair reads |
+| --- | ---: | ---: |
+| Verified bytes | 3,795,124,224 | 3,797,237,760 |
+| Recovered disconnects / deliberate closes | 3,591 / 3,591 | 3,593 / 3,593 |
+| Secondary add/remove cycles | 899 | 900 |
+| Queue cancellations + verified replies = cancels sent | 1,796 + 1,796 = 3,592 | 1,797 + 1,797 = 3,594 |
+| Main seed reads / cache misses | 4 MiB / 64 | 4 MiB / 64 |
+| Cache hits | 239,306 | 239,112 |
+| PSS, baseline / sampled peak / drain (KiB) | 2,119 / 6,124 / 5,635 | 2,124 / 6,128 / 6,091 |
+| Median PSS, first / last 10 minutes (KiB) | 6,103 / 5,638 | 6,100 / 6,087 |
+| FDs, baseline / sampled peak / drain | 9 / 15 / 9 | 9 / 11 / 9 |
+| Viewer samples | 3,593 | 3,594 |
+| Viewer median / p95 / p99 (ms) | 0.745 / 1.945 / 3.678 | 0.694 / 1.499 / 2.779 |
+| SIGTERM to shutdown (ms) | 214.865 | 214.221 |
+
+Use the hour command above with Python 3.14.10. Compute medians and
+nearest-rank p95/p99 from `sample` rows only. Each wrapper's `build/typebtd`
+SHA-256 matched the harness `config` row:
+
+- Initial tree `bf8a60da58666696a3f27beb5c6256fee98abcff`:
+  `082fa4f6b1f51b2b986b2feab9c2d0264c15c2960dd483d2a87bce6a6a3d01da`
+- Fair reads tree `7a630f70dbb783a74b633e9c8c93b10f92ea4259` (`a75631d`):
+  `7873f821af2892a58a678f58d2dd59d65591f2759ad76afcf439a258017ae74c`
+
+For a repeat, build the initial daemon from `bc97848` (same daemon sources)
+and use `a75631d`'s harness for both. The only change to `churn.py` was
+the cancellation assertion, checked retrospectively on the initial drain
+row. One run per binary with a single warm-cache receiver cannot establish
+a scheduler effect on viewer latency or measure fairness between peers.

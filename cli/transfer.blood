@@ -9,6 +9,7 @@ priv struct Options {
     protocol: session.PeerProtocol = .Tcp
     policy: swarmnet.Policy = swarmnet.Policy.local()
     target: Option<std.sys.SocketAddr> = .None
+    limits: LimitOptions = LimitOptions {}
 }
 
 priv fn net_options(args: [str]) -> Options needs { std.sys.Net, swarmnet.Device } fails { Usage, std.sys.IoError } {
@@ -25,6 +26,11 @@ priv fn net_options(args: [str]) -> Options needs { std.sys.Net, swarmnet.Device
                 opts.dht = args[i].clone()
             }
             "--utp" => opts.protocol = .Utp
+            "--upload-kib-s" | "--download-kib-s" if i + 1 < args.len() => {
+                if args[0] == "seed" && args[i] == "--download-kib-s" { fail Usage {} }
+                limit_option(mut opts.limits, args[i], args[i + 1])?
+                i += 1
+            }
             "--interface" if i + 1 < args.len() && !opts.policy.pinned() => {
                 i += 1
                 opts.policy = swarmnet.Policy.require(args[i])?
@@ -84,6 +90,9 @@ priv fn transfer(args: [str]) -> u8
     defer {
         engine.close() catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("typebt: poll cleanup failed") }
     }
+    engine.set_limits(session.Limits {
+        upload_kib_s: opts.limits.upload ?? 0, download_kib_s: opts.limits.download ?? 0
+    }, std.sys.Clock.now())?
     engine.add(move job)?
     std.sys.Stdio.write_out("listening ${engine.bind.text()}\n")?
     let status: u8 = 0

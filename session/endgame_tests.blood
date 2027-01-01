@@ -41,7 +41,7 @@ test "last block delivered twice in one poll batch creates a single write" {
         b.fetch.tx.clear()
         receive_piece(mut b, mut j, mut pool, block, b"efg", SECOND)?
         receive_piece(mut a, mut j, mut pool, block, b"efg", SECOND)?
-        assert !a.fetch.writing && b.fetch.writing
+        assert a.fetch.hold == .None && b.fetch.hold == .Writing
         assert a.fetch.racing.is_none() && a.fetch.pending.is_empty()
         assert a.rates.downloaded == 0 && b.rates.downloaded == 3 && j.rates.downloaded == 3
         assert pool.endgames.active.is_empty() && pool.endgames.helped == 1
@@ -128,7 +128,7 @@ test "endgame survival and abort release a reservation exactly once" {
             } else if scenario == 2 {
                 leave_race(mut a.fetch, mut j, mut pool)
                 receive_piece(mut b, mut j, mut pool, block, b"efg", SECOND)?
-                assert b.fetch.writing && pool.endgames.helped == 1
+                assert b.fetch.hold == .Writing && pool.endgames.helped == 1
                 forget(mut pool, 1)
             } else {
                 leave_race(mut b.fetch, mut j, mut pool)
@@ -171,9 +171,9 @@ test "two Fast rejects or a reject and EOF preserve the final block retry in eit
         assert std.bytes.eq(b.fetch.bytes.view_range(0, 4), b"abcd")
         assert a.fetch.retry.is_empty() && a.fetch.racing.is_none()
         assert pool.endgames.active.is_empty() && pool.slots == 1 && pool.reserved == 7
-        request_more(mut b, j, SECOND + SECOND / 4 - 1)
+        request_more(mut b, j, mut pool.download, SECOND + SECOND / 4 - 1)
         assert b.fetch.tx.is_empty()
-        request_more(mut b, j, SECOND + SECOND / 4)
+        request_more(mut b, j, mut pool.download, SECOND + SECOND / 4)
         assert std.bytes.eq(b.fetch.tx, wire.encode(.Request(block)))
         assert b.fetch.pending.len() == 1
         release_fetch(mut b.fetch, mut j, mut pool)
@@ -201,7 +201,7 @@ test "rejected Allowed Fast grants cannot win the endgame retry over an unchoked
         assert resume_race(mut a.fetch, mut pool.endgames)
         assert a.fetch.index == .Some(0) && a.fetch.received == 4 && a.fetch.retry.contains(block)
         assert b.fetch.index.is_none() && b.fetch.racing.is_none() && b.fetch.retry.is_empty()
-        request_more(mut a, j, SECOND + SECOND / 4)
+        request_more(mut a, j, mut pool.download, SECOND + SECOND / 4)
         assert std.bytes.eq(a.fetch.tx, wire.encode(.Request(block)))
         assert pool.reserved == 7 && pool.slots == 1
         release_fetch(mut a.fetch, mut j, mut pool)

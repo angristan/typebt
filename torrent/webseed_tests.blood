@@ -76,6 +76,20 @@ test "web seed rejects ambiguous framing encoding redirects and malformed fields
     for head in wrong { assert (try webseed_head(head, 1, 3, 7)).is_err() }
 }
 
+test "a paced web seed may answer 200 only for a reserved whole file" {
+    let whole = "HTTP/1.1 200 OK\r\nContent-Length: 7"
+    let part = "HTTP/1.1 206 OK\r\nContent-Length: 3\r\nContent-Range: bytes 0-2/7"
+    assert webseed_body_size(whole, 0, 3, 7, 7)? == 7
+    assert webseed_body_size(part, 0, 3, 7, 7)? == 3
+    assert (try webseed_body_size(whole, 0, 3, 7, 6)).is_err()
+    assert (try webseed_body_size(whole, 1, 3, 7, 7)).is_err()
+    assert (try webseed_body_size(whole, 0, 3, 8, 8)).is_err()
+    assert (try webseed_body_size("$whole\r\nContent-Range: bytes 0-2/7", 0, 3, 7, 7)).is_err()
+    assert (try webseed_body_size(part, 0, 3, 7, 2)).is_err()
+    assert (try webseed_body_size(part, 0, 2, 7, 7)).is_err()
+    assert (try webseed_body_size("HTTP/1.1 200 OK\r\nContent-Length: 67108865", 0, 3, 67108865, 67108865)).is_err()
+}
+
 priv fn inspect_mirrors(src: [u8]) -> Meta fails { Error } {
     inspect_with(src, InspectOptions { web_seeds: true })?
 }

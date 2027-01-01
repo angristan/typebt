@@ -1,0 +1,44 @@
+namespace wire
+
+priv fn pipelined(index: u64) -> Block {
+    Block { index: index.to_u32(), begin: 0, length: (1 + index % 123).to_u32() }
+}
+
+test "upload overflow is bounded, preserves FIFO through wraps and counts exact payload" {
+    let q = UploadQueue.new()
+    let bytes: u64 = 0
+    for i in 0..UPLOAD_QUEUE_LIMIT {
+        let b = pipelined(i)
+        assert q.offer(b) == .Accepted
+        bytes += b.length.to_u64()
+    }
+    assert q.payload_bytes() == bytes
+    for i in 0..(2 * UPLOAD_QUEUE_LIMIT) {
+        let b = pipelined(i)
+        let next = pipelined(i + UPLOAD_QUEUE_LIMIT)
+        assert q.len() == UPLOAD_QUEUE_LIMIT
+        assert q.offer(next) == .Full
+        assert q.offer(b) == .Duplicate
+        assert q.offer(pipelined(i + UPLOAD_QUEUE_LIMIT - 1)) == .Duplicate
+        assert q.front() == .Some(b)
+        assert q.pop() == .Some(b)
+        assert q.offer(next) == .Accepted
+        bytes += next.length.to_u64()
+        bytes -= b.length.to_u64()
+    }
+    assert q.payload_bytes() == bytes
+    let base = 2 * UPLOAD_QUEUE_LIMIT
+    let removed: Vec<u64> = [32, 1, UPLOAD_QUEUE_LIMIT - 1, 0, 68, 34]
+    for i in removed {
+        let b = pipelined(base + i)
+        assert q.cancel(b) && !q.cancel(b)
+        bytes -= b.length.to_u64()
+    }
+    assert q.payload_bytes() == bytes && q.len() + removed.len() == UPLOAD_QUEUE_LIMIT
+    for i in 0..UPLOAD_QUEUE_LIMIT {
+        if removed.contains(i) { continue }
+        assert q.pop() == .Some(pipelined(base + i))
+    }
+    assert q.is_empty() && q.payload_bytes() == 0
+    assert q.pop().is_none()
+}

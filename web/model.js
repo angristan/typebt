@@ -53,6 +53,9 @@ function visible(){
 function integers(obj,keys){
   return keys.every(k=>Number.isSafeInteger(obj[k]) && obj[k]>=0);
 }
+const maxLimit=4194304;
+const validLimit=value=>Number.isInteger(value)&&value>=0&&value<=maxLimit;
+const validLimitFlags=row=>['upload_limited','download_limited'].every(k=>row[k]===undefined||row[k]===true);
 const priorities=['low','normal','high'];
 const selectionFields=['selected_bytes','required_bytes','required_pieces','skipped_files'];
 function validSelection(t){
@@ -121,8 +124,9 @@ function transfer(t){
     ((t.reused_pieces!==undefined||t.reused_bytes!==undefined)&&
       (!integers(t,['reused_pieces','reused_bytes'])||t.reused_pieces>t.verified_pieces||
        t.reused_bytes>t.verified_bytes||(!t.reused_pieces)!==(!t.reused_bytes)))||
-    !validSelection(t)||t.verified_bytes>requiredBytes(t)||t.verified_pieces>requiredPieces(t)||(t.io!==undefined&&!validIO(t.io))||
-    !t.peer_list.every(p=>typeof p.address==='string'&&['inbound','outbound'].includes(p.direction)&&
+    !validLimitFlags(t)||!validSelection(t)||t.verified_bytes>requiredBytes(t)||t.verified_pieces>requiredPieces(t)||(t.io!==undefined&&!validIO(t.io))||
+    !t.peer_list.every(p=>validLimitFlags(p)&&typeof p.address==='string'&&['inbound','outbound'].includes(p.direction)&&
+      ['waiting_for_buffer','waiting_for_unchoke','waiting_for_slot'].every(k=>p[k]===undefined||p[k]===true)&&
       (p.source===undefined||['direct','tracker','dht','pex','inbound'].includes(p.source))&&
       (p.transport===undefined||['tcp','utp'].includes(p.transport))&&
       (p.protocol===undefined||['v1','v2'].includes(p.protocol))&&
@@ -144,6 +148,7 @@ function transfer(t){
 const timeline=[],traces=new Map();
 // A successful edit can precede publication of the new priority version.
 const stalePriorities=new Map();
+let limits=null,awaitingLimits=null;
 let readOnly=null,pausedImport=false,cursor=null,positions=new Map();
 const aging=new Set();
 function trackAges(t){
@@ -206,6 +211,10 @@ function accept(snapshot,since){
   if(delta?(!integers(snapshot,['elapsed_ms'])||elapsed>maxAge):elapsed!==undefined)
     throw Error('Invalid snapshot interval');
 
+  const caps=snapshot.limits;
+  if(caps!==undefined&&(!caps||!validLimit(caps.upload_kib_s)||!validLimit(caps.download_kib_s)||
+    typeof caps.version!=='string'||!/^[a-f0-9]{16}$/.test(caps.version)))throw Error('Invalid speed limits');
+
   // Stage all replacements before touching rows, edit guards or history.
   const rows=transfers.map(transfer);
   const indices=new Map();
@@ -233,6 +242,8 @@ function accept(snapshot,since){
   for(const [id,version] of stalePriorities)
     if(data[positions.get(id)]?.priority_version!==version)stalePriorities.delete(id);
   if(snapshot.sequence<sequence||snapshot.observed_ms<observed)resetHistory();
+  limits=caps??null;
+  if(limits?.version!==awaitingLimits)awaitingLimits=null;
   readOnly=snapshot.read_only;
   pausedImport=snapshot.paused_import===true;
   sequence=snapshot.sequence;

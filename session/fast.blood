@@ -3,7 +3,7 @@ namespace session
 // The bitmap includes only fully checked and committed pieces. Staged
 // payload and Merkle leaves use the same authenticated cache as seeds.
 priv fn advertise(mut c: ChannelState, j: Job, addr: std.sys.SocketAddr,
-    key: [u8; 20], remote: u8) {
+    key: [u8; 20], remote: u8, grants: bool = true) {
     c.fast = wire.fast_enabled(wire.FAST_BIT, remote)
     let seed = j.state == .Seeding
     if c.fast && seed {
@@ -13,7 +13,7 @@ priv fn advertise(mut c: ChannelState, j: Job, addr: std.sys.SocketAddr,
     } else {
         c.tx.push_bytes(wire.bitfield(j.bitfield))
     }
-    if c.fast && seed && addr is .V4 { ip, .. } {
+    if grants && c.fast && seed && addr is .V4 { ip, .. } {
         c.grants = wire.allowed_fast(ip.octets(), key, j.meta.piece_count(), 10)
         for index in c.grants {
             c.tx.push_bytes(wire.encode_fast(.Allowed { index }))
@@ -47,7 +47,9 @@ priv fn handle_fast(mut c: ChannelState, mut j: Job, mut pool: Pool,
             }
         }
         .Allowed { index } => {
+            let resume = awaiting_unchoke(c.fetch) && c.fetch.index == .Some(index.to_u64())
             if j.state == .Downloading && j.selection.requires_piece(index.to_u64()) && remember_hint(mut c.fetch.allowed, index) {
+                if resume { c.fetch.progress = now }
                 pool.repick = true
             }
         }
@@ -111,6 +113,14 @@ priv fn unsent(f: Fetch, block: wire.Block) -> bool {
 
 priv fn permitted(f: Fetch, index: u64) -> bool {
     !f.choked || f.allowed.contains(index.to_u32())
+}
+
+// A Fast or v2 choke does not invalidate already received blocks. While
+// the peer owes no reply and forbids new requests, keep the partial piece
+// available for handoff. A second source can still finish it.
+priv fn awaiting_unchoke(f: Fetch) -> bool {
+    let .Some(index) = f.index else { return false }
+    f.received != 0 && f.pending.is_empty() && !permitted(f, index)
 }
 
 priv fn hinted(f: Fetch, j: Job) -> Option<u64> {
