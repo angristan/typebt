@@ -19,14 +19,14 @@ priv struct Search {
 // assignment screens out absent availability before calling this function.
 priv fn scan(mut s: Search, offered: [u8], verified: [u8], reserved: [u8],
     count: u64, origin: u64, epoch: u64, order: Option<Box<Priorities>> = .None,
-    hint: Option<u64> = .None) -> Option<u64> {
+    hint: Option<u64> = .None, required: [u8] = []) -> Option<u64> {
     if s.epoch != epoch {
         s.epoch = epoch
         s.at = origin
         s.left = count
         s.priority = if order.is_some() { .High } else { .Normal }
     }
-    if hint is .Some(i) && piece_priority(order, i) == s.priority { return hint }
+    if hint is .Some(i) && (required.is_empty() || bit(required, i)) && piece_priority(order, i) == s.priority { return hint }
     if order is .Some(plan) && s.priority != .Low {
         let mask = if s.priority == .High { plan.view().high.view_of() } else { plan.view().normal.view_of() }
         let found = scan_mask(mut s, offered, verified, reserved, count, mask)
@@ -38,7 +38,7 @@ priv fn scan(mut s: Search, offered: [u8], verified: [u8], reserved: [u8],
         }
         return found
     }
-    scan_mask(mut s, offered, verified, reserved, count, [])
+    scan_mask(mut s, offered, verified, reserved, count, required)
 }
 
 // Keep negative results for higher priorities after admission. Only a
@@ -115,7 +115,7 @@ priv fn withdraw_waiter(mut pool: Pool, token: u64) {
 
 priv fn still_wanted(w: WaitingPiece, c: ChannelState, j: Job) -> bool {
     c.token == w.token && permitted(c.fetch, w.index) && bit(c.fetch.available, w.index) &&
-        !bit(j.bitfield, w.index) && !bit(j.reserved, w.index)
+        j.selection.requires_piece(w.index) && !bit(j.bitfield, w.index) && !bit(j.reserved, w.index)
 }
 
 priv fn waiting_for_pool(pool: Pool, c: ChannelState, j: Job) -> bool {
@@ -137,7 +137,7 @@ priv fn assign(mut c: ChannelState, mut j: Job, mut pool: Pool, now: u64) -> Adm
     if c.fetch.choked && hint.is_none() { return .Skip }
     let selected = if c.fetch.choked { hint } else {
         scan(mut c.fetch.search, c.fetch.available, j.bitfield, j.reserved,
-            count, j.next_piece, j.pick_epoch, j.order, hint)
+            count, j.next_piece, j.pick_epoch, j.order, hint, j.selection.mask())
     }
     let .Some(i) = selected else {
         return if c.fetch.search.left == 0 { .Skip } else { .Searching }

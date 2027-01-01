@@ -6,21 +6,26 @@ priv const JOB_LIMIT: u64 = 10_000
 priv const METADATA_LIMIT: u64 = 256 * 1024 * 1024
 
 @derive(Copy, Eq)
-pub enum Mode { Seed, Download }
+pub enum Mode { Seed, Download, Selected }
 
 @derive(Copy, Eq)
-pub enum State { Checking, Paused, Seeding, Downloading, Error, Complete }
+pub enum State { Checking, Paused, Seeding, Downloading, Error, Complete, Sharing }
 
 pub fn State.label(s: State) -> str {
     match s {
         .Checking => "checking"
         .Paused => "paused"
         .Seeding => "seeding"
+        .Sharing => "sharing"
         .Downloading => "downloading"
         .Error => "error"
         .Complete => "complete"
     }
 }
+
+pub fn State.published(s: State) -> bool { s == .Seeding || s == .Sharing }
+
+priv fn transferring(j: Job) -> bool { j.state == .Downloading || j.state.published() }
 
 @derive(Copy)
 pub struct Rates {
@@ -67,6 +72,8 @@ pub struct Job {
     priv next_piece: u64 = 0
     priv pick_epoch: u64 = 1
     priv order: Option<Box<Priorities>> = .None
+    priv selection: storage.Selection = storage.Selection.all()
+    priv choosing: bool = false
     pub priority_version: str = ""
     pub cache_hits: u64 = 0
     pub cache_misses: u64 = 0
@@ -134,7 +141,7 @@ pub fn Job.new(move meta: torrent.Meta, root: str, mode: Mode, target: Option<st
 }
 
 pub fn Job.active(j: Job) -> bool {
-    (j.state == .Seeding || j.state == .Downloading) && (!j.meta.private_torrent || j.authorized)
+    transferring(j) && (!j.meta.private_torrent || j.authorized)
 }
 
 priv fn stop_error(mut j: Job, reason: str) {
@@ -155,8 +162,8 @@ pub fn Job.step_verify(mut j: Job) needs { std.sys.Fs, std.os.Libc, storage.Publ
         stop_error(mut j, "The announce-list is empty. Remove the entry and import corrected metadata.")
         return
     }
-    if j.mode == .Download {
-        let _ = stage_step(mut j, .Resume)?
+    if j.mode != .Seed {
+        let _ = stage_step(mut j, if j.mode == .Selected { .Published } else { .Resume })?
         return
     }
     let dir = storage.open_root(j.root)?

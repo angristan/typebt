@@ -79,7 +79,7 @@ priv fn negotiate(mut c: ChannelState, j: Job, reserved: u8) fails { std.sys.IoE
     if exchanging(j) {
         local.ut_pex = .Some(PEX_ID)
         local.listen_port = c.ext.listen_port
-        local.upload_only = .Some(j.state == .Seeding)
+        local.upload_only = .Some(j.state.published())
     }
     let payload = torrent.extension_handshake(local) catch { _ => fail protocol_error() }
     extension_frame(mut c.tx, payload)

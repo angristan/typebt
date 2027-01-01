@@ -208,6 +208,7 @@ pub fn Engine.metrics(e: Engine, now: u64) -> std.bytes.Bytes {
     let totals = e.removed.clone()
     let checking: u64 = 0
     let seeding: u64 = 0
+    let sharing: u64 = 0
     let downloading: u64 = 0
     let paused: u64 = 0
     let errors: u64 = 0
@@ -227,7 +228,7 @@ pub fn Engine.metrics(e: Engine, now: u64) -> std.bytes.Bytes {
     }
     for j in e.jobs {
         tally(mut totals, j)
-        if j.state == .Seeding || j.state == .Downloading {
+        if transferring(j) {
             let a = batch.live.take_or(j.generation, Activity {})
             a.held = batch.held
             let slot = states.ensure(upload_label(upload_state(j, a)), 0)
@@ -237,6 +238,7 @@ pub fn Engine.metrics(e: Engine, now: u64) -> std.bytes.Bytes {
         match j.state {
             .Checking => checking += 1
             .Seeding => seeding += 1
+            .Sharing => sharing += 1
             .Downloading => downloading += 1
             .Paused => paused += 1
             .Error => errors += 1
@@ -261,6 +263,7 @@ pub fn Engine.metrics(e: Engine, now: u64) -> std.bytes.Bytes {
     }
     out.push_str("# HELP typebt_transfers Current transfers by state.\n# TYPE typebt_transfers gauge\n")
     out.push_str("typebt_transfers{state=\"checking\"} $checking\ntypebt_transfers{state=\"seeding\"} $seeding\n")
+    out.push_str("typebt_transfers{state=\"sharing\"} $sharing\n")
     out.push_str("typebt_transfers{state=\"downloading\"} $downloading\ntypebt_transfers{state=\"paused\"} $paused\n")
     out.push_str("typebt_transfers{state=\"error\"} $errors\ntypebt_transfers{state=\"complete\"} $complete\n")
     upload_gauges(mut out, states)

@@ -83,6 +83,7 @@ pub struct PieceRead {
     priv hash: torrent.PieceDigest = torrent.PieceDigest.for_cache()
     priv leaves: Option<torrent.PieceLeaves> = .None
     priv stage: Option<StageWatch> = .None
+    priv published: bool = false
     priv verified: bool = false
     priv failed: bool = false
 }
@@ -104,17 +105,21 @@ pub fn PieceRead.staged(m: torrent.Meta, index: u64) -> PieceRead {
     move r
 }
 
-pub fn PieceRead.is_staged(r: PieceRead) -> bool { r.stage.is_some() }
+pub fn PieceRead.selected(m: torrent.Meta, index: u64, selection: Selection, published: bool) -> PieceRead
+    fails { std.sys.IoError } {
+    if !selection.partial() || !selection.requires_piece(index) { fail std.sys.io(.Invalid, "unselected piece") }
+    let layout = selection_id(selection, m)?
+    let r = PieceRead.staged(m, index)
+    r.layout = layout
+    r.published = published
+    move r
+}
 
-priv fn read_stage(mut watch: StageWatch, m: torrent.Meta, root: str, pos: u64, length: u64,
-    mut out: std.bytes.Bytes) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
-    let dir = download_root(m, root)?
-    defer dir.close_quiet()
-    let stage = dir.open_dir_at_nofollow(stage_name(m))?
-    defer stage.close_quiet()
-    let marker = lock_marker(m, stage, .Check)?
-    defer std.sys.Fs.close_quiet(move marker)
-    let _ = watch_marker(mut watch, m, marker)?
+pub fn PieceRead.is_staged(r: PieceRead) -> bool { r.stage.is_some() && !r.published }
+
+priv fn read_owned(m: torrent.Meta, base: std.os.DirFd, marker: std.os.Fd, pos: u64, length: u64,
+    mut out: std.bytes.Bytes, selection: Selection, published: bool)
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
     let offset = pos
     let end = pos + length
     while offset < end {
@@ -122,20 +127,36 @@ priv fn read_stage(mut watch: StageWatch, m: torrent.Meta, root: str, pos: u64, 
         if m.files[span.file].padding {
             out.resize(out.len() + span.length, 0)
         } else {
-            let fd = staged_file(m, stage, marker, span.file, .Read)?
+            let place = placement(selection, m, span.file)
+            let physical = physical_span(place, m, span)?
+            let fd = staged_file(m, base, marker, span.file, .Read, place, published)?
             defer std.sys.Fs.close_quiet(move fd)
             let before = std.sys.Fs.stat_fd(fd)?
-            read_into(fd, m.relative_path(span.file), span, mut out)?
+            read_into(fd, m.relative_path(span.file), physical, mut out)?
             if std.sys.Fs.stat_fd(fd)? != before { fail std.sys.io(.Invalid, "staged file changed") }
         }
         offset += span.length
     }
 }
 
-pub fn PieceRead.step(mut r: PieceRead, m: torrent.Meta, root: str) -> bool
+priv fn read_stage(mut watch: StageWatch, m: torrent.Meta, root: str, pos: u64, length: u64,
+    mut out: std.bytes.Bytes, selection: Selection, published: bool)
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    let dir = download_root(m, root, published)?
+    defer dir.close_quiet()
+    let stage = dir.open_dir_at_nofollow(stage_name(m))?
+    defer stage.close_quiet()
+    let marker = lock_marker(m, stage, .Check, selection_id(selection, m)?)?
+    defer std.sys.Fs.close_quiet(move marker)
+    let _ = watch_marker(mut watch, m, marker)?
+    if published { read_owned(m, dir, marker, pos, length, mut out, selection, true)? }
+    else { read_owned(m, stage, marker, pos, length, mut out, selection, false)? }
+}
+
+pub fn PieceRead.step(mut r: PieceRead, m: torrent.Meta, root: str, selection: Selection = Selection.all()) -> bool
     needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
     let size = m.piece_size(r.index)
-    if r.failed || r.layout != m.layout_hash || size == 0 { fail std.sys.io(.Invalid, "piece read") }
+    if r.failed || r.layout != selection_id(selection, m)? || size == 0 { fail std.sys.io(.Invalid, "piece read") }
     if r.verified { return true }
     errdefer r.failed = true
     let pos = r.data.len()
@@ -143,7 +164,7 @@ pub fn PieceRead.step(mut r: PieceRead, m: torrent.Meta, root: str) -> bool
     let length = span_budget(m, start, size - pos, FILE_BATCH)?
     if r.stage is .Some(watch) {
         let next = watch
-        read_stage(mut next, m, root, start, length, mut r.data) catch {
+        read_stage(mut next, m, root, start, length, mut r.data, selection, r.published) catch {
             std.os.Errno { code } => fail std.sys.io(.Other { code }, root)
             e => fail e
         }
@@ -207,10 +228,11 @@ pub fn PieceWrite.start(m: torrent.Meta, index: u64, move bytes: std.bytes.Bytes
 
 /// Reject an invalid size immediately. A digest mismatch is .Rejected from
 /// advance, before any file is modified.
-pub fn PieceWrite.begin(m: torrent.Meta, index: u64, move bytes: std.bytes.Bytes) -> Option<PieceWrite> {
-    if bytes.is_empty() || bytes.len() != m.piece_size(index) { return .None }
+pub fn PieceWrite.begin(m: torrent.Meta, index: u64, move bytes: std.bytes.Bytes, selection: Selection = Selection.all()) -> Option<PieceWrite> {
+    if bytes.is_empty() || bytes.len() != m.piece_size(index) || !selection.requires_piece(index) { return .None }
+    let layout = selection_id(selection, m) catch { std.sys.IoError {} => return .None }
     .Some(PieceWrite {
-        cursor: WriteCursor { layout: m.layout_hash, index, hashing: true }, data: move bytes
+        cursor: WriteCursor { layout, index, hashing: true }, data: move bytes
     })
 }
 
@@ -242,20 +264,35 @@ priv fn validate_batch(mut w: WriteCursor, m: torrent.Meta, data: [u8])
     if w.bad_padding { fail std.sys.io(.Invalid, "nonzero padding") }
 }
 
-// Other verified pieces may be written between batches. Permit their newer
-// generations only on the same marker inode. Each touched leaf still has to
-// match its identity record, size, ownership and link count under the lock.
-priv fn write_batch(mut w: WriteCursor, m: torrent.Meta, root: str, data: [u8])
+priv fn write_batch(mut w: WriteCursor, m: torrent.Meta, root: str, data: [u8], selection: Selection)
     needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
     let dir = download_root(m, root)?
     defer dir.close_quiet()
     let stage = dir.open_dir_at_nofollow(stage_name(m))?
     defer stage.close_quiet()
+    write_opened(mut w, m, dir, stage, data, selection)?
+}
+
+// Other verified pieces may be written between batches. Permit their newer
+// generations only on the same marker inode. Each touched leaf still has to
+// match its identity record, size, ownership and link count under the lock.
+priv fn write_opened(mut w: WriteCursor, m: torrent.Meta, dir: std.os.DirFd, stage: std.os.DirFd,
+    data: [u8], selection: Selection)
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
     let validating = w.checked < data.len()
-    let marker = lock_marker(m, stage, if validating { .Check } else { .Write })?
+    let marker = lock_marker(m, stage, if validating { .Check } else { .Write }, w.layout)?
     defer std.sys.Fs.close_quiet(move marker)
     let st = watch_marker(mut w.watch, m, marker)?
     if validating { return }
+    if selection.partial() {
+        // The retained marker and fragments can still be opened after
+        // publication. Recheck both names while holding its lock, before
+        // changing the generation or even the first fragment.
+        require_absent(dir, m.name)?
+        if std.sys.stat_meta(stage.fstatat_bytes(m.name, std.os.AT_SYMLINK_NOFOLLOW)?).kind != .Dir {
+            fail std.sys.io(.Invalid, "missing staged payload")
+        }
+    }
     begin_write(m, marker, st, w.watch.generation)?
     w.watch.generation += 1
     w.watch.previous = .Some(std.sys.Fs.stat_fd(marker)?)
@@ -267,9 +304,11 @@ priv fn write_batch(mut w: WriteCursor, m: torrent.Meta, root: str, data: [u8])
         }
         let end = w.written + span.length
         if !m.files[span.file].padding {
-            let fd = staged_file(m, stage, marker, span.file, .Write)?
+            let place = placement(selection, m, span.file)
+            let physical = physical_span(place, m, span)?
+            let fd = staged_file(m, stage, marker, span.file, .Write, place)?
             defer std.sys.Fs.close_quiet(move fd)
-            write_all_at(fd, span.offset, data[w.written..end])?
+            write_all_at(fd, physical.offset, data[w.written..end])?
             std.sys.Fs.sync(fd, .Stable)?
         }
         w.written = end
@@ -279,9 +318,9 @@ priv fn write_batch(mut w: WriteCursor, m: torrent.Meta, root: str, data: [u8])
     if w.written == data.len() { w.result = .Committed }
 }
 
-priv fn advance_write(mut w: WriteCursor, m: torrent.Meta, root: str, data: [u8]) -> PieceProgress
+priv fn advance_write(mut w: WriteCursor, m: torrent.Meta, root: str, data: [u8], selection: Selection) -> PieceProgress
     needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
-    if w.failed || m.layout_hash != w.layout || m.piece_size(w.index) != data.len() {
+    if w.failed || selection_id(selection, m)? != w.layout || m.piece_size(w.index) != data.len() {
         fail std.sys.io(.Invalid, "piece layout changed")
     }
     if w.result != .Pending { return w.result }
@@ -290,7 +329,7 @@ priv fn advance_write(mut w: WriteCursor, m: torrent.Meta, root: str, data: [u8]
         validate_batch(mut w, m, data)?
         if w.result == .Rejected { return w.result }
     }
-    write_batch(mut w, m, root, data) catch {
+    write_batch(mut w, m, root, data, selection) catch {
         std.os.Errno { code } => fail std.sys.io(.Other { code }, root)
         e => fail e
     }
@@ -298,9 +337,9 @@ priv fn advance_write(mut w: WriteCursor, m: torrent.Meta, root: str, data: [u8]
 }
 
 /// Drop on any failure or cancellation. No descriptor survives a call.
-pub fn PieceWrite.advance(mut w: PieceWrite, m: torrent.Meta, root: str) -> PieceProgress
+pub fn PieceWrite.advance(mut w: PieceWrite, m: torrent.Meta, root: str, selection: Selection = Selection.all()) -> PieceProgress
     needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
-    advance_write(mut w.cursor, m, root, w.data)?
+    advance_write(mut w.cursor, m, root, w.data, selection)?
 }
 
 /// A session may transfer ownership to the upload cache after all writes
@@ -323,12 +362,12 @@ pub fn PieceWrite.step(mut w: PieceWrite, m: torrent.Meta, root: str) -> bool
 }
 
 /// Synchronous adapter. Borrow the caller's bytes without a second copy.
-pub fn commit_piece(m: torrent.Meta, root: str, index: u64, data: [u8]) -> bool
+pub fn commit_piece(m: torrent.Meta, root: str, index: u64, data: [u8], selection: Selection = Selection.all()) -> bool
     needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
-    if data.is_empty() || data.len() != m.piece_size(index) || !m.verify_piece(index, data) {
+    if data.is_empty() || data.len() != m.piece_size(index) || !selection.requires_piece(index) || !m.verify_piece(index, data) {
         return false
     }
-    let cursor = WriteCursor { layout: m.layout_hash, index }
-    while advance_write(mut cursor, m, root, data)? == .Pending {}
+    let cursor = WriteCursor { layout: selection_id(selection, m)?, index }
+    while advance_write(mut cursor, m, root, data, selection)? == .Pending {}
     cursor.result == .Committed
 }

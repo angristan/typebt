@@ -1,15 +1,16 @@
 namespace session
 
-// Priority only changes admission order. All payload, including shared
-// boundary pieces, still passes the same verification and publication.
+// Skip changes the storage layout. The other three levels only change
+// admission order and remain editable while a download is in progress.
 @derive(Copy, Eq)
-pub enum Priority { Low, Normal, High }
+pub enum Priority { Low, Normal, High, Skip }
 
 pub fn Priority.parse(value: str) -> Option<Priority> {
     match value {
         "low" => .Some(.Low)
         "normal" => .Some(.Normal)
         "high" => .Some(.High)
+        "skip" => .Some(.Skip)
         _ => .None
     }
 }
@@ -19,16 +20,18 @@ pub fn Priority.label(p: Priority) -> str {
         .Low => "low"
         .Normal => "normal"
         .High => "high"
+        .Skip => "skip"
     }
 }
 
-// Manifest values are stable across enum reordering. Zero is invalid:
-// several clients use that value to exclude a file.
+// Manifest values stay stable across enum reordering. Keep zero invalid
+// so corrupt legacy data can never silently exclude a file.
 priv fn code(p: Priority) -> u8 {
     match p {
         .Low => 1
         .Normal => 2
         .High => 3
+        .Skip => 4
     }
 }
 
@@ -46,42 +49,52 @@ pub fn has_file_choices(m: torrent.Meta) -> bool {
 
 // No masks or file array for uniform normal priority. With a custom
 // order, search the high mask, the normal mask, then all remaining work.
-// The last pass also admits padding-only pieces in v1 metadata.
+// Only full downloads include wholly virtual v1 padding pieces.
 pub struct Priorities {
     priv identity: [u8; 32]
     priv values: Vec<u8> = []
     priv high: Vec<u8> = []
     priv normal: Vec<u8> = []
+    priv selection: storage.Selection = storage.Selection.all()
 }
 
 pub fn Priorities.saved(p: Priorities) -> Vec<u8> { p.values.clone() }
+pub fn Priorities.subset(p: Priorities) -> bool { p.selection.partial() }
+pub fn Priorities.selection_id(p: Priorities) -> str {
+    let .Some(s) = p.selection.info() else { return "" }
+    std.enc.hex_str(s.id)
+}
+pub fn Job.selection_info(j: Job) -> Option<storage.SelectionInfo> { j.selection.info() }
+pub fn Job.skipped(j: Job, file: u64) -> bool { j.selection.skipped(file) }
+pub fn Job.piece_goal(j: Job) -> u64 { j.selection.piece_goal(j.meta) }
+
+/// Only an unstarted, explicitly paused import can choose a storage layout.
+/// The first resume or recheck closes this capability permanently.
+pub fn Job.allow_selection(mut j: Job) fails { std.sys.IoError } {
+    if j.generation != 0 || j.mode != .Download || j.recovering || j.state != .Paused ||
+        j.stage.is_some() || j.initialization.is_some() || !has_file_choices(j.meta) {
+        fail std.sys.io(.Invalid, "selection needs an unstarted paused download")
+    }
+    j.choosing = true
+}
+
+pub fn Job.can_select_files(j: Job) -> bool {
+    j.choosing && j.state == .Paused && !j.recovering && j.mode == .Download
+}
 
 // Charge both the manifest and live file values. Default downloads retain
 // their old footprint, including libraries admitted before priority support.
 priv fn order_cost(p: Priorities) -> u64 {
     if p.values.is_empty() { return 0 }
-    256 + 2 * p.values.len() + p.high.len() + p.normal.len()
+    256 + 2 * p.values.len() + p.high.len() + p.normal.len() + p.selection.cost()
 }
 
 priv fn current_cost(j: Job) -> u64 {
-    if j.order is .Some(plan) { return order_cost(plan.view()) }
+    if j.order is .Some(plan) { return order_cost(plan.view()) + j.selection.cost() }
+    // The ordering masks can be discarded after publication. The manifest
+    // still carries the file policy for independent restart verification.
+    if j.selection.partial() { return j.selection.cost() + j.meta.files.len() }
     0
-}
-
-// OR an inclusive piece interval into an MSB-first bitmap. A file can
-// cover more than a million pieces, but only two bytes need partial masks.
-priv fn mark_pieces(mut bits: Vec<u8>, first: u64, last: u64) {
-    let start = first / 8
-    let end = last / 8
-    let left = (255 >> (first % 8)).to_u8()
-    let right = (256 - (128 >> (last % 8))).to_u8()
-    if start == end {
-        bits[start] = bits[start] | (left & right)
-        return
-    }
-    bits[start] = bits[start] | left
-    for i in start + 1..end { bits[i] = 255 }
-    bits[end] = bits[end] | right
 }
 
 pub fn Priorities.build(m: torrent.Meta, move values: Vec<u8>) -> Priorities fails { std.sys.IoError } {
@@ -89,24 +102,27 @@ pub fn Priorities.build(m: torrent.Meta, move values: Vec<u8>) -> Priorities fai
     if values.is_empty() { return p }
     if values.len() != m.files.len() || !has_file_choices(m) { fail std.sys.io(.Invalid, "priority file count") }
     let custom = false
+    let skipped: Vec<u64> = []
     for i in 0..values.len() {
         if values[i] == code(.Normal) { continue }
-        if !adjustable(m.files[i]) || (values[i] != code(.Low) && values[i] != code(.High)) {
+        if !adjustable(m.files[i]) || (values[i] != code(.Low) && values[i] != code(.High) && values[i] != code(.Skip)) {
             fail std.sys.io(.Invalid, "invalid file priority")
         }
+        if values[i] == code(.Skip) { skipped.push(i) }
         custom = true
     }
     if !custom { return p }
+    p.selection = storage.Selection.excluding(m, skipped)?
     let size = (m.piece_count() + 7) / 8
     p.high = Vec.filled(size, 0)
     p.normal = Vec.filled(size, 0)
     for i in 0..values.len() {
         let f = m.files[i]
-        if !adjustable(f) || values[i] == code(.Low) { continue }
+        if !adjustable(f) || values[i] == code(.Low) || values[i] == code(.Skip) { continue }
         let first = f.offset / m.piece_length
         let last = (f.offset + f.length - 1) / m.piece_length
-        if values[i] == code(.High) { mark_pieces(mut p.high, first, last) }
-        else { mark_pieces(mut p.normal, first, last) }
+        if values[i] == code(.High) { torrent.mark_pieces(mut p.high, first, last) }
+        else { torrent.mark_pieces(mut p.normal, first, last) }
     }
     // A v1 piece spanning files inherits their highest priority. V2 file
     // offsets already include the alignment gaps; padding has no vote.
@@ -117,6 +133,7 @@ pub fn Priorities.build(m: torrent.Meta, move values: Vec<u8>) -> Priorities fai
 
 pub fn Job.file_priority(j: Job, file: u64) -> Option<Priority> {
     if file >= j.meta.files.len() || !adjustable(j.meta.files[file]) { return .None }
+    if j.skipped(file) { return .Some(.Skip) }
     let .Some(plan) = j.order else { return .Some(.Normal) }
     let value = plan.view().values[file]
     if value == code(.High) { return .Some(.High) }
@@ -130,20 +147,37 @@ pub fn Job.with_priority(j: Job, file: u64, priority: Priority) -> Priorities fa
     if j.mode != .Download || j.file_priority(file).is_none() {
         fail std.sys.io(.Invalid, "file has no download priority")
     }
+    if (priority == .Skip) != j.skipped(file) && !j.can_select_files() {
+        fail std.sys.io(.Invalid, "file selection is locked")
+    }
     let values = if j.order is .Some(old) { old.view().saved() } else { Vec.filled(j.meta.files.len(), code(.Normal)) }
     values[file] = code(priority)
     Priorities.build(j.meta, move values)?
 }
 
 priv fn install_order(mut j: Job, move plan: Priorities) {
-    j.cost = j.cost - current_cost(j) + order_cost(plan)
-    j.order = if plan.values.is_empty() { .None } else { .Some(Box.new(move plan)) }
+    j.cost -= current_cost(j)
+    j.selection = std.mem.replace(mut plan.selection, storage.Selection.all())
+    j.order = if plan.values.is_empty() || j.mode == .Selected { .None } else { .Some(Box.new(move plan)) }
+    j.cost += current_cost(j)
     j.pick_epoch += 1
     j.web.search = Search {}
 }
 
+/// Install an authenticated manifest policy before admission. Live edits
+/// go through Engine.set_priorities and cannot replace a bound selection.
+pub fn Job.restore_priorities(mut j: Job, move plan: Priorities) fails { std.sys.IoError } {
+    if j.generation != 0 || j.meta.layout_hash != plan.identity || j.mode == .Seed ||
+        (j.mode == .Selected && !plan.subset()) || j.stage.is_some() || j.initialization.is_some() ||
+        (j.state != .Paused && j.state != .Checking && j.state != .Error) {
+        fail std.sys.io(.Invalid, "invalid initial file policy")
+    }
+    install_order(mut j, move plan)
+}
+
 pub fn Engine.accepts_priorities(e: Engine, index: u64, plan: Priorities) -> bool {
     index < e.jobs.len() && e.jobs[index].mode == .Download && e.jobs[index].meta.layout_hash == plan.identity &&
+        (e.jobs[index].can_select_files() || e.jobs[index].selection.info() == plan.selection.info()) &&
         order_cost(plan) <= METADATA_LIMIT - e.metadata_bytes + current_cost(e.jobs[index])
 }
 

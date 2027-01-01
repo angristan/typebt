@@ -80,7 +80,7 @@ priv fn read_into(fd: std.os.Fd, path: str, span: torrent.Span, mut out: std.byt
 }
 
 priv fn append_range(m: torrent.Meta, dir: std.os.DirFd, start: u64, length: u64,
-    stamps: [std.sys.Stat], mut out: std.bytes.Bytes)
+    stamps: [std.sys.Stat], mut out: std.bytes.Bytes, selection: Selection = Selection.all(), published: bool = false)
     needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
     let pos = start
     let left = length
@@ -89,14 +89,16 @@ priv fn append_range(m: torrent.Meta, dir: std.os.DirFd, start: u64, length: u64
         if m.files[span.file].padding {
             out.resize(out.len() + span.length, 0)
         } else {
-            let path = m.relative_path(span.file)
+            let place = placement(selection, m, span.file)
+            let physical = physical_span(place, m, span)?
+            let path = stored_path(place, m, span.file, published)
             let fd = open_input(dir, path)?
             defer std.sys.Fs.close_quiet(move fd)
-            let before = checked_stat(fd, path, m.files[span.file].length)?
+            let before = checked_stat(fd, path, leaf_size(place, m.files[span.file]))?
             if !stamps.is_empty() && before != stamps[span.file] {
                 fail std.sys.io(.Invalid, "$path changed during verification")
             }
-            read_into(fd, path, span, mut out)?
+            read_into(fd, path, physical, mut out)?
             if std.sys.Fs.stat_fd(fd)? != before {
                 fail std.sys.io(.Invalid, "$path changed during read")
             }

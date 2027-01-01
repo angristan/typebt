@@ -21,7 +21,7 @@ priv enum Contributor {
 priv fn enqueue_piece(mut pool: Pool, j: Job, index: u64, move bytes: std.bytes.Bytes, source: Contributor) -> bool
     needs { std.sys.Clock } {
     let size = bytes.len()
-    let .Some(cursor) = storage.PieceWrite.begin(j.meta, index, move bytes) else { return false }
+    let .Some(cursor) = storage.PieceWrite.begin(j.meta, index, move bytes, j.selection) else { return false }
     pool.writes.push(Commit {
         id: j.id.clone(), key: cache_key(j, index), size, source, started: std.sys.Clock.now(), cursor: move cursor
     })
@@ -51,7 +51,7 @@ priv fn advance_write(mut e: Engine)
     let .Some(job) = e.find(item.id) else { return }
     if e.jobs[job].generation != item.key >> 32 || e.jobs[job].state != .Downloading { return }
     let index = item.key & 0xffffffff
-    let step = item.cursor.advance(e.jobs[job].meta, e.jobs[job].root) catch {
+    let step = item.cursor.advance(e.jobs[job].meta, e.jobs[job].root, e.jobs[job].selection) catch {
         std.sys.IoError { kind, .. } => {
             stop_error(mut e.jobs[job], "Cannot store piece $index: ${kind.message()}")
             return

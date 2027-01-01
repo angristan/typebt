@@ -130,7 +130,8 @@ priv enum WebAdmission { Skip, Searching, Full, Ready(WebBatch) }
 
 priv fn web_batch(mut j: Job, mut pool: Pool) -> WebAdmission {
     let count = j.meta.piece_count()
-    let selected = scan(mut j.web.search, [], j.bitfield, j.reserved, count, j.next_piece, j.pick_epoch, j.order)
+    let selected = scan(mut j.web.search, [], j.bitfield, j.reserved, count, j.next_piece, j.pick_epoch,
+        j.order, .None, j.selection.mask())
     let .Some(first) = selected else { return if j.web.search.left > 0 { .Searching } else { .Skip } }
     if pool.waiter.is_some() { return .Full }
     let b = WebBatch { first, width: j.meta.piece_length }
@@ -144,7 +145,7 @@ priv fn web_batch(mut j: Job, mut pool: Pool) -> WebAdmission {
     let priority = piece_priority(j.order, first)
     for i in first..std.num.min(count, first + limit) {
         let size = j.meta.piece_size(i)
-        if bit(j.bitfield, i) || bit(j.reserved, i) ||
+        if bit(j.bitfield, i) || bit(j.reserved, i) || !j.selection.requires_piece(i) ||
             (i != first && (b.total + size > ceiling || piece_priority(j.order, i) != priority)) { break }
         if !reserve_download(mut pool, size) { break }
         set_bit(mut j.reserved, i, true)

@@ -37,7 +37,7 @@ priv fn race_block(c: ChannelState, j: Job, now: u64) -> Option<wire.Block> {
     let .Some(index) = c.fetch.index else { return .None }
     if j.single_source || c.fetch.duplicated || c.fetch.pending.len() != 1 || !c.fetch.retry.is_empty() ||
         !c.fetch.tx.is_empty() || now - c.fetch.progress < ENDGAME_DELAY ||
-        j.state != .Downloading || !j.active() || j.verified_pieces + 1 != j.meta.piece_count() { return .None }
+        j.state != .Downloading || !j.active() || j.verified_pieces + 1 != j.piece_goal() { return .None }
     let .Some(block) = c.fetch.pending.front() else { return .None }
     let required = if c.v2 { j.meta.payload_size(index) } else { j.meta.piece_size(index) }
     if c.fetch.requested != required || c.fetch.received + block.length.to_u64() != required { return .None }

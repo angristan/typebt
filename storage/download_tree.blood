@@ -16,15 +16,16 @@ priv struct StageTree {
     buffered: bool = false
     stamp: Option<std.sys.Stat> = .None
     nonempty: bool = false
+    published: bool = false
 }
 
 // The stage and payload root are visited early in a multi-tick walk. Check
 // them again before either rename so a replaced root, or an extra top-level
 // entry added while scanning descendants, cannot silently travel with it.
-priv fn guard_roots(mut tree: StageTree, stage: std.os.DirFd, name: str)
+priv fn guard_roots(mut tree: StageTree, stage: std.os.DirFd, payload: std.os.DirFd, name: str)
     needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
     let outer = std.sys.stat_meta(stage.fstatat_bytes(".", std.os.AT_SYMLINK_NOFOLLOW)?)
-    let inner = std.sys.stat_meta(stage.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)?)
+    let inner = std.sys.stat_meta(payload.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)?)
     if tree.roots is .Some(previous) {
         if previous != (outer, inner) { fail std.sys.io(.Invalid, "staged roots changed") }
     } else {
@@ -32,12 +33,11 @@ priv fn guard_roots(mut tree: StageTree, stage: std.os.DirFd, name: str)
     }
 }
 
-priv fn expect_leaf(mut tree: StageTree, m: torrent.Meta, i: u64) {
-    if m.files[i].padding { return }
-    let path = m.relative_path(i)
+priv fn expect_leaf(mut tree: StageTree, m: torrent.Meta, i: u64, place: Placement) {
+    let path = leaf_path(place, m, i)
     tree.path_bytes += path.len()
     tree.leaves.insert(move path, i)
-    tree.remaining_dirs += file_cost(m, i) - 1
+    if place == .Payload { tree.remaining_dirs += file_cost(m, i) - 1 }
 }
 
 priv fn visit_entry(mut tree: StageTree, dir: std.os.DirFd, name: str,
@@ -47,6 +47,9 @@ priv fn visit_entry(mut tree: StageTree, dir: std.os.DirFd, name: str,
     let path = "${tree.prefix}$name"
     tree.nonempty = true
     let .Some(i) = tree.leaves.remove(path) else {
+        // A published subset leaves only its marker and flat boundary
+        // files in the private stage. Never follow a second payload tree.
+        if tree.published && tree.prefix.is_empty() { fail std.sys.io(.Invalid, path) }
         // Unknown names are accepted only if they subsequently open as
         // directories without following links. Bound even an unrelated tree.
         // Pending directories are disjoint; each needs at least one leaf

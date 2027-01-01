@@ -43,6 +43,17 @@ priv fn redundant_source(p: Peer) -> bool {
     p.data.complete_source && !p.data.interested && p.rx.is_empty() && !wants_write(p)
 }
 
+// A peer can already own every piece we can supply, plus other pieces
+// outside the selection. Keep the byte comparison for full seeds.
+priv fn covers_shared(j: Job, remote: [u8]) -> bool {
+    if remote.len() != j.bitfield.len() { return false }
+    if j.state == .Seeding { return std.bytes.eq(remote, j.bitfield) }
+    for i in 0..remote.len() {
+        if (remote[i] & j.bitfield[i]) != j.bitfield[i] { return false }
+    }
+    true
+}
+
 // Keep readers through publication. Release idle complete sources so
 // keepalives alone cannot fill every slot. Update the BEP 10 upload flag
 // without violating the one-bitfield rule.
@@ -52,7 +63,7 @@ priv fn seed_peers(mut e: Engine, job: u64) needs { std.sys.Net, std.sys.Poll } 
     while i > 0 {
         i -= 1
         if e.peers[i].job != .Some(job) || e.peers[i].phase != .Ready { continue }
-        e.peers[i].data.complete_source = std.bytes.eq(e.peers[i].data.fetch.available, e.jobs[job].bitfield)
+        e.peers[i].data.complete_source = covers_shared(e.jobs[job], e.peers[i].data.fetch.available)
         if redundant_source(e.peers[i]) {
             finish_peer(mut e, i, e.event_time)
             continue

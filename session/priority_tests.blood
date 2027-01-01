@@ -21,7 +21,7 @@ test "overlapping files vote once per piece and virtual or empty files have no p
     assert (try j.with_priority(std.u64.MAX, .Normal)).is_err()
     assert (try Priorities.build(j.meta, [2])).is_err()
     assert (try Priorities.build(j.meta, [0, 2, 2, 2, 2])).is_err()
-    assert (try Priorities.build(j.meta, [2, 4, 2, 2, 2])).is_err()
+    assert (try Priorities.build(j.meta, [2, 5, 2, 2, 2])).is_err()
     assert (try Priorities.build(j.meta, [2, 2, 1, 2, 2])).is_err()
     assert (try Priorities.build(j.meta, [2, 2, 2, 2, 3])).is_err()
     let plan = Priorities.build(j.meta, [1, 3, 2, 2, 2])?
@@ -44,7 +44,7 @@ test "inclusive file runs use MSB order even on partial bytes at either end" {
     for first in 0..18 {
         for last in first..36 {
             let bits: Vec<u8> = [0, 0, 0, 0, 1]
-            mark_pieces(mut bits, first, last)
+            torrent.mark_pieces(mut bits, first, last)
             for i in 0..40 { assert bit(bits, i) == ((i >= first && i <= last) || i == 39) }
         }
     }

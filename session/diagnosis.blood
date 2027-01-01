@@ -1,7 +1,6 @@
 namespace session
 
-// Upload progress is independent of the download. Each seeding or
-// downloading transfer contributes exactly one gauge, even with no peers.
+// Each active transfer contributes one upload state, even with no peers.
 @derive(Copy, Eq)
 priv enum Upload {
     Interface, Tracker, Connecting, NoPeers, NoPieces, Sending, Reading, Transport,
@@ -47,7 +46,7 @@ priv fn upload_state(j: Job, a: Activity) -> Upload {
 }
 
 priv fn upload_gauges(mut out: std.bytes.Bytes, counts: Map<str, u64>) {
-    out.push_str("# HELP typebt_upload_transfers Seeding and downloading transfers by upload state.\n")
+    out.push_str("# HELP typebt_upload_transfers Transfers downloading, seeding or sharing selected files by upload state.\n")
     out.push_str("# TYPE typebt_upload_transfers gauge\n")
     for state in UPLOAD_STATES {
         let label = upload_label(state)
@@ -132,7 +131,10 @@ priv fn download_work(j: Job, a: Activity) -> Option<Diagnosis> {
 }
 
 priv fn download_finding(j: Job, a: Activity, u: Upload) -> Diagnosis {
-    if j.ready_to_publish() { return finding("Verifying files", "Verifying the complete download before publication.", "files") }
+    if j.ready_to_publish() {
+        if j.selection.partial() { return finding("Verifying files", "Checking all required pieces before publishing the selected files.", "files") }
+        return finding("Verifying files", "Verifying the complete download before publication.", "files")
+    }
     if download_work(j, a) is .Some(work) {
         if a.connected > 0 { work.reason.push(" ${upload_finding(j, a, u).reason}") }
         return move work
@@ -150,10 +152,11 @@ pub fn Job.diagnosis(j: Job, a: Activity) -> Diagnosis {
         .Checking => return finding("Verifying files", "Checking local data before sharing any pieces.", "files")
         .Error => return finding("Transfer error", j.failure, "files")
         .Complete => return finding("Transfer complete", "All pieces verified and published.", "files")
-        .Downloading | .Seeding => {}
+        .Downloading | .Seeding | .Sharing => {}
     }
     let u = upload_state(j, a)
     let d = if j.state == .Downloading && u != .Interface { download_finding(j, a, u) } else { upload_finding(j, a, u) }
+    if j.state == .Sharing && u != .Interface { d.reason = "Selected files published. ${d.reason}" }
     d.upload_state = upload_label(u)
     d
 }

@@ -1,0 +1,150 @@
+namespace storage
+
+/// Selection is independent of request order. Its identity covers only the
+/// original info dictionary and the files the user chose to leave out.
+pub struct Selection {
+    priv subset: Option<Box<Subset>> = .None
+    priv required: Vec<u8> = []
+}
+
+@derive(Copy, Eq)
+pub struct SelectionInfo {
+    pub id: [u8; 32]
+    pub selected_bytes: u64
+    pub required_bytes: u64
+    pub required_pieces: u64
+    pub skipped_files: u64
+}
+
+priv struct Subset {
+    source: [u8; 32]
+    info: SelectionInfo
+    omitted: Vec<u8>
+}
+
+pub fn Selection.all() -> Selection { Selection {} }
+
+pub fn Selection.excluding(m: torrent.Meta, indices: [u64]) -> Selection fails { std.sys.IoError } {
+    if indices.is_empty() { return Selection.all() }
+    let omitted: Vec<u8> = Vec.filled((m.files.len() + 7) / 8, 0)
+    for i in indices {
+        if i >= m.files.len() || m.files[i].padding || m.files[i].length == 0 || has_piece(omitted, i) {
+            fail std.sys.io(.Invalid, "invalid excluded file")
+        }
+        mark(mut omitted, i)
+    }
+    let key = std.bytes.Bytes.new()
+    key.push_str("TypeBT selection 1\x00")
+    key.push_bytes(m.layout_hash)
+    key.push_bytes(omitted)
+    let info = SelectionInfo {
+        id: std.crypto.sha256(key), selected_bytes: 0, required_bytes: 0,
+        required_pieces: 0, skipped_files: indices.len()
+    }
+    let required: Vec<u8> = Vec.filled((m.piece_count() + 7) / 8, 0)
+    // Layout order is monotone. Count a boundary piece once, including
+    // the whole hashed span, even if several selected files share it.
+    let next: u64 = 0
+    for i in 0..m.files.len() {
+        let f = m.files[i]
+        if f.padding || f.length == 0 || has_piece(omitted, i) { continue }
+        info.selected_bytes += f.length
+        let first = std.num.max(next, f.offset / m.piece_length)
+        let last = (f.offset + f.length - 1) / m.piece_length
+        if first > last { continue }
+        torrent.mark_pieces(mut required, first, last)
+        info.required_pieces += last + 1 - first
+        // Every pure v2 file starts on a piece boundary. Only its last
+        // piece can be short. Explicit v1 and hybrid padding is hashed.
+        info.required_bytes += (last - first) * m.piece_length + m.piece_size(last)
+        next = last + 1
+    }
+    if info.selected_bytes == 0 { fail std.sys.io(.Invalid, "select at least one nonempty file") }
+    Selection { subset: .Some(Box.new(Subset { source: m.layout_hash, info, omitted: move omitted })), required: move required }
+}
+
+pub fn Selection.info(s: Selection) -> Option<SelectionInfo> {
+    let .Some(subset) = s.subset else { return .None }
+    .Some(subset.view().info)
+}
+
+pub fn Selection.partial(s: Selection) -> bool { s.subset.is_some() }
+
+pub fn Selection.cost(s: Selection) -> u64 {
+    let .Some(subset) = s.subset else { return 0 }
+    256 + subset.view().omitted.len() + s.required.len()
+}
+
+pub fn Selection.skipped(s: Selection, i: u64) -> bool {
+    let .Some(subset) = s.subset else { return false }
+    i / 8 < subset.view().omitted.len() && has_piece(subset.view().omitted, i)
+}
+
+pub fn Selection.requires_piece(s: Selection, index: u64) -> bool {
+    s.required.is_empty() || (index / 8 < s.required.len() && has_piece(s.required, index))
+}
+
+pub fn Selection.piece_goal(s: Selection, m: torrent.Meta) -> u64 {
+    let .Some(subset) = s.subset else { return m.piece_count() }
+    subset.view().info.required_pieces
+}
+
+/// MSB-first, as on the wire. An empty mask denotes the complete layout.
+pub fn Selection.mask(s: Selection) -> [u8] from { s } { s.required.view_of() }
+
+priv fn selection_id(s: Selection, m: torrent.Meta) -> [u8; 32] fails { std.sys.IoError } {
+    let .Some(subset) = s.subset else { return m.layout_hash }
+    if subset.view().source != m.layout_hash { fail std.sys.io(.Invalid, "selection belongs to another torrent") }
+    subset.view().info.id
+}
+
+// A skipped real file can contribute only a prefix and/or suffix to pieces
+// required by its neighbours. Concatenate those spans in a private leaf;
+// even a terabyte-sized skipped file needs at most two partial pieces.
+@derive(Copy, Eq)
+priv enum Placement {
+    Payload
+    Absent
+    Boundary { head: u64, tail: u64 }
+}
+
+priv fn placement(s: Selection, m: torrent.Meta, i: u64) -> Placement {
+    let f = m.files[i]
+    if f.padding { return .Absent }
+    if !s.skipped(i) { return .Payload }
+    let first = f.offset / m.piece_length
+    let last = (f.offset + f.length - 1) / m.piece_length
+    let head: u64 = 0
+    let tail: u64 = 0
+    if s.requires_piece(first) { head = std.num.min(f.length, m.piece_length - f.offset % m.piece_length) }
+    if first != last && s.requires_piece(last) { tail = f.offset + f.length - last * m.piece_length }
+    if head + tail == 0 { .Absent } else { .Boundary { head, tail } }
+}
+
+priv fn leaf_size(p: Placement, f: torrent.File) -> u64 {
+    match p {
+        .Absent => 0
+        .Payload => f.length
+        .Boundary { head, tail } => head + tail
+    }
+}
+
+priv fn leaf_path(p: Placement, m: torrent.Meta, i: u64) -> str {
+    if p is .Boundary { .. } { ".typebt-edge-$i" } else { m.relative_path(i) }
+}
+
+// Before publication the payload and private leaves share the stage as
+// their base. After the exclusive rename, both are relative to its parent.
+priv fn stored_path(p: Placement, m: torrent.Meta, i: u64, published: bool) -> str {
+    if published && p is .Boundary { .. } { return "${stage_name(m)}/${leaf_path(p, m, i)}" }
+    leaf_path(p, m, i)
+}
+
+priv fn physical_span(p: Placement, m: torrent.Meta, span: torrent.Span) -> torrent.Span fails { std.sys.IoError } {
+    if p == .Payload { return span }
+    let .Boundary { head, tail } = p else { fail std.sys.io(.Invalid, "file is not selected") }
+    if span.offset + span.length <= head { return span }
+    let start = m.files[span.file].length - tail
+    if span.offset < start { fail std.sys.io(.Invalid, "missing boundary bytes") }
+    torrent.Span { file: span.file, offset: head + (span.offset - start), length: span.length }
+}

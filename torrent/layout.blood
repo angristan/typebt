@@ -25,3 +25,19 @@ pub fn Meta.span(m: Meta, absolute: u64, length: u64) -> Option<Span> {
     let offset = absolute - m.files[low].offset
     .Some(Span { file: low, offset, length: std.num.min(length, m.files[low].length - offset) })
 }
+
+// OR an inclusive piece interval into an MSB-first bitmap. A file can
+// cover more than a million pieces, but only two bytes need partial masks.
+pub fn mark_pieces(mut bits: Vec<u8>, first: u64, last: u64) {
+    let start = first / 8
+    let end = last / 8
+    let left = (255 >> (first % 8)).to_u8()
+    let right = (256 - (128 >> (last % 8))).to_u8()
+    if start == end {
+        bits[start] = bits[start] | (left & right)
+        return
+    }
+    bits[start] = bits[start] | left
+    for i in start + 1..end { bits[i] = 255 }
+    bits[end] = bits[end] | right
+}

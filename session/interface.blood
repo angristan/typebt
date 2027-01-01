@@ -40,7 +40,7 @@ priv fn hold_sources(mut j: Job, now: u64) {
     j.retry_seconds = 1
     j.rates = Rates { sampled: now, uploaded: j.rates.uploaded, last_up: j.rates.uploaded,
         downloaded: j.rates.downloaded, last_down: j.rates.downloaded }
-    if j.state != .Seeding && j.state != .Downloading { return }
+    if !transferring(j) { return }
     if j.tracking {
         // Keep the last confirmed tracker for a genuine pending completion.
         // A private job must obtain authorization again before connecting.
@@ -100,7 +100,7 @@ priv fn rebind(mut e: Engine) needs { std.sys.Net, std.sys.Poll, swarmnet.Device
     close_listener(mut e.poll, mut e.dropped, std.mem.replace(mut e.listener, .Some(move listener)))
     close_listener(mut e.poll, mut e.dropped, std.mem.replace(mut e.udp, move udp))
     for i in 0..e.jobs.len() {
-        if e.jobs[i].state != .Seeding && e.jobs[i].state != .Downloading { continue }
+        if !transferring(e.jobs[i]) { continue }
         if e.jobs[i].tracking { e.jobs[i].tracker_status = "Waiting to announce" }
         e.wake_sources(i)
     }

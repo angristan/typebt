@@ -47,24 +47,30 @@ priv fn stage_step(mut job: Job, mode: storage.DownloadMode) -> bool
         .None => {
             let init = std.mem.replace(mut job.initialization, .None)
             match move init {
-                .Some(saved) => saved.resume(job.meta)?
-                .None if job.recovering && mode == .Resume => storage.DownloadCheck.recover(job.meta, job.root)?
-                .None => storage.DownloadCheck.start(job.meta, job.root, mode)?
+                .Some(saved) => saved.resume(job.meta, job.selection)?
+                .None if job.recovering && mode == .Resume => storage.DownloadCheck.recover(job.meta, job.root, job.selection)?
+                .None => storage.DownloadCheck.start(job.meta, job.root, mode, job.selection)?
             }
         }
     }
     let before = check.report().bytes_read
-    let done = check.step(job.meta, job.root)?
+    let done = check.step(job.meta, job.root, job.selection)?
+    if check.needed_hash() is .Some(index) { require_hash(mut job, index)? }
     let report = check.report()
     job.read_bytes += report.bytes_read - before
-    if mode == .Resume {
+    if mode != .Publish {
         job.verified_pieces = report.verified
         job.verified_bytes = report.verified_bytes
         if done {
             if job.recovering && report.failed != 0 { fail std.sys.io(.Invalid, "incomplete publication") }
             job.bitfield = check.bitmap()?
-            job.reserved = Vec.filled(job.bitfield.len(), 0)
-            job.state = .Downloading
+            if mode == .Published {
+                job.meta.release_hashes()
+                job.state = .Sharing
+            } else {
+                job.reserved = Vec.filled(job.bitfield.len(), 0)
+                job.state = .Downloading
+            }
         }
     }
     if !done { job.stage = .Some(Box.new(move check)) }
@@ -72,7 +78,7 @@ priv fn stage_step(mut job: Job, mode: storage.DownloadMode) -> bool
 }
 
 pub fn Job.ready_to_publish(job: Job) -> bool {
-    job.state == .Downloading && job.verified_pieces == job.meta.piece_count()
+    job.state == .Downloading && job.verified_pieces == job.piece_goal()
 }
 
 pub fn Job.publish(mut job: Job)

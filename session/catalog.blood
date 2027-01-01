@@ -5,7 +5,7 @@ namespace session
 pub fn Job.saved_copy(mut j: Job, path: str, trust: storage.Trust) {
     j.trust = trust
     j.metadata_path = path.clone()
-    if j.mode == .Seed { j.meta.index_hashes() }
+    if j.mode != .Download { j.meta.index_hashes() }
     j.cost = j.meta.resident_cost() + path.len() + current_cost(j)
 }
 
@@ -42,7 +42,7 @@ priv fn require_hash(mut j: Job, index: u64)
 
 /// Compact completed download tables as soon as the seed transition succeeds.
 pub fn Engine.compact_seed(mut e: Engine, i: u64) {
-    if i >= e.jobs.len() || e.jobs[i].state != .Seeding || e.jobs[i].metadata_path.is_empty() { return }
+    if i >= e.jobs.len() || !e.jobs[i].state.published() || e.jobs[i].metadata_path.is_empty() { return }
     if e.jobs[i].web.phase != .Off {
         let _ = e.web.waiting.clear(i)
         e.jobs[i].web.phase = .Complete
@@ -50,9 +50,10 @@ pub fn Engine.compact_seed(mut e: Engine, i: u64) {
     }
     e.metadata_bytes -= e.jobs[i].cost
     e.jobs[i].order = .None
+    e.jobs[i].reserved = []
     e.jobs[i].priority_version = ""
     e.jobs[i].meta.index_hashes()
-    e.jobs[i].cost = e.jobs[i].meta.resident_cost() + e.jobs[i].metadata_path.len()
+    e.jobs[i].cost = e.jobs[i].meta.resident_cost() + e.jobs[i].metadata_path.len() + current_cost(e.jobs[i])
     e.metadata_bytes += e.jobs[i].cost
 }
 

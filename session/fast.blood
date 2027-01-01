@@ -47,12 +47,12 @@ priv fn handle_fast(mut c: ChannelState, mut j: Job, mut pool: Pool,
             }
         }
         .Allowed { index } => {
-            if j.state == .Downloading && remember_hint(mut c.fetch.allowed, index) {
+            if j.state == .Downloading && j.selection.requires_piece(index.to_u64()) && remember_hint(mut c.fetch.allowed, index) {
                 pool.repick = true
             }
         }
         .Suggest { index } => {
-            if j.state == .Downloading && remember_hint(mut c.fetch.suggested, index) {
+            if j.state == .Downloading && j.selection.requires_piece(index.to_u64()) && remember_hint(mut c.fetch.suggested, index) {
                 pool.repick = true
             }
         }
@@ -122,7 +122,7 @@ priv fn hinted(f: Fetch, j: Job) -> Option<u64> {
     let count = suggestions + if f.choked { f.allowed.len() } else { 0 }
     for k in 0..count {
         let i = if k < suggestions { f.suggested[k].to_u64() } else { f.allowed[k - suggestions].to_u64() }
-        if (k < suggestions && !permitted(f, i)) || !bit(f.available, i) ||
+        if (k < suggestions && !permitted(f, i)) || !bit(f.available, i) || !j.selection.requires_piece(i) ||
             bit(j.bitfield, i) || bit(j.reserved, i) { continue }
         let p = piece_priority(j.order, i)
         if j.order.is_none() || p == .High { return .Some(i) }
