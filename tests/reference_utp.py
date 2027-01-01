@@ -31,11 +31,7 @@ def qb(base, root, fixture, seed, target=None):
         with endpoint() as udp, listen() as web:
             port = udp.getsockname()[1]
             args = clients.client_command("qbittorrent", base, root, meta, port,
-                                          web.getsockname()[1])
-            conf = base / "qBittorrent/config/qBittorrent.conf"
-            key = "Session\\BTProtocol="
-            check(key + "TCP" in conf.read_text(), "qBittorrent settings changed")
-            conf.write_text(conf.read_text().replace(key + "TCP", key + "UTP"))
+                                          web.getsockname()[1], utp=True)
         with clients.process(args, base) as proc:
             def started():
                 return any(r[b"info_hash"] == fixture.info_hash and int(r[b"port"]) == port and

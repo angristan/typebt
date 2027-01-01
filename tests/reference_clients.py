@@ -62,16 +62,17 @@ def wait_for(child, ready, description):
     raise TimeoutError(f"{child.args[0]}: timed out waiting for {description}")
 
 
-def client_command(name, home, root, meta, port, rpc):
+def client_command(name, home, root, meta, port, rpc, *, utp=False):
     if name == "qbittorrent":
+        protocol = "UTP" if utp else "TCP"
         config = home / "qBittorrent/config/qBittorrent.conf"
         config.parent.mkdir(parents=True)
-        config.write_text(r"""[BitTorrent]
+        config.write_text(rf"""[BitTorrent]
 Session\DHTEnabled=false
 Session\PeXEnabled=false
 Session\LSDEnabled=false
 Session\Encryption=2
-Session\BTProtocol=TCP
+Session\BTProtocol={protocol}
 Session\Interface=lo
 Session\InterfaceAddress=127.0.0.1
 Session\InterfaceName=lo
@@ -83,6 +84,7 @@ Address=127.0.0.1
         return ["qbittorrent-nox", "--confirm-legal-notice", f"--profile={home}",
                 f"--webui-port={rpc}", f"--torrenting-port={port}", f"--save-path={root}",
                 "--add-stopped=false", "--skip-dialog=true", meta]
+    check(not utp, "µTP profile requires qBittorrent")
     watch = home / "watch"
     watch.mkdir()
     (home / "config").mkdir()

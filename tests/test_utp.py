@@ -149,41 +149,53 @@ class Relay:
             if select.select([self.sock], [], [], 0.01)[0]:
                 self.receive()
 
+    def stream(self, outgoing):
+        """Return the contiguous bytes observed on one side of the handshake."""
+        packets = self.streams[outgoing]
+        check(packets, "no µTP data in one direction")
+        first = next(iter(packets))
+        data = bytearray()
+        for i in range(len(packets)):
+            part = packets.get((first + i) & 65535)
+            if part is None:
+                break
+            data.extend(part)
+        check(len(data) >= 68 and data[:20] == PROTOCOL, "missing BitTorrent handshake over µTP")
+        return data
+
+    @staticmethod
+    def blocks(data):
+        """Parse complete frames, ignoring any trailing partial message."""
+        offset = 68
+        while offset + 4 <= len(data):
+            size = int.from_bytes(data[offset:offset + 4], "big")
+            offset += 4
+            if offset + size > len(data):
+                break
+            msg = data[offset:offset + size]
+            offset += size
+            if msg[:1] == b"\x07":
+                check(9 < size <= 16393, "invalid PIECE length")
+                piece, begin = struct.unpack_from("!II", msg, 1)
+                yield piece, begin, msg[9:]
+
     def verify(self, fixture):
         check(self.accepted, "missing SYN acknowledgement")
         if self.profile == "loss":
             check(self.recovered and self.duplicates and self.reorders,
                   "impairments not exercised")
-        for outgoing, packets in self.streams.items():
-            check(packets, "no µTP data in one direction")
-            first = next(iter(packets))
-            data = bytearray()
-            for i in range(len(packets)):
-                part = packets.get((first + i) & 65535)
-                if part is None:
-                    break
-                data.extend(part)
-            check(data[:20] == PROTOCOL and data[28:48] == fixture.info_hash,
-                  "missing or wrong BitTorrent handshake over µTP")
+        for outgoing in self.streams:
+            data = self.stream(outgoing)
+            check(data[28:48] == fixture.info_hash, "wrong BitTorrent handshake over µTP")
             if outgoing != self.seed_dials:
                 continue
-            offset = 68
             covered = bytearray(len(fixture.data))
-            while offset + 4 <= len(data):
-                size = int.from_bytes(data[offset:offset + 4], "big")
-                offset += 4
-                if offset + size > len(data):
-                    break
-                msg = data[offset:offset + size]
-                offset += size
-                if msg[:1] == b"\x07":
-                    check(9 < size <= 16393, "invalid PIECE length")
-                    piece, begin = struct.unpack_from("!II", msg, 1)
-                    start = piece * fixture.size + begin
-                    end = start + size - 9
-                    check(begin + size - 9 <= fixture.size and fixture.data[start:end] == msg[9:],
-                          f"wrong PIECE {piece}:{begin}")
-                    covered[start:end] = b"\1" * (size - 9)
+            for piece, begin, payload in self.blocks(data):
+                start = piece * fixture.size + begin
+                end = start + len(payload)
+                check(begin + len(payload) <= fixture.size and fixture.data[start:end] == payload,
+                      f"wrong PIECE {piece}:{begin}")
+                covered[start:end] = b"\1" * len(payload)
             check(all(covered), f"only {sum(covered)} payload bytes proved over µTP")
 
 
@@ -207,6 +219,12 @@ def verify_files(root, fixture):
 
 
 class ObserverTests(unittest.TestCase):
+    def test_only_complete_piece_frames_are_evidence(self):
+        frame = struct.pack("!IBII", 12, 7, 3, 10) + b"abc"
+        other = struct.pack("!IB", 1 + len(frame), 20) + frame
+        stream = bytes(68) + other + frame + frame[:-1]
+        self.assertEqual(list(Relay.blocks(stream)), [(3, 10, b"abc")])
+
     def test_extensions(self):
         raw = struct.pack("!BBH12xHH", 1, 1, 7, 65535, 3) + b"\2\4abcd\0\2ab"
         self.assertEqual(packet(raw + b"body"), (DATA, 7, 65535, 3, b"body"))

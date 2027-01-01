@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import reference_clients as clients
 import v2_vectors as v2
 from lab import HOST, PROTOCOL, SEED_ID, Leecher, Wire, check, connect, listen, tracker
+from test_utp import endpoint
 
 WIDTH, BLOCK = v2.WIDTH, v2.BLOCK
 
@@ -99,16 +100,16 @@ def verify_announces(torrent, records, port, *, recheck=False):
 
 
 @contextmanager
-def qb(base, torrent, root, seed):
+def qb(base, torrent, root, seed, *, utp=False):
     home = base / "profile"
     home.mkdir()
     with tracker() as (url, records):
         meta = base / "demo.torrent"
         meta.write_bytes(v2.encode({**torrent.meta, b"announce": url.encode()}))
-        with listen() as peer, listen() as control:
+        with (endpoint() if utp else listen()) as peer, listen() as control:
             port = peer.getsockname()[1]
             args = clients.client_command("qbittorrent", home, root, meta, port,
-                                          control.getsockname()[1])
+                                          control.getsockname()[1], utp=utp)
         with clients.process(args, home) as proc:
             def started():
                 for r in records:
