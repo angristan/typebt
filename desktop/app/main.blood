@@ -120,24 +120,39 @@ priv fn pump(mut s: State, requests: std.sync.Sink<Request>, replies: std.sync.C
     redraw
 }
 
-// Only move the viewport on selection changes, so snapshot refreshes never
-// pull the list away from where the operator is scrolling.
-priv fn reveal(mut scene: ui.Scene<Msg>, selected: str) -> bool {
-    if selected.is_empty() { return false }
-    let list = ui.key("root").child("main").child("transfers")
-    let .Some(box) = scene.rect_of(list) else { return false }
-    let .Some(row) = scene.rect_of(list.child(selected)) else { return false }
-    let dy = if row.y < box.y { row.y - box.y }
-        else { std.f32.max(0.0, row.y + row.h - box.y - box.h) }
-    if std.f32.abs(dy) < 0.5 { return false }
-    for range in scene.routing.displayed.scrolls {
-        if range.key == list.bits {
-            let _ = scene.eph.scroll_by(list, dy, range.most, scene.now_ns)
-            scene.invalidate()
-            return true
+priv fn transfer_list() -> ui.Id { ui.key("root").child("main").child("transfers") }
+
+// A selected transfer may be outside the declared window. Its rank uses
+// the same order and predicate as the rows and keyboard navigation.
+priv fn reveal(mut scene: ui.Scene<Msg>, s: State) -> bool {
+    if s.selected.is_empty() { return false }
+    let list = transfer_list()
+    let .Some(range) = scene.scroll_range_of(list) else { return false }
+    let y = scene.eph.scroll_at(list, scene.now_ns).x
+    let row: f32 = 0.0
+    for t in s.data.transfers {
+        if !matches(s, t) { continue }
+        if t.id == s.selected {
+            let dy = if row < y { row - y } else { std.f32.max(0.0, row + ROW_PITCH - 1.0 - y - range.height) }
+            // A pending wheel animation can carry an already visible selection
+            // away. Stop it here; scroll_by also stops it when moving the row.
+            if std.f32.abs(dy) < 0.5 { return scene.eph.cancel_wheel_ease(list, scene.now_ns) }
+            return scene.eph.scroll_by(list, dy, range.most, scene.now_ns)
         }
+        row += ROW_PITCH
     }
     false
+}
+
+// Native scroll can paint without calling draw. Refill the overscan before
+// presenting a large jump, including a clamp after filtering or resizing.
+priv fn refresh_library(mut scene: ui.Scene<Msg>, mut s: State, mut top: f32) -> bool {
+    let moved = std.mem.replace(mut s.reveal, false) && reveal(mut scene, s)
+    let y = std.f32.max(0.0, scene.eph.scroll_at(transfer_list(), scene.now_ns).x)
+    if !moved && std.f32.abs(y - top) < ROW_PITCH * OVERSCAN.to_f32() { return false }
+    top = y
+    scene.invalidate()
+    true
 }
 
 // Report live values only when every available choice is visible on each row.
@@ -199,6 +214,7 @@ priv fn run(move target: Endpoint, path: str, viewer: bool, capture: Capture) ->
     let started = std.sys.Clock.now()
     let status: u8 = if capture is .None { 0 } else { 4 }
     let scene = ui.Scene.open<Msg>(256, width, height)
+    let top: f32 = 0.0
     let events = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     loop {
         let now = std.sys.Clock.now()
@@ -230,9 +246,9 @@ priv fn run(move target: Endpoint, path: str, viewer: bool, capture: Capture) ->
             let _ = window.set_theme(if dark { .Dark } else { .Light })
             scene.invalidate()
         }
-        let kind = scene.step_host_with(s, mut window, draw)
-        if std.mem.replace(mut s.reveal, false) && reveal(mut scene, s.selected) {
-            kind = scene.step_host_with(s, mut window, draw)
+        let kind = scene.step_host_with(s, mut window, { state, mut v => draw_at(state, mut v, top) })
+        if refresh_library(mut scene, mut s, mut top) {
+            kind = scene.step_host_with(s, mut window, { state, mut v => draw_at(state, mut v, top) })
         }
         if !(kind is .Idle) { let _ = window.present(mut scene, kind, scene.wants_frame()) }
         // Linux's native headless host saves its last presented frame on close.
@@ -261,7 +277,8 @@ priv fn run(move target: Endpoint, path: str, viewer: bool, capture: Capture) ->
             }
         }
         let into = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 32)
-        if !window.poll_inputs_with(16, mut into, mut scene, mut s, ui.OutlineText {}, draw, on) { break }
+        if !window.poll_inputs_with(16, mut into, mut scene, mut s, ui.OutlineText {},
+            { state, mut v => draw_at(state, mut v, top) }, on) { break }
     }
     requests.close()
     requests.release()

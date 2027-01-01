@@ -1,0 +1,238 @@
+namespace ribbon
+
+priv fn quiet_library(n: u64) -> State {
+    let s = fixture()
+    let row = s.data.transfers[0].clone()
+    row.state = "paused"
+    row.down_rate = 0
+    row.peers = 0
+    row.peer_list.clear()
+    s.data.transfers.clear()
+    for i in 0..n {
+        row.id = "transfer-$i"
+        row.name = "Transfer $i"
+        s.data.transfers.push(row.clone())
+    }
+    reconcile(mut s)
+    s
+}
+
+priv fn library_frame(mut scene: ui.Scene<Msg>, mut s: State, mut top: f32) {
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, { state, mut v => draw_at(state, mut v, top) })
+    if refresh_library(mut scene, mut s, mut top) {
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, { state, mut v => draw_at(state, mut v, top) })
+    }
+    assert scene.slab.v.decl.len() < 600
+}
+
+priv fn library_input(mut scene: ui.Scene<Msg>, mut s: State, top: f32, ev: ui.Input) {
+    scene.input_with(mut s, ev, { state, mut v => draw_at(state, mut v, top) }, on)
+}
+
+priv fn visible_transfer(scene: ui.Scene<Msg>, id: str) -> ui.Rect {
+    let assert .Some(area) = scene.rect_of(transfer_list())
+    let assert .Some(row) = scene.rect_of(transfer_list().child(id))
+    assert row.h == 41.0 && row.y >= area.y && row.y + row.h <= area.y + area.h
+    row
+}
+
+test "library layout bounds ten thousand rows and routes clicks across the entire scroll range" {
+    let s = quiet_library(10000)
+    let scene = ui.Scene.open<Msg>(256, 1320.0, 840.0)
+    scene.prefer(.Instant)
+    let top: f32 = 0.0
+    library_frame(mut scene, mut s, mut top)
+    let list = transfer_list()
+    let assert .Some(area) = scene.rect_of(list)
+    let assert .Some(range) = scene.scroll_range_of(list)
+    assert range.most == 420000.0 - area.h
+    assert visible_transfer(scene, "transfer-0").y == area.y
+    assert scene.rect_of(list.child("transfer-5000")).is_none()
+    let x = area.x + 50.0
+    let y = area.y + 12.0
+    library_input(mut scene, mut s, top, .Wheel { x, y, dy: 210000.0 })
+    library_frame(mut scene, mut s, mut top)
+    assert visible_transfer(scene, "transfer-5000").y == area.y
+    assert scene.rect_of(list.child("transfer-0")).is_none()
+    library_input(mut scene, mut s, top, .Down { x, y })
+    library_input(mut scene, mut s, top, .Up { x, y })
+    library_frame(mut scene, mut s, mut top)
+    assert s.selected == "transfer-5000"
+    library_input(mut scene, mut s, top, .Wheel { x, y, dy: 300000.0 })
+    library_frame(mut scene, mut s, mut top)
+    let last = visible_transfer(scene, "transfer-9999")
+    assert last.y + 42.0 == area.y + area.h
+    assert scene.scroll_of(list) == range.most
+    // A routine refresh must not pull the viewport back to the selection.
+    s.data.cursor = .Set("aaaaaaaaaaaaaaaa")
+    s.data.transfer_count = .Set(10000)
+    let empty = r#"{"sequence":7,"observed_ms":12345,"read_only":false,"transfers":[]}"#
+    deliver(mut s, delta_body(empty, 10000), 20)
+    assert s.online && s.data.sequence == 11 && s.selected == "transfer-5000"
+    scene.invalidate()
+    library_frame(mut scene, mut s, mut top)
+    assert scene.scroll_of(list) == range.most
+    library_input(mut scene, mut s, top, .Resize { width: 960.0, height: 640.0 })
+    library_frame(mut scene, mut s, mut top)
+    assert scene.scroll_of(list) == range.most
+    library_input(mut scene, mut s, top, .Wheel { x, y, dy: 500.0 })
+    library_frame(mut scene, mut s, mut top)
+    let _ = visible_transfer(scene, "transfer-9999")
+    library_input(mut scene, mut s, top, .Resize { width: 1320.0, height: 840.0 })
+    library_frame(mut scene, mut s, mut top)
+    assert scene.scroll_of(list) == range.most
+    let _ = visible_transfer(scene, "transfer-9999")
+    library_input(mut scene, mut s, top, .Key { key: .Down })
+    library_frame(mut scene, mut s, mut top)
+    assert s.selected == "transfer-5001"
+    let _ = visible_transfer(scene, s.selected)
+    library_input(mut scene, mut s, top, .Key { key: .Up })
+    library_frame(mut scene, mut s, mut top)
+    assert s.selected == "transfer-5000"
+    let _ = visible_transfer(scene, s.selected)
+    // Step down across the bottom edge without jumping a full window.
+    for _ in 0..12 {
+        library_input(mut scene, mut s, top, .Key { key: .Down })
+        library_frame(mut scene, mut s, mut top)
+    }
+    assert s.selected == "transfer-5012"
+    let _ = visible_transfer(scene, s.selected)
+    update(mut s, .Search("Transfer 9999"))
+    scene.invalidate()
+    library_frame(mut scene, mut s, mut top)
+    assert s.selected == "transfer-9999" && scene.scroll_of(list) == 0.0
+    assert visible_transfer(scene, s.selected).y == area.y
+    update(mut s, .Filter("error"))
+    scene.invalidate()
+    library_frame(mut scene, mut s, mut top)
+    assert s.selected.is_empty() && scene.rect_of(list.child("empty")).is_some()
+}
+
+test "library layout maps filtered ranks and reveals the selected ID after sorting" {
+    let s = quiet_library(300)
+    for i in 0..300 {
+        if i % 3 == 0 { s.data.transfers[i].state = "queued" }
+    }
+    update(mut s, .Filter("queued"))
+    let scene = ui.Scene.open<Msg>(256, 960.0, 640.0)
+    scene.prefer(.Instant)
+    let top: f32 = 0.0
+    library_frame(mut scene, mut s, mut top)
+    let assert .Some(area) = scene.rect_of(transfer_list())
+    let x = area.x + 20.0
+    let y = area.y + 55.0
+    library_input(mut scene, mut s, top, .Wheel { x, y, dy: 2100.0 })
+    library_frame(mut scene, mut s, mut top)
+    assert visible_transfer(scene, "transfer-153").y == area.y + 42.0
+    library_input(mut scene, mut s, top, .Down { x, y })
+    library_input(mut scene, mut s, top, .Up { x, y })
+    library_frame(mut scene, mut s, mut top)
+    assert s.selected == "transfer-153"
+    let assert .Some(header) = scene.rect_of(ui.key("root").child("main").child("headers").child("name"))
+    library_input(mut scene, mut s, top, .Down { x: header.x + 10.0, y: header.y + 10.0 })
+    library_input(mut scene, mut s, top, .Up { x: header.x + 10.0, y: header.y + 10.0 })
+    library_frame(mut scene, mut s, mut top)
+    assert s.sort_key == "name" && s.selected == "transfer-153"
+    let _ = visible_transfer(scene, s.selected)
+    assert scene.scroll_of(transfer_list()) < 2100.0
+}
+
+// Use the presented offset, not the wheel's eventual target. Every logical
+// row intersecting the viewport must have a laid-out, correctly keyed node.
+priv fn motion_frame(mut scene: ui.Scene<Msg>, mut s: State, mut top: f32) -> f32 {
+    library_input(mut scene, mut s, top, .Tick { now_ns: scene.now_ns + 16_666_667 })
+    library_frame(mut scene, mut s, mut top)
+    let list = transfer_list()
+    let assert .Some(area) = scene.rect_of(list)
+    let offset = scene.eph.scroll_at(list, scene.now_ns).x
+    let first = (offset / 42.0).to_u64()
+    let end = std.f32.ceil((offset + area.h) / 42.0).to_u64()
+    assert area.h > 0.0 && end > first
+    for i in first..end {
+        let assert .Some(row) = scene.rect_of(list.child("transfer-$i"))
+        assert row.y == area.y + i.to_f32() * 42.0 - offset && row.h == 41.0
+    }
+    offset
+}
+
+test "library motion covers intermediate wheel frames, reversals and clicks at default speed" {
+    let s = quiet_library(10000)
+    let scene = ui.Scene.open<Msg>(256, 1320.0, 840.0)
+    let top: f32 = 0.0
+    let _ = motion_frame(mut scene, mut s, mut top)
+    let assert .Some(area) = scene.rect_of(transfer_list())
+    let x = area.x + 50.0
+    let y = area.y + 60.0
+    library_input(mut scene, mut s, top, .Wheel { x, y, dy: 4200.0, notch: true })
+    let crossings: u64 = 0
+    let offset: f32 = 0.0
+    for _ in 0..5 {
+        let previous = top
+        offset = motion_frame(mut scene, mut s, mut top)
+        if top != previous { crossings += 1 }
+    }
+    assert crossings >= 2 && offset > 0.0 && offset < 4200.0 && scene.eph.scroll_busy(scene.now_ns)
+    library_input(mut scene, mut s, top, .Wheel { x, y, dy: -4200.0, notch: true })
+    let reversed = false
+    for _ in 0..20 {
+        let previous = offset
+        offset = motion_frame(mut scene, mut s, mut top)
+        if offset < previous && offset > 0.0 { reversed = true }
+    }
+    assert reversed && offset == 0.0 && !scene.eph.scroll_busy(scene.now_ns)
+    library_input(mut scene, mut s, top, .Wheel { x, y, dy: 4200.0, notch: true })
+    for _ in 0..4 { offset = motion_frame(mut scene, mut s, mut top) }
+    assert offset > 0.0 && offset < 4200.0 && scene.eph.scroll_busy(scene.now_ns)
+    let id = "transfer-${(offset / 42.0).to_u64() + 2}"
+    let row = visible_transfer(scene, id)
+    library_input(mut scene, mut s, top, .Down { x, y: row.y + 10.0 })
+    library_input(mut scene, mut s, top, .Up { x, y: row.y + 10.0 })
+    assert s.selected == id
+    library_frame(mut scene, mut s, mut top)
+    let _ = visible_transfer(scene, id)
+    library_input(mut scene, mut s, top, .Key { key: .Down })
+    for _ in 0..20 { let _ = motion_frame(mut scene, mut s, mut top) }
+    assert s.selected == "transfer-${(offset / 42.0).to_u64() + 3}"
+    let _ = visible_transfer(scene, s.selected)
+}
+
+test "library motion resizes, reveals an offscreen selection and clamps a shrinking filter" {
+    let s = quiet_library(1000)
+    let scene = ui.Scene.open<Msg>(256, 1320.0, 840.0)
+    let top: f32 = 0.0
+    let _ = motion_frame(mut scene, mut s, mut top)
+    let wheel = ui.Input.Wheel { x: 300.0, y: 150.0, dy: 3000.0, notch: true }
+    library_input(mut scene, mut s, top, wheel)
+    for _ in 0..4 { let _ = motion_frame(mut scene, mut s, mut top) }
+    assert scene.eph.scroll_busy(scene.now_ns)
+    library_input(mut scene, mut s, top, .Resize { width: 960.0, height: 640.0 })
+    let offset = motion_frame(mut scene, mut s, mut top)
+    assert offset > 420.0 && offset < 3000.0 && scene.eph.scroll_busy(scene.now_ns)
+    assert scene.rect_of(transfer_list().child("transfer-1")).is_none()
+    library_input(mut scene, mut s, top, .Key { key: .Down })
+    for _ in 0..16 { let _ = motion_frame(mut scene, mut s, mut top) }
+    assert s.selected == "transfer-1"
+    let _ = visible_transfer(scene, s.selected)
+    // Change selection while the next row is still visible on the anchor frame.
+    library_input(mut scene, mut s, top, wheel)
+    let _ = motion_frame(mut scene, mut s, mut top)
+    assert scene.eph.scroll_busy(scene.now_ns)
+    let _ = visible_transfer(scene, "transfer-2")
+    library_input(mut scene, mut s, top, .Key { key: .Down })
+    library_frame(mut scene, mut s, mut top)
+    assert s.selected == "transfer-2" && !scene.eph.scroll_busy(scene.now_ns)
+    for _ in 0..16 { let _ = motion_frame(mut scene, mut s, mut top) }
+    let _ = visible_transfer(scene, s.selected)
+    library_input(mut scene, mut s, top, wheel)
+    for _ in 0..4 { let _ = motion_frame(mut scene, mut s, mut top) }
+    assert scene.eph.scroll_busy(scene.now_ns)
+    update(mut s, .Search("Transfer 999"))
+    scene.invalidate()
+    for _ in 0..16 {
+        library_input(mut scene, mut s, top, .Tick { now_ns: scene.now_ns + 16_666_667 })
+        library_frame(mut scene, mut s, mut top)
+        assert scene.scroll_of(transfer_list()) == 0.0 && s.selected == "transfer-999"
+        let _ = visible_transfer(scene, s.selected)
+    }
+}

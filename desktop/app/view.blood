@@ -218,10 +218,22 @@ priv fn columns(s: State, mut v: ui.View<Msg>, wide: bool, t: Option<view Transf
     }
 }
 
-priv fn library(s: State, mut v: ui.View<Msg>) {
+priv const ROW_PITCH: f32 = 42.0
+priv const OVERSCAN: u64 = 5
+
+priv fn library(s: State, mut v: ui.View<Msg>, scroll: f32) {
     let wide = v.width() >= 1140.0
+    // A window height bounds the list even when the inspector or notices
+    // change size. Count all matches, retaining only this window's indices.
+    let first = (scroll / ROW_PITCH).to_u64().saturating_sub(OVERSCAN)
+    let end = std.f32.ceil((scroll + v.height()) / ROW_PITCH).to_u64() + OVERSCAN
+    let rows: Vec<u64> = []
     let count: u64 = 0
-    for t in s.data.transfers { if matches(s, t) { count += 1 } }
+    for i in 0..s.data.transfers.len() {
+        if !matches(s, s.data.transfers[i]) { continue }
+        if count >= first && count < end { rows.push(i) }
+        count += 1
+    }
     v.row("toolbar", ui.Box { h: .fixed(70.0), pad: ui.Insets.xy(24.0, 0.0), gap: 12.0, align: .Center }) { mut v =>
         label(mut v, title(s.filter), 22.0, s.colors.ink, true)
         label(mut v, "$count", 14.0, s.colors.muted)
@@ -242,20 +254,26 @@ priv fn library(s: State, mut v: ui.View<Msg>) {
                 label(mut v, empty, 16.0, s.colors.muted)
             }
         }
-        for i in 0..s.data.transfers.len() {
+        // Keep the native scroll range and stable row keys across window changes.
+        if count > 0 && first > 0 {
+            v.rect("before", ui.Box { h: .fixed(std.num.min(first, count).to_f32() * ROW_PITCH) })
+        }
+        for i in rows {
             let t = s.data.transfers[i]
-            if !matches(s, t) { continue }
             let st = v.style(ui.Style { bg: .Some(rgb(if s.selected == t.id { s.colors.selected } else { s.colors.canvas })), hover_bg: .Some(rgb(s.colors.hover)) })
-            v.row(t.id, ui.Box { h: .fixed(41.0), style: st, ..row }) { mut v =>
+            v.row(t.id, ui.Box { h: .fixed(ROW_PITCH - 1.0), style: st, ..row }) { mut v =>
                 v.on_click(.Select(t.id.clone()))
                 columns(s, mut v, wide, s.data.transfers.get_view(i))
             }
             rule(s, mut v, "line-$i")
         }
+        if count > end { v.rect("after", ui.Box { h: .fixed((count - end).to_f32() * ROW_PITCH) }) }
     }
 }
 
-priv fn draw(s: State, mut v: ui.View<Msg>) {
+priv fn draw(s: State, mut v: ui.View<Msg>) { draw_at(s, mut v, 0.0) }
+
+priv fn draw_at(s: State, mut v: ui.View<Msg>, scroll: f32) {
     v.key(.Escape, ui.Mods {}, .Cancel)
     if s.panel is .AddForm {
         // Blood maps the primary modifier (Linux Ctrl, macOS Command) to cmd.
@@ -286,7 +304,7 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
                     v.text_box("retry", "Swarm connections closed · Retrying $device on the same port…", .Fill, .Hug, style)
                 }
             }
-            library(s, mut v)
+            library(s, mut v, scroll)
             inspector(s, mut v)
         }
     }
