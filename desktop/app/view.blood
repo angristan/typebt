@@ -163,8 +163,8 @@ priv fn rail(s: State, mut v: ui.View<Msg>) {
         }
         v.col("session", ui.Box { gap: 12.0, pad: ui.Insets.xy(10.0, 20.0) }) { mut v =>
             // Snapshot polling pauses during writes, including magnet resolution.
-            if s.online && !s.writing && s.queued.is_none() && s.data.interface_status == "bound" && !s.data.interface.is_empty() {
-                cell(mut v, "bound", "Swarm · ${s.data.interface}", 0.0, s.colors.muted, 13.0)
+            if s.online && !s.writing && s.queued.is_none() && s.data.interface_status is .Set("bound") && s.data.interface is .Set(device) {
+                cell(mut v, "bound", "Swarm · $device", 0.0, s.colors.muted, 13.0)
             }
             label(mut v, "↓   ${rate(down)}", 14.0, rate_color(s.colors, down, false), true)
             label(mut v, "↑   ${rate(up)}", 14.0, rate_color(s.colors, up, true), true)
@@ -280,10 +280,10 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
                     if !s.notice.is_empty() && !s.writing { button(s, mut v, "close", "Dismiss", .Dismiss) }
                 }
             }
-            if s.online && s.data.interface_status == "held" && !s.data.interface.is_empty() {
+            if s.online && s.data.interface_status is .Set("held") && s.data.interface is .Set(device) {
                 v.row("held", ui.Box { h: .Hug, pad: ui.Insets.xy(24.0, 6.0), style: fill(mut v, s.colors.well) }) { mut v =>
                     let style = v.style(ui.Style { color: .Some(rgb(s.colors.alert)), font: font(13.0, true) })
-                    v.text_box("retry", "Swarm connections closed · Retrying ${s.data.interface} on the same port…", .Fill, .Hug, style)
+                    v.text_box("retry", "Swarm connections closed · Retrying $device on the same port…", .Fill, .Hug, style)
                 }
             }
             library(s, mut v)

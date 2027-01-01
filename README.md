@@ -69,6 +69,8 @@ build/typebtd --state "$PWD/lab/state" --allow-root "$PWD/lab/data" \
 
 The daemon prints the control URL and the peer listener separately. Open the **control** URL on the same host and enter the contents of `lab/state/viewer-token` for read-only access or `lab/state/token` for operator access. The browser uses tab session storage. Never put a token in a URL or command argument. The CLI and desktop use the owner-checked Unix socket by default.
 
+Both graphical clients [refresh changed rows](docs/control.md#refresh-a-library) once a second. If a refresh fails, the last good view stays visible offline, writes are disabled and the next request fetches the complete library.
+
 ```sh
 build/typebt status --state "$PWD/lab/state" --viewer
 build/typebt add "$PWD/lab/data/sample.torrent" "$PWD/lab/data" --state "$PWD/lab/state"

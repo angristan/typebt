@@ -12,6 +12,9 @@ Both commands use `control.sock` inside the daemon's private state directory
 (0700). The path must be absolute and canonical. The client checks the Unix
 peer's UID before sending the bearer from `token` or `viewer-token` (0600).
 Viewer mode and `read_only` snapshots each disable writes.
+The window [requests changes](../docs/control.md#refresh-a-library) once a
+second when the daemon supports incremental snapshots. A failed refresh
+keeps the previous data visible offline and triggers a full read.
 
 For a TCP-only daemon, pass `http://127.0.0.1:PORT /absolute/path/to/token`
 instead. Use this only with a trusted listener: TCP cannot verify the peer's
@@ -129,7 +132,9 @@ The Python harness starts a fresh daemon, generates torrents and payloads,
 checks viewer write denial and removal safety, and connects a local peer
 that requests and verifies blocks. Ten real session rows include uploads,
 waiting downloads, a paused transfer and a deliberately damaged seed. The
-first row has 129 files. The harness checks deferred files, both pages and
+first row has 129 files. The test checks the daemon's counters for one full
+snapshot and at least two incremental refreshes in each activity view.
+The harness checks deferred files, both pages and
 the switch to session-wide deferral at 65 transfers. It stops the daemon
 and removes the fixture directory on exit.
 

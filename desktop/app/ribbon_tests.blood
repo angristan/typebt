@@ -71,8 +71,8 @@ test "empty viewer shows live swarm retries alongside notices and clears them on
 
 test "a pending magnet hides the last binding and only displays known interface failures" {
     let s = fixture()
-    s.data.interface = "lo"
-    s.data.interface_status = "bound"
+    s.data.interface = .Set("lo")
+    s.data.interface_status = .Set("bound")
     let link = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
     let scene = ui.Scene.open<Msg>(256, 960.0, 640.0)
     let shell = ui.FakeShell {}
@@ -108,7 +108,7 @@ test "interface hold preserves local actions and routes daemon diagnosis to disc
     let assert .Some(snap) = decode(body.replace(r#""sequence":7"#, r#""sequence":7,"interface":"lo","interface_status":"held""#))
     let s = State {}
     accept(mut s, move snap, 10)
-    assert writable(s) && s.data.interface == "lo"
+    assert writable(s) && s.data.interface is .Set("lo")
     let row = s.data.transfers[0]
     assert diagnosis(row) == "Swarm on hold" && row.reason == "Waiting for lo."
     let assert .Some(target) = inspection(row.inspect)

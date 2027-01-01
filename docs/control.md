@@ -44,6 +44,7 @@ upgrades and compressed bodies are unsupported.
 | Request | Successful response |
 | --- | --- |
 | `GET /v1/snapshot` | Current session, observation time and access mode |
+| `GET /v1/snapshot?since=CURSOR` | Updated transfer rows, or a full snapshot if the cursor is no longer usable |
 | `GET /v1/transfers/ID/files?offset=N` | Up to 128 files starting at zero-based index N |
 | `GET /metrics` | Prometheus text when `--metrics` is enabled |
 | `POST /v1/transfers` | `{"ok":true}` after saving and admitting the transfer |
@@ -310,14 +311,55 @@ remove the entry and import it again with new endpoints. A malformed
 manifest, unsafe address or invalid private discovery policy still
 prevents startup.
 
-### Interpret an observation
+### Refresh a library
+
+Start with `GET /v1/snapshot`. It always returns the full list. The web
+and desktop clients poll once a second while connected. The CLI asks for
+a full list each time you run `status`.
 
 A snapshot contains `sequence`, `observed_ms` (Unix milliseconds),
-`read_only`, `paused_import` and `transfers`. The sequence advances on each snapshot
-request across all clients and resets when the daemon restarts. Poll for
-fresh snapshots; gaps can reflect requests by another client. Discard
-stale responses after changing credentials. No incremental event stream is
-available.
+`read_only`, `paused_import`, `transfers`, `transfer_count` and `cursor`.
+The sequence advances across all clients and resets on restart. Gaps are
+normal. `transfer_count` is the size of the whole library, up to 10,000.
+The cursor is an opaque string of 16 lowercase hex digits. Older daemons
+omit both the cursor and count. Keep requesting full lists in that case.
+
+To refresh, send the most recent accepted cursor in
+`GET /v1/snapshot?since=0123456789abcdef` with the same credentials.
+The cursor confers no access. Each successful response supplies a new
+cursor and current session fields, even if the transfer list is unchanged.
+
+- **No `base_cursor`:** replace the entire list. An unknown or expired
+  cursor, daemon restart, change of access, import, removal or change
+  between held and bound returns a full snapshot. This also covers
+  removing a transfer and adding the same hash between two polls.
+- **`base_cursor` present:** it must match the cursor you sent. Require a
+  higher sequence, the same access and count, and unique, known transfer
+  IDs. Each returned row replaces the **whole** previous row for that ID;
+  fields absent in the replacement disappear. Keep all other rows in
+  place. Every row in a cursor-bearing response requires a valid
+  `action_version`. Active or time-dependent rows can repeat.
+
+Each incremental reply includes `elapsed_ms`, the nonnegative number
+of monotonic millisecond ticks since **your** base observation. For each
+row **omitted** from the reply, add that interval to any non-null
+`io.request_age_ms`, `io.upload_age_ms` and `io.read_age_ms`. Even an
+empty `transfers` list advances those ages. Replacement rows already
+contain current ages. Avoid subtracting `observed_ms` values: wall time
+can change independently. A change to the displayed age in `reason`
+always produces a replacement row.
+
+Validate the entire response before applying changes. On a failed or
+inconsistent read, show the last good data as offline, disable writes and
+request a full snapshot. After changing credentials, discard the previous
+session and any outstanding replies. Never replay a write automatically.
+
+The daemon keeps the latest 64 snapshot cursors across clients and one
+change record per transfer. A client can miss a response or reuse a
+recent cursor. Updates report current state; intermediate changes
+between observations can be absent. [Measurement procedure](../bench/library.md).
+
+### Interpret an observation
 
 - `state` describes the transfer lifecycle. `heading` summarizes the current
   observation and `reason` explains it. `inspect` suggests a local view:
@@ -480,13 +522,19 @@ scrape_configs:
 
 `# HELP` and `# TYPE` describe the complete surface. Counters survive
 removing a transfer and reset on process restart. Gauges describe current
-work. Labels cover bounded state and direction values. Per-transfer and
+work. Labels cover bounded state, snapshot kind and direction values. Per-transfer and
 per-peer observations stay in the authenticated API.
 
 `typebt_upload_transfers{state="…"}` counts transfers by the 13
 `upload_state` values above. Every scrape includes zero counts. The
-sum equals `typebt_transfers{state="seeding"}` plus
-`typebt_transfers{state="downloading"}` in that scrape.
+sum equals the combined `typebt_transfers` counts for `seeding`,
+`sharing` and `downloading` in that scrape.
+
+`typebt_snapshots_total`, `typebt_snapshot_rows_total` and
+`typebt_snapshot_bytes_total` count completed JSON responses, serialized
+transfer rows and JSON body bytes, grouped by `kind="full"` or
+`kind="delta"`. A fallback counts as full. These counters measure
+generation on the daemon; the client may disconnect before delivery.
 
 | Question | Measurements |
 | --- | --- |

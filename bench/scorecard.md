@@ -199,6 +199,53 @@ dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
   build/typebtd --dense --counts 1000 10000 --idle 2 --cli build/typebt
 ```
 
+## Refreshing an open library
+
+The [library probe](library.md) alternated the order of two authenticated
+readers on the same Unix socket. One always requested a full snapshot;
+the other followed its own cursor. Each cell gives the median **full →
+incremental** result. The interval ends at body receipt, before Python
+decoding. Daemon CPU includes any other work between `schedstat` samples.
+
+| Library | Pairs | Body (bytes) | Elapsed (ms) | Daemon CPU (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 1,000 quiet seeds | 24 | 815,145 → 194 | 1.16 → 0.23 | 0.82 → 0.11 |
+| 10,000 quiet seeds | 24 | 8,150,146 → 195.5 | 9.87 → 1.42 | 7.71 → 1.13 |
+| 10,000 seeds after initial announces | 12 | 8,310,146 → 196 | 18.50 → 1.95 | 12.68 → 1.65 |
+| 1,189 paused transfers, 128 files each | 12 | 910,919 → 194 | 1.78 → 0.57 | 1.44 → 0.30 |
+| 10,000 seeds, 3 s after uploads | 12 | 10,820,146 → 911,239.5 | 16.51 → 2.51 | 9.60 → 1.72 |
+| 10,000 seeds, 65 s after uploads | 24 | 10,870,146 → 197 | 16.55 → 1.27 | 9.89 → 1.00 |
+
+The last two runs each used 10,000 separate TCP connections and verified
+one 16 KiB block from every seed (156.25 MiB). Each omitted row's three
+event ages advanced by the response interval. The probe checked them
+against full reads and required replacements for changes in the displayed
+reason. During the first minute, “last upload request” changes once per
+second. The 3 s run returned 174–2,793 rows per incremental read (median
+842); a client polling once a second could receive **every row** while
+these events are recent. The 65 s run stayed inside one displayed minute
+and returned zero rows on every incremental read, as did the other four
+workloads. The tracker case ended before the first regular announce.
+
+At 10,000 quiet seeds, incremental PSS over the empty process went from
+2.25 to 3.37 MiB per 1,000 seeds after two full observations. The upload
+cases also retain payload in the bounded cache. These are back-to-back
+requests on a shared Linux host, one run per case. They exclude UI work
+and do not establish sustained CPU use at the normal polling interval.
+Release daemon SHA-256:
+`5b9f9da234105415f053c358af2c037daac5daff7ba7f27c129a9a26e6824d97`.
+
+```sh
+dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
+  build/typebtd --counts 1000 10000 --idle 2 --refresh 24
+dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
+  build/typebtd --counts 10000 --announce --many 1189 --idle 1 --refresh 12
+dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
+  build/typebtd --counts 10000 --idle 1 --refresh 12 --after-upload 3
+dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
+  build/typebtd --counts 10000 --idle 2 --refresh 24 --after-upload 65
+```
+
 ## Sustained replacement and replay
 
 One [turnover trial](README.md#sustained-cache-turnover) per piece size

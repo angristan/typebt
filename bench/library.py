@@ -7,6 +7,8 @@ import os
 import select
 import signal
 import socket
+import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -18,7 +20,7 @@ from pathlib import Path
 from socketserver import BaseRequestHandler, TCPServer
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
-from lab import bencode, parse_query
+from lab import BLOCK, LEECH_ID, Wire, bencode, connect, parse_query
 
 PIECE = 16384
 SIZE = 2 * PIECE
@@ -269,8 +271,7 @@ def idle(proc, seconds, tracker=None):
     return result
 
 
-def verify(body, ids, many, announce):
-    data = json.loads(body)
+def verify(data, ids, many, announce, served=False):
     rows = data["transfers"]
     check(data["read_only"] and len(rows) == len(ids), "wrong snapshot scope or count")
     for row, expected in zip(rows, ids):
@@ -283,9 +284,13 @@ def verify(body, ids, many, announce):
         if announce:
             check(row["tracker_success"] > 0 and row["tracker_failure"] == 0,
                   "unhealthy tracker in snapshot")
-        check(row["file_count"] == (FILES if many else 1)
-              and row["uploaded"] == row["downloaded"] == row["peers"] == 0,
+        check(row["file_count"] == (FILES if many else 1) and row["peers"] == row["downloaded"] == 0
+              and row["uploaded"] == (BLOCK if served else 0),
               "unexpected file count or peer activity")
+        if served:
+            check(row["requests"] == 1 and row["up_rate"] == 0 and row["seed_read_bytes"] == BLOCK
+                  and all(type(row["io"][k]) is int for k in AGES), "wrong post-upload state")
+            check(row["reason"] == reason(row["io"]["request_age_ms"]), "wrong last-request age")
     return dict(rows=len(rows), first_id=rows[0]["id"] if rows else None,
                 last_id=rows[-1]["id"] if rows else None)
 
@@ -294,7 +299,7 @@ def snapshot(pid, state, ids, many, announce):
     status, body, elapsed = get(state, "/v1/snapshot")
     result = dict(status=status, bytes=len(body), seconds=elapsed, pss_kib=pss(pid))
     if status == 200:
-        result.update(verify(body, ids, many, announce))
+        result.update(verify(json.loads(body), ids, many, announce))
     else:
         check(many and status == 503 and json.loads(body).get("error") == "Snapshot size limit exceeded.",
               "unexpected snapshot failure")
@@ -305,6 +310,102 @@ def snapshot(pid, state, ids, many, announce):
             check(code == 200 and json.loads(page)["file_count"] == FILES, "file page unavailable")
         result.update(first_id=ids[0], last_id=ids[-1], id_source="file pages")
     return result
+
+
+AGES = ("request_age_ms", "upload_age_ms", "read_age_ms")
+
+
+def reason(ms):
+    for divisor, unit in ((86400000, "d"), (3600000, "h"), (60000, "min"), (1000, "s")):
+        if ms >= divisor:
+            return f"No connected peers. Demand is unknown. Last upload request {ms // divisor} {unit} ago."
+    raise AssertionError("upload still active")
+
+
+def serve_all(state, ids):
+    """Request and verify a single real block from each default fixture."""
+    status, body, _ = get(state, "/v1/snapshot")
+    check(status == 200, "missing listener")
+    port = json.loads(body)["transfers"][0]["listen_port"]
+    start = clock()
+    for i, key in enumerate(ids):
+        prefix = hashlib.shake_256(f"typebt-library-v1:sample-{i:05d}.bin".encode()).digest(BLOCK)
+        with connect(port) as sock:
+            wire = Wire(sock)
+            wire.handshake(bytes.fromhex(key), LEECH_ID, True)
+            check(wire.receive() == b"\x05\xc0", "incomplete seed")
+            wire.message(b"\x02")
+            check(wire.receive() == b"\x01", "missing unchoke")
+            wire.message(struct.pack("!BIII", 6, 0, 0, BLOCK))
+            check(wire.receive() == b"\x07" + bytes(8) + prefix, "wrong upload")
+    return dict(seconds=clock() - start, bytes=len(ids) * BLOCK)
+
+
+def advance(rows, elapsed, replacements):
+    """The only changing fields after serving are idle ages and the reason."""
+    for row in rows:
+        for field in AGES:
+            row["io"][field] += elapsed
+        text = reason(row["io"]["request_age_ms"])
+        if text != row["reason"]:
+            check(row["id"] in replacements, "missing reason change")
+            row["reason"] = text
+
+
+def refresh(pid, state, ids, many, announce, pairs, served=False):
+    """Interleave a full reader and an incremental reader in the same process."""
+    status, body, _ = get(state, "/v1/snapshot")
+    check(status == 200, "initial snapshot failure")
+    seed = json.loads(body)
+    verify(seed, ids, many, announce, served)
+    cursor, sequence = seed["cursor"], seed["sequence"]
+    expected = {key: i for i, key in enumerate(ids)}
+    rows = seed["transfers"]
+    trials = {"full": [], "delta": []}
+    for pair in range(pairs):
+        for mode in (("delta", "full") if pair % 2 else ("full", "delta")):
+            path = "/v1/snapshot" + (f"?since={cursor}" if mode == "delta" else "")
+            before = cpu(pid)
+            status, body, elapsed = get(state, path)
+            runtime = cpu(pid) - before
+            check(status == 200, "refresh failed")
+            data = json.loads(body)
+            check(data["read_only"] and data["transfer_count"] == len(ids)
+                  and data["sequence"] > sequence and data["cursor"] != cursor,
+                  "invalid snapshot revision")
+            sequence = data["sequence"]
+            updates = data["transfers"]
+            if mode == "full":
+                check("base_cursor" not in data and "elapsed_ms" not in data, "expected full snapshot")
+                verify(data, ids, many, announce, served)
+                if served:
+                    gap = updates[0]["io"]["request_age_ms"] - rows[0]["io"]["request_age_ms"]
+                    check(gap >= 0 and all(row["io"][k] + gap == update["io"][k]
+                                           for row, update in zip(rows, updates) for k in AGES),
+                          "inconsistent full and incremental event ages")
+                elif not announce:
+                    check(rows == updates, "quiet library changed")
+            else:
+                check(data["base_cursor"] == cursor, "incremental reader lost its place")
+                check(type(data["elapsed_ms"]) is int and data["elapsed_ms"] >= 0, "bad interval")
+                check(announce or served or not updates, "unexpected quiet update")
+                if served:
+                    advance(rows, data["elapsed_ms"], {row["id"] for row in updates})
+                seen = set()
+                for row in updates:
+                    key = row["id"]
+                    check(key in expected and key not in seen, "wrong replacement")
+                    seen.add(key)
+                    pos = expected[key]
+                    if served:
+                        check(row == rows[pos], "unexpected post-upload change")
+                    check(row["tracker_success"] >= rows[pos]["tracker_success"], "announce count fell")
+                    rows[pos] = row
+                cursor = data["cursor"]
+            trials[mode].append(dict(seconds=elapsed, bytes=len(body), rows=len(updates), cpu_ns=runtime))
+    verify(seed, ids, many, announce, served)
+    return {mode: dict(median={k: statistics.median(r[k] for r in results) for k in results[0]},
+                       samples=results) for mode, results in trials.items()}
 
 
 def measure(proc, start, state, ids, many, options, tracker, seconds):
@@ -322,6 +423,9 @@ def measure(proc, start, state, ids, many, options, tracker, seconds):
                   before=idle(proc, seconds, tracker))
     result["snapshots"] = [snapshot(proc.pid, state, ids, many, bool(tracker)) for _ in range(2)]
     result["after"] = idle(proc, min(seconds, 5), tracker)
+    if options.refresh and result["snapshots"][-1]["status"] == 200:
+        signal.alarm(90 + 5 * options.refresh)
+        result["refresh"] = refresh(proc.pid, state, ids, many, bool(tracker), options.refresh)
     check(ready(state, len(ids), many, tracker), "library changed")
     if options.cli and result["snapshots"][-1]["status"] == 200:
         start = clock()
@@ -330,7 +434,12 @@ def measure(proc, start, state, ids, many, options, tracker, seconds):
         elapsed = clock() - start
         check(cli.returncode == 0, "CLI status failed")
         result["cli"] = dict(seconds=elapsed, bytes=len(cli.stdout),
-                             **verify(cli.stdout, ids, many, bool(tracker)))
+                             **verify(json.loads(cli.stdout), ids, many, bool(tracker)))
+    if options.after_upload and ids:
+        signal.alarm(options.deadline + options.after_upload + 5 * options.refresh)
+        result["uploads"] = serve_all(state, ids)
+        result["cooldown"] = idle(proc, options.after_upload, None)
+        result["post_refresh"] = refresh(proc.pid, state, ids, False, False, options.refresh, served=True)
     return result
 
 
@@ -383,9 +492,17 @@ def main():
     parser.add_argument("--announce", action="store_true", help="use a private loopback tracker")
     parser.add_argument("--counts", nargs="+", type=int)
     parser.add_argument("--idle", type=int, default=5, help="pre-snapshot seconds per populated case")
+    parser.add_argument("--refresh", type=int, default=0, help="paired full and incremental reads after idle")
+    parser.add_argument("--after-upload", type=int, metavar="SECONDS",
+                        help="also measure refreshes this long after serving one block per seed")
     parser.add_argument("--deadline", type=int, help="fixture and readiness deadline per case (seconds)")
     parser.add_argument("--many", nargs="+", type=int, default=[])
     options = parser.parse_args()
+    if not 0 <= options.refresh <= 64:
+        parser.error("--refresh expects 0..64 pairs")
+    if options.after_upload is not None and (not 3 <= options.after_upload <= 180 or not options.refresh
+                                              or options.many or options.images or options.dense or options.announce):
+        parser.error("--after-upload needs 3..180 seconds, --refresh and small seeds with discovery off")
     if options.images:
         if options.many or not options.counts:
             parser.error("--images requires explicit --counts and excludes --many")
@@ -415,7 +532,8 @@ def main():
     os.umask(0o077)
     print(json.dumps(dict(daemon_sha256=hashlib.sha256(options.binary.read_bytes()).hexdigest(),
                           announce=options.announce, images=options.images, deadline_s=options.deadline,
-                          piece_bytes=PIECE, bytes_per_transfer=SIZE, idle_s=options.idle)), flush=True)
+                          piece_bytes=PIECE, bytes_per_transfer=SIZE, idle_s=options.idle,
+                          refresh_pairs=options.refresh, after_upload_s=options.after_upload)), flush=True)
     cases = [(n, False) for n in dict.fromkeys([0, *options.counts])]
     cases.extend((n, True) for n in options.many)
     for count, many in cases:

@@ -5,6 +5,7 @@ pub enum InterfaceLoss { Exit, Retry }
 
 pub fn Engine.interface_required(e: Engine) -> bool { e.policy.pinned() }
 pub fn Engine.network_held(e: Engine) -> bool { e.listener.is_none() }
+pub fn Engine.interface_holds(e: Engine) -> u64 { e.holds }
 pub fn Engine.interface_bound(e: Engine) -> bool { e.interface_required() && !e.network_held() }
 
 // Register the complete listener set before making any of it available.

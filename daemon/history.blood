@@ -1,0 +1,170 @@
+namespace typebtd
+
+// A cursor names an observation, not a connection. A single high-water
+// mark per transfer serves all clients, even if they poll at different
+// rates, miss replies or observe a change and its reversal.
+priv const CURSOR_LIMIT: u64 = 64
+
+priv struct Receipt {
+    cursor: str
+    access: Access
+    at: u64
+    tick_ms: u64
+}
+
+priv struct SnapshotHistory {
+    sequence: u64 = 0
+    membership: u64 = 0
+    held: bool = false
+    holds: u64 = 0
+    recent: Vec<Receipt> = []
+    replace: u64 = 0
+    rows: Vec<LastRow> = []
+    full: SnapshotTotals = SnapshotTotals {}
+    delta: SnapshotTotals = SnapshotTotals {}
+}
+
+@derive(Copy)
+priv struct SnapshotTotals {
+    count: u64 = 0
+    rows: u64 = 0
+    bytes: u64 = 0
+}
+
+priv fn count_snapshot(mut t: SnapshotTotals, rows: u64, bytes: u64) {
+    t.count += 1
+    t.rows += rows
+    t.bytes += bytes
+}
+
+priv fn snapshot_counter(mut out: std.bytes.Bytes, name: str, help: str, full: u64, delta: u64) {
+    out.push_str("# HELP typebt_$name $help\n# TYPE typebt_$name counter\n")
+    out.push_str("typebt_$name{kind=\"full\"} $full\ntypebt_$name{kind=\"delta\"} $delta\n")
+}
+
+priv fn snapshot_metrics(mut out: std.bytes.Bytes, h: SnapshotHistory) {
+    snapshot_counter(mut out, "snapshots_total", "Session snapshots built.", h.full.count, h.delta.count)
+    snapshot_counter(mut out, "snapshot_rows_total", "Transfer rows serialized into snapshots.", h.full.rows, h.delta.rows)
+    snapshot_counter(mut out, "snapshot_bytes_total", "JSON body bytes generated for snapshots.", h.full.bytes, h.delta.bytes)
+}
+
+priv struct LastRow {
+    changed: u64
+    quiet: Option<QuietRow>
+}
+
+// Compare exact values, without relying on a checksum or serializing the
+// library to find changes. The membership revision covers identity, order,
+// metainfo, source settings and the inline file threshold. The action
+// version covers the file plan. Only idle event ages advance implicitly.
+@derive(Eq)
+priv struct QuietRow {
+    state: session.State
+    mode: session.Mode
+    action_version: str
+    failure: str
+    times: session.IdleTimes
+    editing: bool
+    choosing: bool
+    checkpoint: bool
+    verified_bytes: u64
+    verified_pieces: u64
+    reused_bytes: u64
+    reused_pieces: u64
+    read_bytes: u64
+    seed_read_bytes: u64
+    uploaded: u64
+    downloaded: u64
+    cache_hits: u64
+    cache_misses: u64
+    requests: u64
+    canceled: u64
+    hash_failures: u64
+    authorized: bool
+    tracker_status: str
+    tracker_success: u64
+    tracker_failure: u64
+    pex_received: u64
+    pex_sent: u64
+    pex_dials: u64
+    dht: session.DhtPhase
+    queries: u64
+    replies: u64
+    dials: u64
+    timeouts: u64
+    web: session.WebPhase
+    mirrors: u64
+    web_requests: u64
+    web_failures: u64
+    web_received: u64
+}
+
+priv fn quiet_row(j: session.Job, a: session.Activity) -> Option<QuietRow> {
+    if !a.peers.is_empty() || a.connecting != 0 || a.io.busy() ||
+        j.rates.up_rate != 0 || j.rates.down_rate != 0 ||
+        (j.web.phase != .Off && j.web.phase != .Complete) ||
+        j.state == .Checking || j.ready_to_publish() { return .None }
+    .Some(QuietRow {
+        state: j.state, mode: j.mode, action_version: j.action_version.clone(), editing: editable(j),
+        failure: j.failure.clone(), times: j.idle_times(a),
+        choosing: j.can_select_files(), checkpoint: j.checkpoint_enabled(),
+        verified_bytes: j.verified_bytes, verified_pieces: j.verified_pieces,
+        reused_bytes: j.reused_bytes, reused_pieces: j.reused_pieces,
+        read_bytes: j.read_bytes, seed_read_bytes: j.seed_read_bytes,
+        uploaded: j.rates.uploaded, downloaded: j.rates.downloaded,
+        cache_hits: j.cache_hits, cache_misses: j.cache_misses,
+        requests: j.requests, canceled: j.canceled, hash_failures: j.hash_failures,
+        authorized: j.authorized, tracker_status: j.tracker_status.clone(),
+        tracker_success: j.tracker_success, tracker_failure: j.tracker_failure,
+        pex_received: j.pex_received, pex_sent: j.pex_sent, pex_dials: j.pex_dials,
+        dht: j.dht.phase, queries: j.dht.queries, replies: j.dht.replies,
+        dials: j.dht.dials, timeouts: j.dht.timeouts, web: j.web.phase, mirrors: j.web.mirrors,
+        web_requests: j.web.requests, web_failures: j.web.failures, web_received: j.web.received
+    })
+}
+
+priv fn begin_snapshot(mut h: SnapshotHistory, e: session.Engine, access: Access, since: str, tick_ms: u64) -> (u64, u64) {
+    h.sequence += 1
+    if h.membership != e.membership_revision() || h.held != e.network_held() || h.holds != e.interface_holds() {
+        h.recent.clear()
+        h.rows = Vec.with_capacity(e.jobs.len())
+        h.membership = e.membership_revision()
+        h.held = e.network_held()
+        h.holds = e.interface_holds()
+    }
+    if since.is_empty() { return (0, 0) }
+    for entry in h.recent {
+        if entry.cursor == since && entry.access == access && entry.tick_ms <= tick_ms {
+            return (entry.at, tick_ms - entry.tick_ms)
+        }
+    }
+    (0, 0)
+}
+
+priv fn known_cursor(h: SnapshotHistory, cursor: str) -> bool {
+    for entry in h.recent {
+        if entry.cursor == cursor { return true }
+    }
+    false
+}
+
+priv fn include_row(mut h: SnapshotHistory, i: u64, j: session.Job, a: session.Activity, base: u64) -> bool {
+    let quiet = quiet_row(j, a)
+    if i == h.rows.len() {
+        h.rows.push(LastRow { changed: h.sequence, quiet: move quiet })
+    } else if quiet.is_none() || quiet != h.rows[i].quiet {
+        h.rows[i] = LastRow { changed: h.sequence, quiet: move quiet }
+    }
+    h.rows[i].changed > base
+}
+
+priv fn remember_cursor(mut h: SnapshotHistory, access: Access, move cursor: str, tick_ms: u64) {
+    let receipt = Receipt { cursor: move cursor, access, at: h.sequence, tick_ms }
+    if h.recent.len() < CURSOR_LIMIT {
+        h.recent.push(move receipt)
+        h.replace = 0
+    } else {
+        h.recent[h.replace] = move receipt
+        h.replace = (h.replace + 1) % CURSOR_LIMIT
+    }
+}

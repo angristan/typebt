@@ -1,6 +1,7 @@
 namespace ribbon
 
 priv fn read_failed(mut s: State, move message: str) {
+    s.resync = true
     s.connection = move message
     s.online = false
     s.queued = .None
@@ -51,6 +52,7 @@ priv fn receive(mut s: State, move reply: Reply, now: u64) {
         }
         .Failed(message) => {
             if s.writing {
+                s.resync = true
                 s.notice = if s.panel is .AddForm && is_magnet(s) { magnet_error(message) } else { move message }
             }
             else { read_failed(mut s, move message) }
@@ -107,7 +109,7 @@ priv fn pump(mut s: State, requests: std.sync.Sink<Request>, replies: std.sync.C
             if s.reading { s.fetching = .Some(requested_page(s)) }
             else { read_failed(mut s, "Worker unavailable"); redraw = true }
         } else if now >= s.next {
-            s.reading = requests.try_send(Request {}).is_ok()
+            s.reading = requests.try_send(poll_request(s)).is_ok()
             if !s.reading {
                 read_failed(mut s, "Worker unavailable")
                 redraw = true

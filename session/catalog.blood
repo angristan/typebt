@@ -1,5 +1,13 @@
 namespace session
 
+/// Each admission or removal changes the mapping from dense slots to
+/// transfers, including a remove and re-import between observations.
+pub fn Engine.membership_revision(e: Engine) -> u64 {
+    let added = e.next_generation - 1
+    let removed = added - e.jobs.len()
+    added + removed
+}
+
 /// Called only with the daemon-owned metadata path, after parsing and before
 /// the job enters the engine. Download checks still use a complete table.
 pub fn Job.saved_copy(mut j: Job, path: str, trust: storage.Trust) {

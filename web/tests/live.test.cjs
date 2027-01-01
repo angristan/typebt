@@ -124,6 +124,12 @@ test('real daemon: operator lifecycle, file pagination, viewer and preserved sou
   await $('#auth input').waitFor();
   await connect('token');
   await page.getByText('No transfers yet').waitFor();
+  const idle=await page.waitForResponse(r=>r.url().startsWith(`${origin}/v1/snapshot?since=`));
+  const empty=await idle.json();
+  assert.equal(empty.base_cursor,new URL(idle.url()).searchParams.get('since'));
+  assert.notEqual(empty.cursor,empty.base_cursor);
+  assert.equal(empty.transfer_count,0);
+  assert.deepEqual(empty.transfers,[]);
   await page.setViewportSize({width:375,height:720});
   await $('#add').click();
   if(process.env.REVIEW){
@@ -158,9 +164,13 @@ test('real daemon: operator lifecycle, file pagination, viewer and preserved sou
   await $('#tab0').click();
   await page.getByText('No connected peers. Demand is unknown.',{exact:true}).waitFor();
   assert.equal(await $('.finding p').count(),1);
+  const paused=page.waitForResponse(async r=>r.url().startsWith(`${origin}/v1/snapshot?since=`)&&
+    (await r.json()).transfers.some(t=>t.state==='paused'));
   await $('#act').click();
   await confirmed('Pause accepted');
   await $('#rows .status.stop').waitFor();
+  const replacement=await paused;
+  assert.equal((await replacement.json()).base_cursor,new URL(replacement.url()).searchParams.get('since'));
   await $('#act').click();
   await confirmed('Resume accepted');
   await $('#rows .status.seed').waitFor();
@@ -292,7 +302,8 @@ test('real daemon: cancel a pending magnet, then select and publish a subset',as
   page.on('request',req=>{
     const url=new URL(req.url());
     if(url.origin!==receiver.origin||url.hash||
-      (url.search&&!(url.pathname.endsWith('/files')&&/^\?offset=\d+$/.test(url.search))))issues++;
+      (url.search&&!(url.pathname.endsWith('/files')&&/^\?offset=\d+$/.test(url.search))&&
+        !(url.pathname==='/v1/snapshot'&&/^\?since=[a-f0-9]{16}$/.test(url.search))))issues++;
     if(req.method()==='POST')writes++;
   });
   await page.goto(receiver.origin);

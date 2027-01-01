@@ -114,14 +114,21 @@ priv struct Transfer {
 
 @derive(std.Json)
 priv struct Snapshot {
+    // Distinguish missing legacy fields from explicit nulls.
+    cursor: std.FieldPatch<str> = .Unchanged
+    base_cursor: std.FieldPatch<str> = .Unchanged
+    transfer_count: std.FieldPatch<u64> = .Unchanged
+    elapsed_ms: std.FieldPatch<u64> = .Unchanged
     sequence: u64
     observed_ms: u64
     read_only: bool
-    paused_import: bool = false
-    interface: str = ""
-    interface_status: str = ""
+    paused_import: std.FieldPatch<bool> = .Unchanged
+    interface: std.FieldPatch<str> = .Unchanged
+    interface_status: std.FieldPatch<str> = .Unchanged
     transfers: Vec<Transfer>
 }
+
+priv fn supports_paused(snap: Snapshot) -> bool { snap.paused_import is .Set(true) }
 
 priv fn title(state: str) -> str {
     match state {
@@ -202,15 +209,51 @@ priv fn valid_priorities(t: Transfer, files: [Entry]) -> bool {
     true
 }
 
+priv fn valid_cursor(value: str) -> bool {
+    value.len() == 16 && hex(value) && std.text.ascii_lower_str(value) == value
+}
+
+// Monotonic event times and intervals originate as u64 nanoseconds.
+priv const MAX_AGE_MS: u64 = 18_446_744_073_709
+
+priv fn event_limit(io: TransferIO) -> u64 {
+    std.num.max(io.request_age_ms ?? 0, std.num.max(io.upload_age_ms ?? 0, io.read_age_ms ?? 0))
+}
+
+priv fn valid_envelope(snap: Snapshot) -> bool {
+    let n = snap.transfers.len()
+    if n > 10000 { return false }
+    if snap.paused_import.is_clear() || !snap.cursor.is_unchanged() && !snap.paused_import.is_set() { return false }
+    if !snap.interface.is_unchanged() || !snap.interface_status.is_unchanged() {
+        let .Set(device) = snap.interface else { return false }
+        let .Set(status) = snap.interface_status else { return false }
+        if device.trim().is_empty() || (status != "bound" && status != "held") { return false }
+    }
+    if snap.cursor.is_unchanged() {
+        return snap.transfer_count.is_unchanged() && snap.base_cursor.is_unchanged() && snap.elapsed_ms.is_unchanged()
+    }
+    let .Set(cursor) = snap.cursor else { return false }
+    let .Set(count) = snap.transfer_count else { return false }
+    if !valid_cursor(cursor) || count > 10000 || n > count { return false }
+    if snap.base_cursor.is_unchanged() { return n == count && snap.elapsed_ms.is_unchanged() }
+    let .Set(base) = snap.base_cursor else { return false }
+    let .Set(elapsed) = snap.elapsed_ms else { return false }
+    valid_cursor(base) && cursor != base && elapsed <= MAX_AGE_MS
+}
+
 priv fn decode(body: str) -> Option<Snapshot> {
     let snap = std.json.decode<Snapshot>(body) catch { std.json.Bad {} => return .None }
+    if !valid_envelope(snap) { return .None }
     let ids = Set.new<str>()
     for t in snap.transfers {
+        if !snap.cursor.is_unchanged() && t.action_version.is_none() { return .None }
+        if !snap.cursor.is_unchanged() && std.text.ascii_lower_str(t.id) != t.id { return .None }
         if !valid_selection(t) || !valid_priorities(t, t.files) { return .None }
         if t.files_deferred && !t.files.is_empty() { return .None }
         if t.heading.is_empty() != t.inspect.is_empty() { return .None }
         if !t.heading.is_empty() && (t.heading.trim().is_empty() || inspection(t.inspect).is_none()) { return .None }
-        if t.io is .Some(io) && io.buffered_bytes > io.pending_bytes { return .None }
+        if t.io is .Some(io) && (io.buffered_bytes > io.pending_bytes || event_limit(io) > MAX_AGE_MS ||
+            (io.oldest_read_ms ?? 0) > MAX_AGE_MS || (io.oldest_write_ms ?? 0) > MAX_AGE_MS) { return .None }
         if t.reused_pieces.is_some() != t.reused_bytes.is_some() { return .None }
         if t.reused_pieces is .Some(n) && t.reused_bytes is .Some(size) {
             if n > t.verified_pieces || size > t.verified_bytes || (n == 0) != (size == 0) { return .None }

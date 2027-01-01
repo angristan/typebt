@@ -122,18 +122,38 @@ pub fn Engine.observations(e: Engine, now: u64, details: bool) -> Observations {
 pub fn Observations.take(mut o: Observations, j: Job) -> Activity {
     let a = o.live.take_or(j.generation, Activity {})
     a.held = o.held
-    a.io.request_age_ms = age_ms(o.now, j.activity_times.request)
-    a.io.upload_age_ms = age_ms(o.now, j.activity_times.upload)
-    a.io.read_age_ms = age_ms(o.now, j.activity_times.read)
+    a.io.request_age_ms = event_age(o.now, j.activity_times.request)
+    a.io.upload_age_ms = event_age(o.now, j.activity_times.upload)
+    a.io.read_age_ms = event_age(o.now, j.activity_times.read)
     a
+}
+
+priv fn duration_unit(ms: u64) -> u64 {
+    if ms < 60_000 { return 1000 }
+    if ms < 3_600_000 { return 60_000 }
+    if ms < 86_400_000 { return 3_600_000 }
+    86_400_000
 }
 
 priv fn duration(ms: u64) -> str {
     if ms < 1000 { return "under 1 s" }
-    if ms < 60_000 { return "${ms / 1000} s" }
-    if ms < 3_600_000 { return "${ms / 60_000} min" }
-    if ms < 86_400_000 { return "${ms / 3_600_000} h" }
-    "${ms / 86_400_000} d"
+    let unit = duration_unit(ms)
+    let label = match unit { 1000 => "s", 60_000 => "min", 3_600_000 => "h", _ => "d" }
+    "${ms / unit} $label"
+}
+
+// The event instants remain stable while their ages advance. Invalidate
+// the row whenever the human-readable request age in idle_reason changes.
+@derive(Copy, Eq)
+pub struct IdleTimes {
+    priv events: ActivityTimes
+    priv displayed_ms: u64
+}
+
+pub fn Job.idle_times(j: Job, a: Activity) -> IdleTimes {
+    let ms = a.io.request_age_ms ?? 0
+    let visible = ms >= 1000 && j.active() && !a.held && discovery_detail(j).is_empty()
+    IdleTimes { events: j.activity_times, displayed_ms: if visible { ms - ms % duration_unit(ms) } else { 0 } }
 }
 
 priv fn idle_reason(message: str, io: IoActivity) -> str {

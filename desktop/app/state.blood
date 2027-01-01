@@ -58,6 +58,8 @@ priv struct State {
     seed: bool = true
     start_paused: bool = false
     viewer: bool = false
+    daemon_read_only: bool = true
+    resync: bool = false
     online: bool = false
     connection: str = "Connecting…"
     notice: str = ""
@@ -159,7 +161,58 @@ priv fn step(mut s: State, forward: bool) {
     if !pick.is_empty() { choose(mut s, pick) }
 }
 
+priv fn poll_request(s: State) -> Request {
+    if !s.resync && s.data.cursor is .Set(cursor) { return Request { since: cursor.clone() } }
+    Request {}
+}
+
+// Only index the replacements. The displayed rows may have been sorted
+// while the worker was reading. Resolve every destination before swapping.
+priv fn merge_delta(mut current: Snapshot, mut snap: Snapshot) -> bool {
+    let .Set(count) = snap.transfer_count else { return false }
+    let .Set(elapsed) = snap.elapsed_ms else { return false }
+    if count != current.transfers.len() || snap.sequence <= current.sequence { return false }
+    let changes = Map.new<str, u64>()
+    for i in 0..snap.transfers.len() { changes.insert(snap.transfers[i].id.clone(), i) }
+    let slots: Vec<(u64, u64)> = []
+    let idle: Vec<u64> = []
+    for i in 0..current.transfers.len() {
+        let t = current.transfers[i]
+        if !changes.is_empty() && changes.lookup(t.id) is .Some(j) {
+            slots.push((i, j))
+        } else if elapsed != 0 && t.io is .Some(io) {
+            if event_limit(io) > MAX_AGE_MS - elapsed { return false }
+            idle.push(i)
+        }
+    }
+    if slots.len() != snap.transfers.len() { return false }
+    // Omitted rows keep their event instants across wall-clock changes.
+    // Replacement rows already have current ages.
+    for i in idle {
+        let assert .Some(io) = current.transfers[i].io.take()
+        if io.request_age_ms is .Some(ms) { io.request_age_ms = .Some(ms + elapsed) }
+        if io.upload_age_ms is .Some(ms) { io.upload_age_ms = .Some(ms + elapsed) }
+        if io.read_age_ms is .Some(ms) { io.read_age_ms = .Some(ms + elapsed) }
+        current.transfers[i].io = .Some(move io)
+    }
+    for (i, j) in slots { std.mem.swap(mut current.transfers[i], mut snap.transfers[j]) }
+    std.mem.swap(mut current.transfers, mut snap.transfers)
+    snap.base_cursor = .Unchanged
+    snap.elapsed_ms = .Unchanged
+    true
+}
+
 priv fn accept(mut s: State, move snap: Snapshot, now: u64) {
+    let changed = files_changed(s, snap)
+    let sort = snap.base_cursor.is_unchanged() || !snap.transfers.is_empty()
+    if snap.base_cursor is .Set(base) {
+        if base != poll_request(s).since || snap.read_only != s.daemon_read_only || !merge_delta(mut s.data, mut snap) {
+            read_failed(mut s, "Invalid daemon snapshot")
+            return
+        }
+    }
+    s.resync = false
+    s.daemon_read_only = snap.read_only
     let at = snap.observed_ms
     if at < s.data.observed_ms || snap.sequence < s.data.sequence { s.history.clear() }
     if at != s.data.observed_ms || s.last_change == 0 { s.last_change = now }
@@ -171,7 +224,7 @@ priv fn accept(mut s: State, move snap: Snapshot, now: u64) {
         if is_magnet(s) { s.metadata = "" }
         if s.panel is .AddForm || s.panel is .Confirm { s.panel = .Activity }
     }
-    if files_changed(s, snap) {
+    if changed {
         s.generation += 1
         s.revision += 1
         s.page_error = ""
@@ -181,7 +234,7 @@ priv fn accept(mut s: State, move snap: Snapshot, now: u64) {
         }
     }
     s.data = move snap
-    reorder(mut s)
+    if sort { reorder(mut s) }
     reconcile(mut s)
     // Small sessions can resume sending the first page inline. Detach any
     // old file request, but let the worker finish before sending another one.
@@ -202,6 +255,7 @@ priv fn accept(mut s: State, move snap: Snapshot, now: u64) {
         s.queued = .None
     }
     s.online = now - s.last_change < 5_000_000_000
+    if !s.online { s.resync = true }
     s.connection = if s.online { "" } else { "Snapshot unchanged. Retrying…" }
     let history: Vec<Point> = []
     for p in s.history {
@@ -289,7 +343,7 @@ priv fn validate_import(s: State, metadata: str) -> Option<InvalidField> {
 
 priv fn submit_import(mut s: State) -> Option<InvalidField> {
     if !writable(s) || !(s.panel is .AddForm) { return .None }
-    if s.start_paused && (s.seed || !s.data.paused_import) {
+    if s.start_paused && (s.seed || !supports_paused(s.data)) {
         s.notice = "Paused import is unavailable. Nothing was added."
         return .None
     }
@@ -417,7 +471,7 @@ priv fn set_priority(mut s: State, id: str, change: Priority) {
 
 priv fn can_dispatch(s: State, req: Request) -> bool {
     if req.path == "transfers" { return true }
-    if req.path == "transfers/paused" { return s.data.paused_import }
+    if req.path == "transfers/paused" { return supports_paused(s.data) }
     if !req.path.starts_with("transfers/${s.selected}/") { return false }
     req.revision.is_none() || req.revision == .Some(s.revision)
 }
@@ -481,7 +535,7 @@ priv fn update(mut s: State, move msg: Msg) {
             s.seed = seed
             if seed { s.web_seed = false; s.start_paused = false }
         }
-        .StartPaused => if s.panel is .AddForm && writable(s) && !s.seed && (s.data.paused_import || s.start_paused) {
+        .StartPaused => if s.panel is .AddForm && writable(s) && !s.seed && (supports_paused(s.data) || s.start_paused) {
             s.start_paused = !s.start_paused
             s.notice = ""
         }

@@ -70,7 +70,7 @@ function reconnect(message=''){
   readOnly=null;pausedImport=false;
   if(dialog.open)dialog.close();
   stopReading();
-  data=[];traces.clear();observed=null;sequence=null;selected=null;
+  data=[];positions.clear();aging.clear();cursor=null;resetHistory();observed=null;sequence=null;selected=null;
   online=false;pending=false;lastChange=0;
   filter='all';view=0;expanded=!narrow.matches;
   $('#q').value='';
@@ -93,12 +93,15 @@ async function poll(){
   const start=performance.now();
   let restoreFocus=false;
   try{
-    const result=await request('snapshot','GET',AbortSignal.any([controller.signal,AbortSignal.timeout(5000)]));
+    const since=cursor;
+    const path=since?`snapshot?since=${since}`:'snapshot';
+    const result=await request(path,'GET',AbortSignal.any([controller.signal,AbortSignal.timeout(5000)]));
     if(reading!==controller)return;
     const before=observed;
-    accept(result);
+    accept(result,since);
     if(before!==observed)lastChange=performance.now();
     online=performance.now()-lastChange<5000;
+    if(!online)cursor=null;
     connection(online?'':`Snapshot unchanged since ${stamp()}. Retrying…`,result);
     const current=data.find(t=>t.id===selected);
     if(expanded&&selected&&(!current||!onFilter(current,filter))){
@@ -108,6 +111,7 @@ async function poll(){
     }
   }catch(error){
     if(reading!==controller||expired(error))return;
+    cursor=null;
     online=false;
     const message=error instanceof ApiError?error.message:'Cannot read daemon snapshot.';
     connection(`${message} ${observed===null?'':`Last observation: ${stamp()}. `}Retrying…`);
@@ -160,6 +164,7 @@ async function mutate(action,t,body,cancel){
     announce(t?`${result[action]} · ${t.title}`:result[action]);
   }catch(error){
     if(owner!==session||expired(error))return;
+    cursor=null;
     const conflict=action==='priority'&&error.status===409;
     // A temporary loss of editability can return 409 without a version bump.
     // Replace the page identity to reject late replies, keeping rows for focus

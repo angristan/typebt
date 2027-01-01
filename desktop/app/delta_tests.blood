@@ -1,0 +1,221 @@
+namespace ribbon
+
+priv fn full_body(body: str, count: u64) -> str {
+    let version = if body.contains(r#""priority_version":"1123456789abcdef""#) { "1123456789abcdef" }
+        else { "0123456789abcdef" }
+    body.replace(r#""action_version":null,"#, "").replace(r#""paused_import":true,"#, "")
+        .replace(r#""name":"#, "\"action_version\":\"$version\",\"name\":")
+        .replace(r#""sequence":7"#, "\"sequence\":7,\"paused_import\":true,\"cursor\":\"aaaaaaaaaaaaaaaa\",\"transfer_count\":$count")
+}
+
+priv fn delta_body(body: str, count: u64) -> str {
+    full_body(body, count).replace(r#""sequence":7"#, r#""sequence":11,"elapsed_ms":1655,"base_cursor":"aaaaaaaaaaaaaaaa""#)
+        .replace(r#""cursor":"aaaaaaaaaaaaaaaa""#, r#""cursor":"bbbbbbbbbbbbbbbb""#)
+        .replace(r#""observed_ms":12345"#, r#""observed_ms":14000"#)
+}
+
+priv fn deliver(mut s: State, body: str, now: u64) {
+    let reply = interpret("200", body, "fixture", poll_request(s))
+    receive(mut s, move reply, now)
+}
+
+priv fn idle_body() -> str {
+    delta_body(r#"{"sequence":7,"observed_ms":12345,"read_only":false,"interface":"lo","interface_status":"held","paused_import":true,"transfers":[]}"#, 1)
+}
+
+test "polling requests a delta over GET, keeps history on empty updates and falls back after failure" {
+    let requests = std.sync.Channel.new<Request>(1)
+    defer requests.release()
+    let sink = requests.sink()
+    defer sink.release()
+    let replies = std.sync.Channel.new<Reply>(1)
+    defer replies.release()
+    let s = State { viewer: true }
+    let _ = pump(mut s, sink, replies, 1)
+    let assert .Ok(first) = requests.try_recv()
+    assert (wire("typebt", "fixture", first).to_str() ?? "").starts_with("GET /v1/snapshot HTTP/1.1")
+    assert replies.try_send(interpret("200", full_body(example(), 1), "fixture", first)).is_ok()
+    let _ = pump(mut s, sink, replies, 2_000_000_000)
+    let assert .Ok(next) = requests.try_recv()
+    let text = wire("typebt", "fixture", next).to_str() ?? ""
+    assert text.starts_with("GET /v1/snapshot?since=aaaaaaaaaaaaaaaa HTTP/1.1") && !text.contains("Content-Length")
+    assert replies.try_send(interpret("200", idle_body(), "fixture", next)).is_ok()
+    let _ = pump(mut s, sink, replies, 4_000_000_000)
+    assert s.online && s.data.read_only && !writable(s) && s.data.sequence == 11
+    assert s.data.interface_status is .Set("held") && supports_paused(s.data)
+    assert s.history.len() == 2 && s.history[1].at == 14000 && s.history[1].down == 2345
+    assert requests.try_recv() is .Ok(req) && req.since == "bbbbbbbbbbbbbbbb"
+    assert replies.try_send(.Failed("Disconnected")).is_ok()
+    let _ = pump(mut s, sink, replies, 6_000_000_000)
+    assert !s.online && s.data.sequence == 11
+    assert requests.try_recv() is .Ok(retry) && retry.since.is_empty()
+}
+
+priv fn two_rows() -> str {
+    let row = std.json.encode(fixture().data.transfers[0])
+    let other = row.replace("01234567", "98765432").replace("Sample.iso", "A.iso")
+    "{\"sequence\":7,\"observed_ms\":12345,\"read_only\":false,\"transfers\":[$row,$other]}"
+}
+
+test "replacement IDs follow the current sort and a hidden selection falls back in display order" {
+    let s = State {}
+    deliver(mut s, full_body(two_rows(), 2), 10)
+    let id = s.selected.clone()
+    update(mut s, .Sort("name"))
+    update(mut s, .Filter("downloading"))
+    assert s.data.transfers[1].id == id
+    let body = delta_body(example().replace("Sample.iso", "0.iso"), 2)
+    deliver(mut s, body, 11)
+    assert s.online && s.selected == id && s.data.transfers[0].name == "0.iso"
+    assert s.data.transfers[1].name == "A.iso" && s.data.transfers[1].files[0].path == "sample"
+    deliver(mut s, body.replace("bbbbbbbbbbbbbbbb", "cccccccccccccccc").replace("aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb")
+        .replace(r#""sequence":11"#, r#""sequence":12"#).replace("downloading", "paused"), 12)
+    assert s.online && s.selected == s.data.transfers[1].id && s.history.len() == 1
+}
+
+test "empty deltas preserve pending edits and stale versions cancel them" {
+    for edit in [true, false] {
+        let s = State {}
+        deliver(mut s, full_body(subset_snapshot(), 1), 10)
+        update(mut s, .Open(.Files))
+        let generation = s.generation
+        let change = Priority { index: 1, priority: "high", version: "0123456789abcdef" }
+        if edit { update(mut s, .Priority(s.selected.clone(), generation, change.clone())) }
+        else { update(mut s, .Change(s.selected.clone(), "resume")) }
+        deliver(mut s, idle_body(), 11)
+        assert s.online && s.queued.is_some() && s.generation == generation
+        let updated = subset_snapshot().replace(r#""priority_version":"0123456789abcdef""#, r#""priority_version":"1123456789abcdef""#)
+        let body = delta_body(updated, 1).replace("bbbbbbbbbbbbbbbb", "cccccccccccccccc")
+            .replace(r#""base_cursor":"aaaaaaaaaaaaaaaa""#, r#""base_cursor":"bbbbbbbbbbbbbbbb""#).replace(r#""sequence":11"#, r#""sequence":12"#)
+        deliver(mut s, body, 12)
+        assert s.online && s.queued.is_none() && s.generation != generation && s.panel is .Files
+        update(mut s, .Priority(s.selected.clone(), generation, move change))
+        assert s.queued.is_none()
+    }
+}
+
+test "restart replaces membership and access; old daemons keep plain polling" {
+    let s = State {}
+    deliver(mut s, full_body(two_rows(), 2), 10)
+    update(mut s, .Change(s.selected.clone(), "pause"))
+    let restart = full_body(example(), 1).replace("aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb")
+        .replace(r#""sequence":7"#, r#""sequence":1"#).replace(r#""read_only":false"#, r#""read_only":true"#)
+    deliver(mut s, restart, 11)
+    assert s.online && !writable(s) && s.queued.is_none() && s.data.sequence == 1
+    assert s.data.transfers.len() == 1 && poll_request(s).since == "bbbbbbbbbbbbbbbb"
+    for now in 12..15 {
+        deliver(mut s, example(), now)
+        assert writable(s) && poll_request(s).since.is_empty()
+    }
+}
+
+test "malformed and incompatible updates retain every good row offline and force a full read" {
+    let full = full_body(two_rows(), 2)
+    let all = delta_body(two_rows().replace("Sample.iso", "Changed"), 2)
+    let empty = idle_body().replace(r#""transfer_count":1"#, r#""transfer_count":2"#)
+    assert interpret("200", all, "fixture", Request {}) is .Failed
+    assert interpret("206", full, "fixture", Request {}) is .Failed
+    assert decode(full.replace(r#""action_version":"0123456789abcdef","#, "")).is_none()
+    for bad in [
+        all.replace(r#""action_version":"0123456789abcdef","#, ""),
+        all.replace(r#""action_version":"0123456789abcdef""#, r#""action_version":null"#),
+        empty.replace(r#""elapsed_ms":1655,"#, ""),
+        empty.replace(r#""elapsed_ms":1655"#, r#""elapsed_ms":null"#),
+        empty.replace(r#""elapsed_ms":1655"#, r#""elapsed_ms":18446744073710"#),
+        empty.replace(r#""paused_import":true,"#, ""),
+        empty.replace(r#""paused_import":true"#, r#""paused_import":null"#),
+        empty.replace(r#""interface":"lo","#, ""),
+        empty.replace(r#""interface":"lo","interface_status":"held""#, r#""interface":"","interface_status":"""#),
+        empty.replace(r#""interface":"lo","interface_status":"held""#, r#""interface":null"#),
+        empty.replace(r#""interface_status":"held""#, r#""interface_status":"unknown""#),
+        all.replace("98765432", "ffffffff"), all.replace("98765432", "01234567"),
+        all.replace("downloading", "invalid"), idle_body(), full.clone(),
+        empty.replace("aaaaaaaaaaaaaaaa", "1111111111111111"),
+        empty.replace("bbbbbbbbbbbbbbbb", "aaaaaaaaaaaaaaaa"),
+        empty.replace("bbbbbbbbbbbbbbbb", "BBBBBBBBBBBBBBBB"),
+        empty.replace("bbbbbbbbbbbbbbbb", "abc"),
+        empty.replace(r#""sequence":11"#, r#""sequence":7"#),
+        empty.replace("false", "true"),
+        empty.replace(r#""transfer_count":2"#, r#""transfer_count":10001"#),
+        empty.replace(r#""transfer_count":2,"#, ""),
+        full.replace(r#""transfer_count":2"#, r#""transfer_count":1"#),
+        full.replace(r#""cursor":"aaaaaaaaaaaaaaaa""#, r#""cursor":null"#),
+        full.replace(r#""sequence":7"#, r#""base_cursor":null,"sequence":7"#),
+        example().replace(r#""sequence":7"#, r#""transfer_count":1,"sequence":7"#)
+    ] {
+        let s = State {}
+        deliver(mut s, full, 10)
+        update(mut s, .Change(s.selected.clone(), "pause"))
+        assert s.queued.is_some()
+        deliver(mut s, bad, 20)
+        assert !s.online && !writable(s) && s.queued.is_none() && poll_request(s).since.is_empty()
+        assert s.data.sequence == 7 && s.history.len() == 1 && s.data.transfers[0].name == "Sample.iso"
+        deliver(mut s, all, 21)
+        assert !s.online
+        deliver(mut s, full, 22)
+        assert writable(s) && poll_request(s).since == "aaaaaaaaaaaaaaaa"
+    }
+}
+
+test "elapsed time advances only omitted I/O ages and never commits invalid updates" {
+    let io = r#""io":{"pending_bytes":0,"buffered_bytes":0,"pending_proofs":0,"reads":0,"unread_bytes":0,"writes":0,"uncommitted_bytes":0,"request_age_ms":1200,"read_age_ms":0},"read_bytes":"#
+    let row = example().replace(r#""read_bytes":"#, io)
+    let s = State {}
+    deliver(mut s, full_body(row, 1), 10)
+    deliver(mut s, idle_body().replace("14000", "5000"), 11)
+    assert s.online && s.data.observed_ms == 5000 && s.data.elapsed_ms.is_unchanged()
+    let assert .Some(after) = s.data.transfers[0].io
+    assert after.request_age_ms == .Some(2855) && after.upload_age_ms.is_none() && after.read_age_ms == .Some(1655)
+    let next = delta_body(row, 1).replace("bbbbbbbbbbbbbbbb", "cccccccccccccccc")
+        .replace("aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb").replace(r#""sequence":11"#, r#""sequence":12"#)
+    deliver(mut s, next, 12)
+    assert s.online && s.data.transfers[0].io is .Some(fresh) && fresh.request_age_ms == .Some(1200)
+    let bad = idle_body().replace("aaaaaaaaaaaaaaaa", "cccccccccccccccc").replace("1655", "18446744073709")
+        .replace(r#""sequence":11"#, r#""sequence":13"#)
+    deliver(mut s, bad, 13)
+    assert !s.online && s.data.transfers[0].io is .Some(last) && last.request_age_ms == .Some(1200)
+}
+
+test "a late age overflow leaves earlier idle rows and replacements untouched" {
+    let io = r#""io":{"pending_bytes":0,"buffered_bytes":0,"pending_proofs":0,"reads":0,"unread_bytes":0,"writes":0,"uncommitted_bytes":0,"upload_age_ms":5},"read_bytes":"#
+    let first = example().replace(r#""read_bytes":"#, io)
+    let assert .Some(snap) = decode(first)
+    let row = std.json.encode(snap.transfers[0])
+    let second = row.replace("01234567", "11234567")
+    let third = row.replace("01234567", "21234567").replace(r#""upload_age_ms":5"#, r#""upload_age_ms":18446744073708"#)
+    let full = "{\"sequence\":7,\"observed_ms\":12345,\"read_only\":false,\"transfers\":[$row,$second,$third]}"
+    let s = State {}
+    deliver(mut s, full_body(full, 3), 10)
+    assert s.online && s.data.transfers.len() == 3
+    deliver(mut s, delta_body(first.replace("Sample.iso", "Changed.iso"), 3), 11)
+    assert !s.online && poll_request(s).since.is_empty() && s.data.sequence == 7
+    assert s.data.transfers[0].name == "Sample.iso"
+    assert s.data.transfers[1].io is .Some(unchanged) && unchanged.upload_age_ms == .Some(5)
+    assert s.data.transfers[2].io is .Some(last) && last.upload_age_ms == .Some(18446744073708)
+}
+
+test "all rows may change while a deferred file page is outstanding" {
+    let assert .Some(snap) = decode(editable_snapshot())
+    let page = FilePage { offset: 128, file_count: 129, files: [snap.transfers[0].files[2].clone()],
+        priority_version: .Some("0123456789abcdef") }
+    snap.transfers[0].file_count = 129
+    snap.transfers[0].files.clear()
+    snap.transfers[0].files_deferred = true
+    let row = std.json.encode(snap.transfers[0])
+    let other = row.replace("0123456789abcdef01234567", "1123456789abcdef01234567").replace("Sample.iso", "A.iso")
+    let body = "{\"sequence\":7,\"observed_ms\":12345,\"read_only\":false,\"transfers\":[$row,$other]}"
+    let s = State {}
+    deliver(mut s, full_body(body, 2), 10)
+    update(mut s, .Sort("name"))
+    update(mut s, .Open(.Files))
+    update(mut s, .Page(128))
+    let pending = requested_page(s)
+    let changed = body.replace(r#""priority_version":"0123456789abcdef""#, r#""priority_version":"1123456789abcdef""#)
+        .replace("A.iso", "B.iso")
+    deliver(mut s, delta_body(changed, 2), 11)
+    assert s.online && s.data.transfers[0].name == "B.iso" && s.data.transfers[1].id == s.selected
+    assert s.offset == 128 && s.generation != pending.generation
+    s.fetching = .Some(move pending)
+    receive(mut s, .Files(move page), 12)
+    assert need_page(s) && s.page.is_none() && s.page_error.is_empty()
+}

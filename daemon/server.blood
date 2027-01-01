@@ -36,7 +36,7 @@ priv linear struct Server {
     metrics: bool
     next: u64 = 2
     queued: u64 = 0
-    sequence: u64 = 0
+    history: SnapshotHistory = SnapshotHistory {}
     clients: Vec<Client>
     magnets: Vec<PendingMagnet>
 }
@@ -109,12 +109,20 @@ priv fn route(mut s: Server, mut lib: Library, mut e: session.Engine,
             return Reply { kind: "text/html; charset=utf-8", body: s.web.clone() }
         }
         if path == "/metrics" && s.metrics {
-            return Reply { kind: "text/plain; version=0.0.4; charset=utf-8", body: e.metrics(std.sys.Clock.now()) }
+            let report = e.metrics(std.sys.Clock.now())
+            snapshot_metrics(mut report, s.history)
+            return Reply { kind: "text/plain; version=0.0.4; charset=utf-8", body: move report }
         }
-        if path == "/v1/snapshot" {
-            s.sequence += 1
+        let prefix = "/v1/snapshot?since="
+        if path == "/v1/snapshot" || path.starts_with(prefix) {
+            let since = ""
+            if path.starts_with(prefix) {
+                since = path[prefix.len()..].clone()
+                if !control.hex(since, 16) { return problem(400, "Invalid snapshot cursor.") }
+            }
+            let cursor = new_version() catch { std.sys.IoError {} => return problem(503, "Cannot issue a snapshot cursor.") }
             let observed = std.num.max(0, std.sys.Clock.wall().ns / 1_000_000).to_u64()
-            return snapshot(e, request.access, s.sequence, observed, std.sys.Clock.now())
+            return snapshot(mut s.history, e, request.access, since, move cursor, observed, std.sys.Clock.now())
         }
     }
     let parts = path.split("/")

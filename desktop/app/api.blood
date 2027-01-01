@@ -23,6 +23,7 @@ priv struct Request {
     revision: Option<u64> = .None
     page: bool = false
     path: str = "snapshot"
+    since: str = ""
     body: str = ""
 }
 
@@ -67,8 +68,9 @@ priv fn credential(path: str) -> str needs { std.os.Libc, std.sys.Fs } fails { s
 
 priv fn wire(host: str, token: str, req: Request) -> std.bytes.Bytes {
     let method = if req.page || req.path == "snapshot" { "GET" } else { "POST" }
+    let query = if req.path == "snapshot" && !req.since.is_empty() { "?since=${req.since}" } else { "" }
     let out = std.bytes.Bytes.new()
-    out.push_str("$method /v1/${req.path} HTTP/1.1\r\nHost: $host\r\nConnection: close\r\nAuthorization: Bearer $token\r\n")
+    out.push_str("$method /v1/${req.path}$query HTTP/1.1\r\nHost: $host\r\nConnection: close\r\nAuthorization: Bearer $token\r\n")
     if method == "POST" {
         if !req.body.is_empty() { out.push_str("Content-Type: application/json\r\n") }
         out.push_str("Content-Length: ${req.body.len()}\r\n")
@@ -87,7 +89,11 @@ priv fn interpret(status: str, body: str, token: str, req: Request) -> Reply {
     }
     if status.starts_with("2") {
         if req.path == "snapshot" {
-            if decode(body) is .Some(data) { return .Data(move data) }
+            if status == "200" && move decode(body) is .Some(data) {
+                if data.base_cursor is .Set(base) && base != req.since { return .Failed("Invalid snapshot base") }
+                if data.cursor is .Set(cursor) && cursor == req.since { return .Failed("Repeated snapshot cursor") }
+                return .Data(move data)
+            }
             return .Failed("Invalid daemon snapshot")
         }
         let ok = try { std.json.Cursor.new(body).field("ok")?.as_bool()? } catch { std.json.Bad {} => false }

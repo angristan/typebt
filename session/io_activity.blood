@@ -2,7 +2,7 @@ namespace session
 
 // Monotonic observations live only for this process. A missing event
 // differs from an event observed during the current millisecond.
-@derive(Copy)
+@derive(Copy, Eq)
 priv struct ActivityTimes {
     request: Option<u64> = .None
     upload: Option<u64> = .None
@@ -26,8 +26,20 @@ pub struct IoActivity {
 }
 
 pub fn IoActivity.observed(a: IoActivity) -> bool {
-    a.request_age_ms.is_some() || a.upload_age_ms.is_some() || a.read_age_ms.is_some() ||
-        a.reads != 0 || a.writes != 0 || a.pending_proofs != 0 || a.pending_bytes != 0
+    a.request_age_ms.is_some() || a.upload_age_ms.is_some() || a.read_age_ms.is_some() || a.busy()
+}
+
+pub fn IoActivity.busy(a: IoActivity) -> bool {
+    a.reads != 0 || a.writes != 0 || a.pending_proofs != 0 || a.pending_bytes != 0
+}
+
+// Use the same millisecond ticks for event ages and for time between
+// observations. A client advancing an old age by successive deltas then
+// gets exactly the age in a full snapshot, without accumulating rounding.
+priv fn event_age(now: u64, event: Option<u64>) -> Option<u64> {
+    let .Some(at) = event else { return .None }
+    if at > now { return .None }
+    .Some(now / 1_000_000 - at / 1_000_000)
 }
 
 priv fn age_ms(now: u64, event: Option<u64>) -> Option<u64> {

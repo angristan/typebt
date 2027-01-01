@@ -17,7 +17,7 @@ priv fn editable() -> State {
 test "priority versions and file eligibility must agree, including deferred snapshots" {
     let body = editable_snapshot()
     let assert .Some(snap) = decode(body)
-    assert snap.paused_import && snap.transfers[0].files[2].priority == .Some("normal")
+    assert supports_paused(snap) && snap.transfers[0].files[2].priority == .Some("normal")
     for value in ["", "0123456789abcde", "0123456789abcdeF", "0123456789abcdeg", "0123456789abcdef0"] {
         assert decode(body.replace(r#""0123456789abcdef""#, "\"$value\"")).is_none()
     }
@@ -27,7 +27,7 @@ test "priority versions and file eligibility must agree, including deferred snap
     assert decode(body.replace(r#""padding":true"#, r#""priority":"low","padding":true"#)).is_none()
     assert decode(body.replace(r#""length":0"#, r#""length":0,"priority":"low""#)).is_none()
     let legacy = fixture()
-    assert !legacy.data.paused_import && legacy.data.transfers[0].priority_version.is_none()
+    assert !supports_paused(legacy.data) && legacy.data.transfers[0].priority_version.is_none()
 }
 
 test "paused file and magnet imports keep the same body and never fall back to an active download" {
@@ -47,12 +47,12 @@ test "paused file and magnet imports keep the same body and never fall back to a
     let snap = s.data.clone()
     accept(mut s, snap.clone(), 11)
     assert s.queued.is_some()
-    snap.paused_import = false
+    snap.paused_import = .Set(false)
     accept(mut s, snap.clone(), 12)
     assert s.queued.is_none() && s.start_paused
     update(mut s, .Submit)
     assert s.queued.is_none() && s.notice.contains("unavailable")
-    snap.paused_import = true
+    snap.paused_import = .Set(true)
     accept(mut s, move snap, 13)
     update(mut s, .Metadata("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"))
     update(mut s, .Connect("127.0.0.1:42"))

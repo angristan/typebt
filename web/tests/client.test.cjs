@@ -51,7 +51,8 @@ test('TypeBT local lab',async t=>{
       const api={items:Array.from({length:n},(_,i)=>fixture(i)),writes:[],seq:0,time:Date.now(),step:1000};
       await page.route('**/*',async route=>{
         const req=route.request(),url=new URL(req.url());
-        if(url.origin!==origin||(url.search&&!(api.page&&/^\?offset=\d+$/.test(url.search)&&url.pathname.endsWith('/files')))||req.url().includes(token)||req.postData()?.includes(token)){
+        const incremental=api.snapshot&&url.pathname==='/v1/snapshot'&&/^\?since=[a-f0-9]{16}$/.test(url.search);
+        if(url.origin!==origin||(url.search&&!incremental&&!(api.page&&/^\?offset=\d+$/.test(url.search)&&url.pathname.endsWith('/files')))||req.url().includes(token)||req.postData()?.includes(token)){
           issues.push('unexpected destination or exposed token');return route.abort();
         }
         if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:html});
@@ -62,9 +63,11 @@ test('TypeBT local lab',async t=>{
           return route.fulfill({status:401,json:{ok:false,error:'Denied'}});
         }
         if(req.method()==='GET'&&url.pathname==='/v1/snapshot'){
+          api.since=url.searchParams.get('since');
           if(api.offline)return route.abort();
           api.time+=api.step;
-          return route.fulfill({json:{...api.swarm,paused_import:api.paused,read_only:readOnly,sequence:++api.seq,observed_ms:api.time,transfers:api.items}});
+          return route.fulfill({json:{...api.swarm,paused_import:api.paused,read_only:readOnly,sequence:++api.seq,observed_ms:api.time,
+            elapsed_ms:api.snapshot?.base_cursor?api.step:undefined,transfers:api.items,...api.snapshot}});
         }
         if(req.method()==='GET'&&api.page&&url.pathname.endsWith('/files'))
           return api.page(route,Number(url.searchParams.get('offset')));
@@ -87,6 +90,165 @@ test('TypeBT local lab',async t=>{
       assert.equal(await page.evaluate(()=>document.documentElement.outerHTML.includes(sessionStorage.getItem('typebt.token')||'unused-token')),false);
     });
   }
+  const a='0'.repeat(16),b='1'.repeat(16),c='2'.repeat(16);
+  // Drive the real fetch/validation/render path without waiting a second per case.
+  async function tick(p,api,since,fields){
+    api.snapshot=fields;
+    await p.evaluate(async()=>{stopReading();await poll();stopReading()});
+    assert.equal(api.since,since);
+  }
+  await example('incremental snapshots keep order, history, sort and filter across replacements',async(p,$,api)=>{
+    const [first,second]=api.items;
+    first.action_version=a;
+    second.action_version=b;
+    const full={cursor:a,transfer_count:2,paused_import:true};
+    await tick(p,api,null,full);
+    api.step=4000;
+    api.seq+=5;
+    await tick(p,api,a,{...full,base_cursor:a,cursor:b,transfers:[],interface:'lo',interface_status:'held'});
+    assert.match(await $('#swarm').innerText(),/closed/);
+    await $('[data-sort=title]').click();
+    api.step=1000;
+    await tick(p,api,b,{...full,base_cursor:b,cursor:c,paused_import:false,
+      transfers:[{...second,name:'A',up_rate:512},{...first,name:'Z'}]});
+    assert.deepEqual(await $('#rows button span').allTextContents(),['A','Z']);
+    assert.deepEqual(await p.evaluate(()=>data.map(t=>t.title)),['Z','A']);
+    assert.equal(await $('#swarm').innerText(),'');
+    await $(`#rows [data-row="${second.id}"] button`).click();
+    assert.equal(await $('[data-read=up]').innerText(),'512 B/s');
+    await $('#scrub').fill('58');
+    assert.equal(await $('[data-read=up]').innerText(),'12.1 KiB/s');
+    await $('#scrub').fill('57');
+    assert.equal(await $('[data-read=up]').innerText(),'—');
+    await $('[data-filter=get]').click();
+    await tick(p,api,c,{...full,base_cursor:c,cursor:a,transfers:[{...second,state:'paused'}]});
+    assert.equal(await $('#matches').innerText(),'0');
+    // A restart or role change can send a full replacement, including a lower sequence.
+    await tick(p,api,a,{...full,sequence:1,cursor:b,transfer_count:1,transfers:[first],read_only:true});
+    assert.ok(await $('#viewer').isVisible());
+    assert.ok(await $('#add').isDisabled());
+    await tick(p,api,b,{});
+    await tick(p,api,null,{});
+    assert.ok(await $('#add').isEnabled());
+    await tick(p,api,null,full);
+    api.snapshot={};
+    await p.evaluate(hash=>location.hash=hash,'token='+viewer);
+    await $('#viewer').waitFor();
+    assert.equal(api.since,null);
+  },{n:2});
+  await example('invalid incremental responses leave the last observation intact and force full reads',async(p,$,api)=>{
+    for(const row of api.items)row.action_version=b;
+    const full={cursor:a,transfer_count:2,paused_import:true};
+    const changed={...api.items[0],name:'Not committed',up_rate:9};
+    const delta={...full,base_cursor:a,cursor:b,transfers:[changed]};
+    for(const bad of [
+      {base_cursor:c},{base_cursor:null},{cursor:a},{cursor:'A'.repeat(16)},{cursor:undefined},
+      {transfer_count:undefined},{transfer_count:1},{transfer_count:10001},{sequence:0},
+      {read_only:true},{paused_import:undefined},{interface_status:'bound'},{observed_ms:-1},
+      {elapsed_ms:undefined},{elapsed_ms:null},{elapsed_ms:-1},{elapsed_ms:2**53},
+      {transfers:[changed,{...fixture(4),action_version:a}]},{transfers:[changed,changed]},
+      {transfers:[changed,{...api.items[1],action_version:undefined}]},
+      {base_cursor:undefined,transfers:[changed,{...api.items[1],action_version:undefined}]},
+      {base_cursor:undefined,transfers:[changed,{...api.items[1],id:'abcdef'}]},
+      {transfers:[changed,{...api.items[1],files:[]}]},{transfers:null},
+      {transfers:[{...changed,files_deferred:'false'}]},
+      {base_cursor:undefined,transfer_count:2},{base_cursor:undefined,cursor:undefined}
+    ]){
+      await tick(p,api,null,full);
+      const before=await p.evaluate(()=>[sequence,observed,timeline.length]);
+      await tick(p,api,a,{...delta,...bad});
+      assert.ok(await $('#connection').isVisible(),JSON.stringify(bad));
+      assert.ok(await $('#act').isDisabled());
+      assert.equal(await $('#name').textContent(),api.items[0].name);
+      assert.deepEqual(await p.evaluate(()=>[sequence,observed,timeline.length]),before);
+    }
+    await tick(p,api,null,delta);
+    assert.ok(await $('#add').isDisabled());
+    await tick(p,api,null,full);
+    api.offline=true;
+    await tick(p,api,a,delta);
+    api.offline=false;
+    await tick(p,api,null,full);
+    assert.ok(await $('#add').isEnabled());
+  },{n:2});
+  await example('idle I/O ages use monotonic elapsed time and replacement rows already have current ages',async(p,$,api)=>{
+    const io={pending_bytes:0,buffered_bytes:0,pending_proofs:0,reads:0,unread_bytes:0,writes:0,uncommitted_bytes:0,
+      request_age_ms:1200,upload_age_ms:13,read_age_ms:0};
+    const row={...fixture(2),io,action_version:c};
+    const full={cursor:a,transfer_count:1,paused_import:true,transfers:[row]};
+    await tick(p,api,null,full);
+    await $('#rows button').click();
+    await tick(p,api,a,{...full,base_cursor:a,cursor:b,transfers:[],elapsed_ms:2222,observed_ms:10});
+    assert.deepEqual(await p.evaluate(()=>data[0].io),{...io,request_age_ms:3422,upload_age_ms:2235,read_age_ms:2222});
+    assert.match(await $('.io-observation').innerText(),/upload 2 s ago/);
+    await tick(p,api,b,{...full,base_cursor:b,cursor:c,elapsed_ms:500});
+    assert.deepEqual(await p.evaluate(()=>data[0].io),io);
+    await tick(p,api,c,{...full,base_cursor:c,transfers:[],elapsed_ms:18446744073709});
+    assert.ok(await $('#act').isDisabled());
+    assert.deepEqual(await p.evaluate(()=>data[0].io),io);
+    await tick(p,api,null,{...full,transfers:[{...row,io:undefined}]});
+    assert.equal(await p.evaluate(()=>aging.size),0);
+  },{n:1});
+  await example('an invalid omitted age leaves every row and replacement untouched',async(p,$,api)=>{
+    const io={pending_bytes:0,buffered_bytes:0,pending_proofs:0,reads:0,unread_bytes:0,writes:0,uncommitted_bytes:0,upload_age_ms:5};
+    for(const row of api.items)Object.assign(row,{io:{...io},action_version:c});
+    api.items[2].io.upload_age_ms=18446744073708;
+    const full={cursor:a,transfer_count:3,paused_import:true};
+    await tick(p,api,null,full);
+    const before=await p.evaluate(()=>[sequence,observed,data]);
+    await tick(p,api,a,{...full,cursor:b,base_cursor:a,transfers:[{...api.items[0],name:'Changed'}]});
+    assert.deepEqual(await p.evaluate(()=>[sequence,observed,data]),before);
+    assert.equal(await p.evaluate(()=>cursor),null);
+    assert.ok(await $('#add').isDisabled());
+    await tick(p,api,null,full);
+    assert.ok(await $('#add').isEnabled());
+  },{n:3});
+  await example('empty deltas keep acknowledged priorities locked until publication',async(p,$,api)=>{
+    const row=selectable();
+    row.action_version=row.priority_version;
+    const full={cursor:a,transfer_count:1,paused_import:true,transfers:[row]};
+    await tick(p,api,null,full);
+    await $('#rows button').click();
+    await $('#tab3').click();
+    api.snapshot={...full,base_cursor:a,cursor:b,transfers:[]};
+    await $('[data-priority="0"]').selectOption('high');
+    await p.waitForFunction(()=>cursor==='1'.repeat(16)&&online);
+    await p.evaluate(()=>stopReading());
+    assert.equal(api.since,a);
+    assert.ok(await $('#act').isDisabled());
+    assert.equal(await $('[data-priority="0"]').getAttribute('aria-disabled'),'true');
+    row.priority_version=row.action_version=c;
+    row.files[0].priority='high';
+    await tick(p,api,b,{...full,base_cursor:b,cursor:c});
+    assert.ok(await $('#act').isEnabled());
+    assert.equal(await $('[data-priority="0"]').inputValue(),'high');
+    assert.equal(api.writes.length,1);
+    api.error='Write rejected';
+    api.snapshot=full;
+    await $('#act').click();
+    await $('#notice').filter({hasText:api.error}).waitFor();
+    await $('#act:enabled').waitFor();
+    await p.evaluate(()=>stopReading());
+    assert.equal(api.since,null);
+    await tick(p,api,a,{...full,base_cursor:a,cursor:b,transfers:[]});
+    assert.equal(api.writes.length,2);
+  },{n:1});
+  await example('10k quiet rows share the minute of observation times',async(p)=>{
+    const result=await p.evaluate(row=>{
+      stopReading();
+      const transfers=Array.from({length:10000},(_,i)=>({...row,id:(i+1).toString(16).padStart(40,'0'),action_version:'0'.repeat(16)}));
+      const full={read_only:false,paused_import:true,transfer_count:transfers.length};
+      const key=i=>i.toString(16).padStart(16,'0');
+      accept({...full,sequence:0,observed_ms:0,cursor:key(0),transfers},null);
+      const last=data.at(-1);
+      for(let i=1;i<=70;i++)accept({...full,sequence:i,observed_ms:i*1000,
+        base_cursor:key(i-1),cursor:key(i),elapsed_ms:1000,transfers:[]},key(i-1));
+      const points=samples(last.id);
+      return [data.at(-1)===last,timeline.length,points.filter(Boolean).length,points[0].at,points[59].at,
+        [...traces.values()].reduce((n,s)=>n+s.length,0)];
+    },fixture(2));
+    assert.deepEqual(result,[true,60,60,11000,70000,10000]);
+  },{n:0});
   await example('manual authorization, rejection, empty session, add, disconnect',async(p,$,api)=>{
     assert.equal(api.seq,0);
     api.reject=true;

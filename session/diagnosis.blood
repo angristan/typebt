@@ -66,14 +66,22 @@ priv fn finding(heading: str, reason: str, inspect: str) -> Diagnosis {
     Diagnosis { heading: heading.clone(), reason: reason.clone(), inspect: inspect.clone() }
 }
 
+// An explicit discovery condition takes precedence over the time since
+// the last request. The snapshot history uses the same decision.
+priv fn discovery_detail(j: Job) -> str {
+    if j.tracker_failure > 0 && !j.authorized {
+        return "Tracker unavailable. Peer demand is unknown."
+    }
+    if j.dht.phase == .Looking { return "Looking for peers through the DHT." }
+    if j.dht.phase == .Unavailable { return "Cannot bind the DHT port. Waiting to retry." }
+    if j.target.is_some() { return "Waiting for the configured peer to connect." }
+    ""
+}
+
 priv fn discovery_reason(j: Job, a: Activity) -> Diagnosis {
     let title = if j.meta.private_torrent { "Private tracker discovery" } else { "Peer discovery" }
-    if j.tracker_failure > 0 && !j.authorized {
-        return finding(title, "Tracker unavailable. Peer demand is unknown.", "sources")
-    }
-    if j.dht.phase == .Looking { return finding(title, "Looking for peers through the DHT.", "sources") }
-    if j.dht.phase == .Unavailable { return finding(title, "Cannot bind the DHT port. Waiting to retry.", "sources") }
-    if j.target.is_some() { return finding(title, "Waiting for the configured peer to connect.", "sources") }
+    let detail = discovery_detail(j)
+    if !detail.is_empty() { return finding(title, detail, "sources") }
     finding(title, idle_reason("No connected peers. Demand is unknown.", a.io), "sources")
 }
 

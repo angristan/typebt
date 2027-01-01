@@ -93,20 +93,36 @@ priv fn row(mut out: std.bytes.Bytes, j: session.Job, a: session.Activity, port:
     out.push_byte('}')
 }
 
-priv fn snapshot(e: session.Engine, access: Access, sequence: u64, observed_ms: u64, now: u64) -> Reply {
-    let body = std.bytes.Bytes.with_capacity(128 + 768 * e.jobs.len())
+priv fn snapshot(mut history: SnapshotHistory, e: session.Engine, access: Access, since: str,
+    move cursor: str, observed_ms: u64, now: u64) -> Reply {
+    let tick_ms = now / 1_000_000
+    let (base, elapsed) = begin_snapshot(mut history, e, access, since, tick_ms)
+    if cursor == since || known_cursor(history, cursor) { return problem(503, "Cannot issue a snapshot cursor.") }
+    let body = std.bytes.Bytes.with_capacity(if base == 0 { 256 + 1024 * e.jobs.len() } else { 512 })
     let batch = e.observations(now, true)
-    body.push_str("{\"sequence\":$sequence,\"observed_ms\":$observed_ms,\"read_only\":${access == .Viewer},\"paused_import\":true,")
+    body.push_str("{\"sequence\":${history.sequence},\"observed_ms\":$observed_ms,\"read_only\":${access == .Viewer},\"paused_import\":true,")
+    body.push_str("\"cursor\":\"$cursor\",\"transfer_count\":${e.jobs.len()},")
+    if base != 0 { body.push_str("\"base_cursor\":\"$since\",\"elapsed_ms\":$elapsed,") }
     if e.interface_required() {
         let status = if e.network_held() { "held" } else { "bound" }
         body.push_str("\"interface\":\"lo\",\"interface_status\":\"$status\",")
     }
     body.push_str("\"transfers\":[")
+    let rows: u64 = 0
     for i in 0..e.jobs.len() {
-        if i != 0 { body.push_byte(',') }
-        row(mut body, e.jobs[i], batch.take(e.jobs[i]), e.bind.port(), e.jobs.len() <= 64)
-        if body.len() >= RESPONSE_LIMIT { return problem(503, "Snapshot size limit exceeded.") }
+        let a = batch.take(e.jobs[i])
+        if !include_row(mut history, i, e.jobs[i], a, base) { continue }
+        if rows != 0 { body.push_byte(',') }
+        rows += 1
+        row(mut body, e.jobs[i], a, e.bind.port(), e.jobs.len() <= 64)
+        if body.len() + 2 > RESPONSE_LIMIT {
+            history.recent.clear()
+            return problem(503, "Snapshot size limit exceeded.")
+        }
     }
     body.push_str("]}")
+    if base == 0 { count_snapshot(mut history.full, rows, body.len()) }
+    else { count_snapshot(mut history.delta, rows, body.len()) }
+    remember_cursor(mut history, access, move cursor, tick_ms)
     Reply { body: move body }
 }

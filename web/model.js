@@ -92,10 +92,13 @@ function validFiles(files,t){
   const unseen=t.file_count-files.length;
   return skipped<=total&&total-skipped<=unseen&&(!total||included>0||total-skipped<unseen);
 }
+const eventAges=['request_age_ms','upload_age_ms','read_age_ms'];
+// The daemon measures monotonic time in unsigned 64-bit nanoseconds.
+const maxAge=18446744073709;
 function validIO(io){
   return io&&integers(io,['pending_bytes','buffered_bytes','pending_proofs','reads','unread_bytes','writes','uncommitted_bytes'])&&
     io.buffered_bytes<=io.pending_bytes&&
-    ['request_age_ms','upload_age_ms','read_age_ms','oldest_read_ms','oldest_write_ms'].every(k=>io[k]==null||integers(io,[k]));
+    [...eventAges,'oldest_read_ms','oldest_write_ms'].every(k=>io[k]==null||(integers(io,[k])&&io[k]<=maxAge));
 }
 function transfer(t){
   if(!/^[a-f0-9]+$/i.test(t.id)||typeof t.id!=='string'||!states.has(t.state)||
@@ -127,6 +130,7 @@ function transfer(t){
       typeof p.interested==='boolean'&&typeof p.unchoked==='boolean'&&integers(p,['pending','up_rate','down_rate','uploaded','downloaded']))||
     (t.priority_version!==undefined&&(typeof t.priority_version!=='string'||!/^[a-f0-9]{16}$/.test(t.priority_version)||
       t.file_count<2||['seeding','sharing','error'].includes(t.state)))||
+    (t.files_deferred!==undefined&&typeof t.files_deferred!=='boolean')||
     !validFiles(t.files,t)||t.files.length!==(t.files_deferred===true?0:Math.min(t.file_count,128)))
     throw Error('Invalid transfer');
   return {...t,title:t.name,up:t.up_rate,down:t.down_rate,paused:t.state==='paused',
@@ -135,46 +139,106 @@ function transfer(t){
     ratio:t.downloaded?t.uploaded/t.downloaded:null};
 }
 
-// Keep only chart fields. Each time bin takes its newest actual observation.
-// Missing seconds never contribute to totals, scales or readouts.
-const traces=new Map();
+// All rows share observation times. Store only changes per transfer, including
+// its first observation so newly added rows never inherit earlier coverage.
+const timeline=[],traces=new Map();
 // A successful edit can precede publication of the new priority version.
 const stalePriorities=new Map();
-let readOnly=null,pausedImport=false;
-function accept(snapshot){
-  if(typeof snapshot.read_only!=='boolean')throw Error('Missing access mode');
+let readOnly=null,pausedImport=false,cursor=null,positions=new Map();
+const aging=new Set();
+function trackAges(t){
+  if(t.io&&eventAges.some(k=>t.io[k]!=null))aging.add(t);
+}
+function resetHistory(){
+  timeline.length=0;
+  traces.clear();
+}
+function recordHistory(){
+  while(timeline.length&&observed-timeline[0].at>=60000)timeline.shift();
+  if(timeline.at(-1)?.at===observed)timeline.pop();
+  let up=0,down=0;
+  for(const t of data){
+    up+=t.up;
+    down+=t.down;
+    let series=traces.get(t.id);
+    if(!series){
+      series=[];
+      traces.set(t.id,series);
+    }
+    // Keep the value in effect at the oldest remaining observation.
+    while(series.length>1&&series[1].at<=(timeline[0]?.at??observed))series.shift();
+    const last=series.at(-1);
+    if(last&&last.peers===t.peers&&last.want===t.interested&&last.down===t.down&&last.up===t.up)continue;
+    if(last?.at===observed)series.pop();
+    series.push({at:observed,peers:t.peers,want:t.interested,down:t.down,up:t.up});
+  }
+  timeline.push({at:observed,up,down});
+}
+function samples(id){
+  const slots=Array(60).fill(null);
+  const series=id===null?timeline:traces.get(id);
+  if(!series)return slots;
+  let index=-1;
+  for(const tick of timeline){
+    while(index+1<series.length&&series[index+1].at<=tick.at)index++;
+    const age=Math.round((observed-tick.at)/1000);
+    if(index>=0&&age<60)slots[59-age]=id===null?tick:{...series[index],at:tick.at};
+  }
+  return slots;
+}
+function accept(snapshot,since){
+  const {base_cursor:base,cursor:next,transfer_count:total,transfers,elapsed_ms:elapsed}=snapshot;
+  const delta=base!==undefined;
+  if(typeof snapshot.read_only!=='boolean'||(snapshot.paused_import!==undefined&&typeof snapshot.paused_import!=='boolean'))
+    throw Error('Invalid capabilities');
+  if((snapshot.interface!==undefined||snapshot.interface_status!==undefined)&&
+    (typeof snapshot.interface!=='string'||!snapshot.interface.trim()||!['bound','held'].includes(snapshot.interface_status)))
+    throw Error('Invalid interface');
   if(!integers(snapshot,['sequence','observed_ms'])||snapshot.observed_ms>8640000000000000)
     throw Error('Invalid timestamp');
-  const next=snapshot.transfers.map(transfer);
-  const ids=new Set(next.map(t=>t.id));
-  if(ids.size!==next.length)throw Error('Duplicate hash');
-  if(snapshot.sequence<sequence||snapshot.observed_ms<observed)traces.clear();
-  for(const id of stalePriorities.keys())if(!ids.has(id))stalePriorities.delete(id);
-  for(const t of next)if(stalePriorities.has(t.id)&&stalePriorities.get(t.id)!==t.priority_version)
-    stalePriorities.delete(t.id);
+  if(!Array.isArray(transfers)||transfers.length>10000)throw Error('Invalid transfers');
+  if(delta||next!==undefined||total!==undefined){
+    if(typeof next!=='string'||!/^[a-f0-9]{16}$/.test(next)||next===since||typeof snapshot.paused_import!=='boolean'||
+      total!==(delta?data.length:transfers.length))throw Error('Invalid snapshot metadata');
+  }
+  if(delta&&(!since||base!==since||since!==cursor||
+    snapshot.sequence<=sequence||snapshot.read_only!==readOnly))throw Error('Invalid snapshot base');
+  if(delta?(!integers(snapshot,['elapsed_ms'])||elapsed>maxAge):elapsed!==undefined)
+    throw Error('Invalid snapshot interval');
+
+  // Stage all replacements before touching rows, edit guards or history.
+  const rows=transfers.map(transfer);
+  const indices=new Map();
+  for(const t of rows){
+    if(next!==undefined&&!t.action_version)throw Error('Missing action version');
+    if(next!==undefined&&!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(t.id))throw Error('Invalid transfer ID');
+    if(indices.has(t.id)||(delta&&!positions.has(t.id)))throw Error('Invalid transfer identity');
+    indices.set(t.id,indices.size);
+  }
+  if(delta){
+    // Omitted rows keep their event instants. Advance their ages by the
+    // daemon's monotonic interval, even if the wall clock moved backwards.
+    for(const t of aging)if(!indices.has(t.id))
+      for(const k of eventAges)if(t.io[k]>maxAge-elapsed)throw Error('Invalid event age');
+    for(const t of rows)aging.delete(data[positions.get(t.id)]);
+    for(const t of aging)for(const k of eventAges)if(t.io[k]!=null)t.io[k]+=elapsed;
+    for(const t of rows)data[positions.get(t.id)]=t;
+  }else{
+    data=rows;
+    positions=indices;
+    aging.clear();
+    for(const id of traces.keys())if(!positions.has(id))traces.delete(id);
+  }
+  for(const t of rows)trackAges(t);
+  for(const [id,version] of stalePriorities)
+    if(data[positions.get(id)]?.priority_version!==version)stalePriorities.delete(id);
+  if(snapshot.sequence<sequence||snapshot.observed_ms<observed)resetHistory();
   readOnly=snapshot.read_only;
   pausedImport=snapshot.paused_import===true;
   sequence=snapshot.sequence;
   observed=snapshot.observed_ms;
-  data=next;
-  for(const id of traces.keys())if(id&&!ids.has(id))traces.delete(id);
-  function record(id,point){
-    const series=traces.get(id)??[];
-    while(series.length && observed-series[0].at>=60000)series.shift();
-    if(series.at(-1)?.at===observed)series.pop();
-    series.push({at:observed,...point});
-    traces.set(id,series);
-  }
-  for(const t of data)record(t.id,{peers:t.peers,want:t.interested,down:t.down,up:t.up});
-  record(null,{up:sum(data,t=>t.up),down:sum(data,t=>t.down)});
-}
-function samples(id){
-  const slots=Array(60).fill(null);
-  for(const p of traces.get(id)??[]){
-    const age=Math.round((observed-p.at)/1000);
-    if(age<60)slots[59-age]=p;
-  }
-  return slots;
+  cursor=next??null;
+  recordHistory();
 }
 function explain(t){
   const files=title=>[title,'Review files',3];

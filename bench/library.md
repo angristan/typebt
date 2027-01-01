@@ -19,6 +19,14 @@ dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
 # Paused many-file stress test
 dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
   build/typebtd --counts 0 --many 1187 1189 --idle 5
+
+# Two independent readers, 24 observations per reader after warm-up
+dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
+  build/typebtd --counts 1000 10000 --idle 2 --refresh 24
+
+# Give each seed a real upload history before the second measurement
+dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
+  build/typebtd --counts 10000 --idle 2 --refresh 24 --after-upload 65
 ```
 
 ## Full image profile
@@ -117,3 +125,23 @@ body size and triggers independent first and last ID file-page checks.
   body receipt. Python then checks every ID in order, state, geometry,
   verified counts, file count and zero traffic. Optional CLI timing includes
   process startup and stdout capture after the follow-up window.
+- `--refresh N` adds up to 64 paired reads after the two idle windows.
+  One reader always requests the full list; the other follows its own
+  cursor. The order alternates. The harness checks every full response
+  and applies updates by ID. With discovery off it also requires exact
+  equality across observations and zero replacement rows. `refresh` reports
+  individual samples and medians for elapsed seconds to body receipt, body
+  bytes, returned rows and daemon CPU nanoseconds. CPU includes any other
+  daemon work between scheduler samples. These back-to-back requests omit
+  Python decoding time and client rendering; they measure refresh cost,
+  not sustained idle CPU with an open window.
+- `--after-upload SECONDS` adds a second set of pairs after the quiet
+  run. Use `--refresh` and the default 32 KiB seeds with discovery off.
+  An isolated TCP peer connects to every seed in turn, requests its first
+  piece and checks all 16 KiB against the generator. `uploads` includes
+  connection setup. `cooldown` measures the 3–180 seconds after the last
+  peer disconnects. The payload pool can retain data throughout this
+  window. `post_refresh` checks all three event ages against full reads
+  and requires a replacement whenever the displayed reason changes.
+  During the first minute that reason can change every second. A 65 s
+  wait measures older events; longer runs can cross minute boundaries.

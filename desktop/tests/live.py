@@ -106,6 +106,19 @@ class Lab:
         check(snap["read_only"] is viewer, "incorrect session access")
         return snap["transfers"]
 
+    def snapshots_built(self):
+        conn = Local(self.state)
+        try:
+            headers = {"Authorization": "Bearer " + (self.state / "viewer-token").read_text().strip()}
+            conn.request("GET", "/metrics", headers=headers)
+            response = conn.getresponse()
+            check(response.status == 200, "snapshot metrics unavailable")
+            counters = dict(line.split() for line in response.read().decode().splitlines()
+                            if line.startswith("typebt_snapshots_total{"))
+            return tuple(int(counters[f'typebt_snapshots_total{{kind="{k}"}}']) for k in ("full", "delta"))
+        finally:
+            conn.close()
+
     def wait(self, predicate):
         end = time.monotonic() + 10
         while time.monotonic() < end:
@@ -118,7 +131,7 @@ class Lab:
 
 @contextmanager
 def daemon(binary, lab, *, utp=False, pinned=False):
-    command = [binary, "--state", lab.state, "--allow-root", lab.data, "--trust-stat"]
+    command = [binary, "--state", lab.state, "--allow-root", lab.data, "--trust-stat", "--metrics"]
     if utp:
         command.append("--utp")
     if pinned:
@@ -551,8 +564,12 @@ def exercise(client, lab, port, directory, peer_binary):
               "incomplete live upload timing")
         check(io["pending_bytes"] == rows[0]["peer_list"][0]["pending_bytes"],
               "peer upload queue differs from transfer")
-        for name in ("activity", "dark", "files"):
+        for name in ("activity", "dark"):
+            full, delta = lab.snapshots_built()
             render(client, lab, directory, name)
+            after_full, after_delta = lab.snapshots_built()
+            check(after_full == full + 1 and after_delta >= delta + 2, "native client did not follow its cursor")
+        render(client, lab, directory, "files")
     lab.wait(lambda rows: not rows[0]["peer_list"])
     render(client, lab, directory, "viewer")
     render(client, lab, directory, "add")

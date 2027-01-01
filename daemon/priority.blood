@@ -1,9 +1,8 @@
 namespace typebtd
 
-// Scope the revision to this admission and file policy. Even a paused
-// seed can be replaced by an unstarted download under the same info hash.
+// Generate independent, opaque revisions for transfer actions and snapshots.
 priv fn new_version() -> str needs { std.sys.Random } fails { std.sys.IoError } {
-    let bytes = std.sys.Random.bytes(8) catch { _ => fail std.sys.io(.Invalid, "priority revision") }
+    let bytes = std.sys.Random.bytes(8) catch { _ => fail std.sys.io(.Invalid, "control revision") }
     std.enc.hex_str(bytes)
 }
 
