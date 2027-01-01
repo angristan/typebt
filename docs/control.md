@@ -541,6 +541,7 @@ generation on the daemon; the client may disconnect before delivery.
 | Are peers requesting data? | `typebt_peers`, `typebt_interested_peers`, `typebt_requests_total`, `typebt_upload_pending`, `typebt_proofs_pending` |
 | Have we sent our download requests? | `typebt_download_pending` includes `typebt_download_queued`. Subtract the latter to count requests fully accepted by the local transport. |
 | How much payload is waiting for transport capacity? | `typebt_upload_pending_bytes` includes `typebt_upload_buffered_bytes`. `typebt_utp_buffered_bytes` counts data already accepted by µTP, including framing. |
+| Did the kernel reject a µTP packet as too large? | `typebt_utp_size_errors_total` counts `EMSGSIZE` in the stream send loop. `typebt_utp_size_reductions_total` counts retries scheduled with smaller, previously unsent DATA. Neither measures silent drops or path MTU. |
 | Are reads keeping up? | `typebt_storage_reads_pending`, `typebt_storage_unread_bytes`, `typebt_storage_oldest_read_seconds`, `typebt_seed_read_bytes_total`, `typebt_cache_hits_total`, `typebt_cache_misses_total` |
 | How much verification work did restarts save? | `typebt_reused_bytes_total`, `typebt_read_bytes_total` |
 | How much payload memory is in use? | `typebt_pool_bytes`, `typebt_pool_limit_bytes`, `typebt_download_reserved_bytes`, `typebt_download_slots` |

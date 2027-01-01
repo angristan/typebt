@@ -296,6 +296,8 @@ pub fn Engine.metrics(e: Engine, now: u64) -> std.bytes.Bytes {
     metric(mut out, "utp_sent_total", "counter", "Datagrams sent on the µTP peer socket.", e.datagrams.sent)
     metric(mut out, "utp_ignored_total", "counter", "Ignored or unrouteable datagrams and socket receive errors.", e.datagrams.ignored)
     metric(mut out, "utp_retransmissions_total", "counter", "Datagrams reissued by the µTP transport.", retries)
+    metric(mut out, "utp_size_errors_total", "counter", "Scheduled µTP sends rejected locally with EMSGSIZE.", e.datagrams.size_errors)
+    metric(mut out, "utp_size_reductions_total", "counter", "Fresh µTP DATA payload reductions after a local size error.", e.datagrams.reductions)
     metric(mut out, "utp_timeouts_total", "counter", "µTP transport timeouts.", e.datagrams.timed_out)
     metric(mut out, "interested_peers", "gauge", "Peers interested in our pieces.", interested)
     metric(mut out, "upload_pending", "gauge", "Unfinished upload requests.", pending)

@@ -24,6 +24,8 @@ priv struct DatagramState {
     sent: u64 = 0
     ignored: u64 = 0
     retries: u64 = 0
+    size_errors: u64 = 0
+    reductions: u64 = 0
     timed_out: u64 = 0
 }
 
@@ -149,35 +151,61 @@ priv fn restamp(mut packet: std.bytes.Bytes, us: u64) {
     std.bytes.store_u32_be_slice(mut field, 0, (us % 4294967296).to_u32())
 }
 
-// An enqueued byte belongs to the stream. Retransmitting it must never
-// increase application-level upload counters again. On socket backpressure
-// retain one committed datagram per peer and wait for writable readiness.
+// Only a successful atomic send commits new DATA. Failed offers remain
+// queued, outside the ACK range, and never count as a second upload.
 priv fn send_datagrams(fd: std.os.Fd, mut p: Peer, mut state: DatagramState,
     mut budget: u64, us: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = p.addr
+    drive_datagrams(mut p, mut state, mut budget, us) { bytes =>
+        try std.sys.Net.send_to(fd, addr, bytes)
+    }?
+}
+
+priv fn drive_datagrams(mut p: Peer, mut state: DatagramState, mut budget: u64, us: u64,
+    send: ([u8]) -> Result<u64, std.sys.IoError>) fails { std.sys.IoError } {
     for _ in 0..32 {
         if budget == 0 { return }
         let delayed = !p.pending_udp.is_empty()
+        let fresh: u64 = 0
         if delayed {
             restamp(mut p.pending_udp, us)
         } else {
-            let next = with_utp(mut p.stream) { mut transport => transport.poll(us) }
-            let .Some(.Some(packet)) = move next else { return }
+            let next = with_utp(mut p.stream) { mut transport =>
+                let packet = transport.offer(us)
+                let size = if packet is .Some(data) && transport.fresh_data(data) { data.payload.len() } else { 0 }
+                (move packet, size)
+            }
+            let .Some((.Some(packet), size)) = move next else { return }
+            fresh = size
             p.pending_udp = packet.encode()
             if p.pending_udp.is_empty() { fail protocol_error() }
         }
+        let seq = std.bytes.load_u16_be(p.pending_udp, 16)
         budget -= 1
-        let n = std.sys.Net.send_to(fd, p.addr, p.pending_udp) catch {
-            std.sys.IoError { kind: .WouldBlock, .. } => {
-                state.blocked = true
-                return
+        match move send(p.pending_udp) {
+            .Err(err) => {
+                if fresh > 0 { p.pending_udp.clear() }
+                if err.kind is .WouldBlock {
+                    state.blocked = true
+                    return
+                }
+                if err.kind is .Other { code } && code == std.os.EMSGSIZE {
+                    state.size_errors += 1
+                    if fresh == 0 { fail err }
+                    let reduced = with_utp(mut p.stream) { mut transport => transport.reject_size(seq, fresh) }
+                    if reduced ?? false {
+                        state.reductions += 1
+                        continue
+                    }
+                }
+                fail err
             }
-            err => fail err
+            .Ok(n) => if n != p.pending_udp.len() { fail protocol_error() }
         }
-        if n != p.pending_udp.len() { fail protocol_error() }
-        if delayed && p.pending_udp.view_of()[0] != 33 {
-            // poll() records a transmission when it commits a packet. Start
-            // that packet's retransmit clock at the successful send instead.
-            let seq = std.bytes.load_u16_be(p.pending_udp, 16)
+        if fresh > 0 {
+            let committed = with_utp(mut p.stream) { mut transport => transport.commit_data(seq, fresh, us) }
+            if !(committed ?? false) { fail protocol_error() }
+        } else if delayed && p.pending_udp.view_of()[0] != 33 {
             let _ = with_utp(mut p.stream) { mut transport => transport.sent_at(seq, us) }
         }
         p.pending_udp.clear()
@@ -276,21 +304,28 @@ priv fn service_datagrams(mut e: Engine, now: u64, max_wait: u64) -> u64
     let old_blocked = e.datagrams.blocked
     let ready = !old_blocked || e.datagrams.writable
     e.datagrams.writable = false
-    e.datagrams.blocked = false
+    // A blocked fresh offer has no committed pending packet.
+    e.datagrams.blocked = !ready
     let budget = UDP_BATCH
     let remove: Vec<u64> = []
     let count = e.peers.len()
     let start = e.datagrams.cursor
     for offset in 0..count {
         let i = (start + offset) % count
-        if !(e.peers[i].stream is .Utp) { continue }
+        let .Utp { connection } = e.peers[i].stream else { continue }
+        // A RESET can arrive while a committed retransmission is waiting
+        // for writable readiness. Drop the whole stream before resending.
+        if connection.view().phase() == .Reset {
+            remove.push(i)
+            continue
+        }
         let result = try service_stream(mut e.peers[i], mut e.jobs, e.by_id, mut e.pool, now)
         if result.is_err() {
             e.dropped += 1
             remove.push(i)
             continue
         }
-        if ready && !e.datagrams.blocked && budget > 0 && e.udp is .Some(fd) {
+        if !e.datagrams.blocked && budget > 0 && e.udp is .Some(fd) {
             e.datagrams.cursor = i + 1
             if (try send_datagrams(fd, mut e.peers[i], mut e.datagrams, mut budget, us)).is_err() {
                 e.dropped += 1
@@ -298,8 +333,8 @@ priv fn service_datagrams(mut e: Engine, now: u64, max_wait: u64) -> u64
                 continue
             }
         }
-        let .Utp { connection } = e.peers[i].stream else { continue }
-        let c = connection.view()
+        let .Utp { connection: current } = e.peers[i].stream else { continue }
+        let c = current.view()
         if !e.peers[i].pending_udp.is_empty() {
             e.datagrams.blocked = true
             continue

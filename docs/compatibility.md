@@ -126,8 +126,26 @@ assert the lifecycle events TypeBT sends.
   one TypeBT upload. A second run drops a DATA packet at the transition.
   qBittorrent receives and rechecks the 524,325-byte file in both cases.
   TypeBT's datagrams already fit the lower limit. This tests loss recovery
-  while the cap changes. Recovery after an oversized send or an actual VPN
-  path change remains unverified.
+  while the cap changes.
+- **Local size errors:** if the kernel rejects new DATA with `EMSGSIZE`,
+  the sender halves the offered payload, down to 150 bytes. Only an
+  accepted datagram consumes a new DATA sequence. A blocked offer uses
+  current window credit and selective ACKs when the socket becomes writable.
+  A [loopback test](../session/datagrams_tests.blood) forces Linux to
+  return `EMSGSIZE` above a simulated 626-byte UDP ceiling, then checks
+  the complete PIECE frame and upload count. [Scheduler tests](../daemon/utp_scheduler_tests.blood)
+  cover two streams sharing a blocked socket and a RESET before a retry.
+  The [qBittorrent test](../tests/reference_utp_size.py) builds a disposable
+  CLI with a [test network layer](../tests/utp_size.blood). After 128 DATA
+  sends, it enforces the same ceiling by asking Linux to send an impossible
+  IPv4 datagram in place of each oversized attempt. A relay checks that
+  smaller packets carry the rejected bytes on the same connection. It drops
+  the first replacement in a second run and checks the retransmission.
+  qBittorrent receives and rechecks all 524,325 bytes in both runs.
+  The ceiling stays reduced for that connection. A rejected retransmission
+  or persist probe ends the stream: a sequence that may have reached the peer
+  must retain its original bytes. Silent drops, delayed path feedback and
+  actual VPN path changes still need separate testing.
 - **Interfaces:** the web app runs against the daemon in Chromium.
   The native Blood client has [Linux headless checks](../desktop/README.md).
   Interactive desktop behavior, macOS integration, packaging and remote

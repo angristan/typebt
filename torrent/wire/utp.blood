@@ -474,6 +474,10 @@ priv fn Utp.available(c: Utp) -> u64 {
     window - std.num.min(window, c.in_flight())
 }
 
+priv fn Utp.data_size(c: Utp) -> u64 {
+    std.num.min(c.outgoing.len(), std.num.min(c.mss, c.available()))
+}
+
 priv fn Utp.can_send(c: Utp) -> bool {
     if c.phase == .Connecting { return c.flight.is_empty() }
     if c.phase != .Open || c.flight.len() >= UTP_SPAN { return false }
@@ -517,16 +521,14 @@ pub fn Utp.packet_too_big(mut c: Utp, seq: u16, mtu: u64) -> bool {
     false
 }
 
-priv fn Utp.transmit(mut c: Utp, kind: UtpKind, now: u64, move data: Vec<u8>) -> UtpPacket {
+priv fn Utp.record(mut c: Utp, kind: UtpKind, now: u64, move data: Vec<u8>) {
     let seq = c.next
-    let p = c.packet(kind, seq, now, data.clone())
     c.next = plus_seq(seq, 1)
     c.flight.push(UtpSent {
         segment: UtpSegment { seq: seq, kind: kind, data: move data },
         sent: now, retries: 0, acked: false, fast: false
     })
     c.reply = false
-    p
 }
 
 // No outstanding sequence and no credit: repeat one already delivered
@@ -550,9 +552,10 @@ priv fn Utp.persist(mut c: Utp, now: u64) -> Option<UtpPacket> {
     .Some(c.packet(.Data, plus_seq(c.next, 65535), now, c.last_data.clone()))
 }
 
-/// Returns a packet committed for immediate transmission. Dropping it
-/// simulates loss. Feed back local PMTU errors with packet_too_big.
-pub fn Utp.poll(mut c: Utp, now: u64) -> Option<UtpPacket> {
+/// New DATA stays in the queue until the socket accepts it. Everything
+/// else (including retries and persist probes) has poll's commit semantics.
+/// Resolve the offer synchronously before any other connection operation.
+pub fn Utp.offer(mut c: Utp, now: u64) -> Option<UtpPacket> {
     if c.active() {
         if c.deadline is .Some(end) && now >= end {
             c.phase = .TimedOut
@@ -591,14 +594,21 @@ pub fn Utp.poll(mut c: Utp, now: u64) -> Option<UtpPacket> {
             return .Some(c.packet(seg.kind, seg.seq, now, seg.data.clone()))
         }
         if c.can_send() {
-            if c.phase == .Connecting { return .Some(c.transmit(.Syn, now, [])) }
+            if c.phase == .Connecting {
+                let syn = c.packet(.Syn, c.next, now, [])
+                c.record(.Syn, now, [])
+                return .Some(move syn)
+            }
             if c.outgoing.len() > 0 {
-                let size = std.num.min(c.mss, c.available())
-                let data = c.outgoing.consume(size)
-                return .Some(c.transmit(.Data, now, move data))
+                let size = c.data_size()
+                let start = c.outgoing.head
+                let data = c.outgoing.bytes.view_range(start, start + size).to_vec()
+                return .Some(c.packet(.Data, c.next, now, move data))
             }
             c.fin_sent = true
-            return .Some(c.transmit(.Fin, now, []))
+            let fin = c.packet(.Fin, c.next, now, [])
+            c.record(.Fin, now, [])
+            return .Some(move fin)
         }
         if c.phase == .Open && c.outgoing.len() > 0 && c.flight.is_empty() && c.peer_window == 0 {
             if c.persist(now) is .Some(packet) { return .Some(packet) }
@@ -607,4 +617,37 @@ pub fn Utp.poll(mut c: Utp, now: u64) -> Option<UtpPacket> {
     if !c.reply { return .None }
     c.reply = false
     .Some(c.packet(.State, c.next, now, []))
+}
+
+/// Flight spans at most 32 sequences. Even at wrap, neither a retransmit
+/// nor a persist duplicate (next - 1) can be the next fresh DATA.
+pub fn Utp.fresh_data(c: Utp, p: UtpPacket) -> bool {
+    p.kind == .Data && p.seq == c.next
+}
+
+/// Call only on full socket success. A blocked offer needs no rollback:
+/// poll again on readiness with the current receive window and SACK.
+pub fn Utp.commit_data(mut c: Utp, seq: u16, size: u64, now: u64) -> bool {
+    if seq != c.next || c.phase != .Open || c.flight.len() >= UTP_SPAN ||
+        size == 0 || size != c.data_size() { return false }
+    let data = c.outgoing.consume(size)
+    c.record(.Data, now, move data)
+    true
+}
+
+/// Only for synchronous EMSGSIZE on fresh DATA. A shared socket cannot
+/// identify the path behind a queued error. Halve this connection’s offer
+/// without inferring an MTU. At most three reductions from 1200 to 150.
+pub fn Utp.reject_size(mut c: Utp, seq: u16, size: u64) -> bool {
+    if seq != c.next || c.phase != .Open || size <= 150 || size != c.data_size() { return false }
+    c.mss = std.num.max(150, size / 2)
+    true
+}
+
+/// Returns a packet committed for immediate transmission. Dropping it
+/// simulates loss. A later PTB cannot change the committed payload.
+pub fn Utp.poll(mut c: Utp, now: u64) -> Option<UtpPacket> {
+    let .Some(p) = c.offer(now) else { return .None }
+    if c.fresh_data(p) && !c.commit_data(p.seq, p.payload.len(), now) { return .None }
+    .Some(move p)
 }

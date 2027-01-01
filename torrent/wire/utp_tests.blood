@@ -514,6 +514,7 @@ test "utp lost all reopening updates and first probe, duplicate DATA recovers ex
     assert due == 3106001
     let probe = emitted(mut a, due)?
     assert probe.kind == .Data && probe.seq == last && std.bytes.eq(probe.payload, tail)
+    assert !a.fresh_data(probe) && !a.reject_size(probe.seq, probe.payload.len())
     assert a.in_flight() == 0 && a.buffered() == 5
     assert b.input(probe.encode(), due + 1)
     assert b.receive_window() == 2 && b.readable() == UTP_BUFFER - 2
@@ -634,4 +635,33 @@ test "utp a zero reply to repeated DATA keeps the backoff and emits no extra ACK
         now = due
     }
     assert a.poll(60007001).is_none() && a.phase() == .TimedOut
+}
+
+test "utp shrinking a new offer leaves a lost earlier sequence immutable through SACK" {
+    let a = Utp.connect(8)
+    let b = open_pair(mut a, 11)?
+    let payload = Vec.filled<u8>(2400, 0)
+    for i in 0..payload.len() { payload[i] = (i % 251).to_u8() }
+    assert a.enqueue(payload) == payload.len()
+    let first = emitted(mut a, 4000)?
+    assert !a.reject_size(first.seq, first.payload.len())
+    let .Some(offer) = a.offer(4001) else { fail UtpError.Header }
+    assert a.fresh_data(offer) && offer.payload.len() == 1200
+    assert a.reject_size(offer.seq, offer.payload.len())
+    assert !a.commit_data(offer.seq, offer.payload.len(), 4001)
+    assert a.buffered() == 2400 && a.in_flight() == 1200
+    for i in 0..2 {
+        let p = emitted(mut a, 4002 + i)?
+        assert p.payload.len() == 600 && p.seq == offer.seq + i.to_u16()
+        assert b.input(p.encode(), 5000 + i)
+    }
+    let sack = emitted(mut b, 6000)?
+    assert sack.sack == 3 && a.input(sack.encode(), 7000)
+    assert a.buffered() == 2400 && a.in_flight() == 1200
+    let retry = emitted(mut a, 504000)?
+    assert !a.fresh_data(retry) && retry.seq == first.seq && retry.payload == first.payload
+    assert b.input(retry.encode(), 504001)
+    assert b.read(2400) == payload
+    assert a.input(emitted(mut b, 504002)?.encode(), 504003)
+    assert a.buffered() == 0 && a.retransmissions() == 1
 }

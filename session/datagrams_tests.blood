@@ -16,3 +16,232 @@ test "a blocked datagram gets the actual wire timestamp without changing other f
         assert std.bytes.eq(pending, packet.encode())
     }
 }
+
+priv fn udp_peer() -> Peer fails { wire.UtpError } {
+    let syn = wire.UtpPacket {
+        kind: .Syn, id: 8, timestamp: 1, difference: 0, window: 65536,
+        seq: 1, ack: 0, sack: 0, payload: []
+    }
+    let sender = wire.Utp.accept(syn.encode(), 65535, 2)?
+    assert sender.poll(3).is_some()
+    let hello = wire.UtpPacket {
+        kind: .Data, id: 9, timestamp: 4, difference: 0, window: 65536,
+        seq: 2, ack: 65534, sack: 0, payload: [1]
+    }
+    assert sender.input(hello.encode(), 5)
+    Peer {
+        stream: .Utp(Box.new(move sender)), addr: std.sys.SocketAddr.localhost(9),
+        token: 1, direction: .Inbound, phase: .Ready, job: .Some(0),
+        data: ChannelState { rates: Rates { sampled: 1 } }, opened: 1, last_rx: 1, last_tx: 1
+    }
+}
+
+priv fn udp_input(mut p: Peer, packet: wire.UtpPacket, now: u64) {
+    let accepted = with_utp(mut p.stream) { mut c => c.input(packet.encode(), now) }
+    assert accepted ?? false
+}
+
+test "udp local size rejection after backpressure preserves exact PIECE bytes across wrap" {
+    provide { std.sys.Host } {
+        let p = udp_peer()?
+        defer close_peer(move p)
+        let job = Job {
+            id: "local", generation: 1, cost: 0, root: "/", mode: .Download, state: .Downloading,
+            meta: torrent.inspect("d4:infod6:lengthi2300e4:name1:x12:piece lengthi4096e6:pieces20:xxxxxxxxxxxxxxxxxxxxee")?,
+            peer_id: [0; 20], rates: Rates { sampled: 1 }, bitfield: [128]
+        }
+        let payload = Vec.filled<u8>(2300, 0)
+        for i in 0..payload.len() { payload[i] = (i % 251).to_u8() }
+        let block = wire.Block { index: 0, begin: 0, length: 2300 }
+        let expected = wire.encode(.Piece(block))
+        expected.push_bytes(payload)
+        assert send_block(mut p.stream, mut p.data, mut job, block, payload)? == expected.len()
+        let state = DatagramState {}
+        let budget: u64 = 10
+        drive_datagrams(mut p, mut state, mut budget, 6) { bytes =>
+            assert bytes.len() == 1220
+            .Err(std.sys.io(.WouldBlock, "busy"))
+        }?
+        assert state.blocked && state.sent == 0 && budget == 9 && p.pending_udp.is_empty()
+        // ACK of the unsent offer is out of range. A real gap in the
+        // reverse direction adds six SACK bytes to the next offer.
+        let ack = wire.UtpPacket {
+            kind: .State, id: 9, timestamp: 7, difference: 0, window: 0,
+            seq: 3, ack: 65535, sack: 0, payload: []
+        }
+        udp_input(mut p, ack, 7)
+        let gap = wire.UtpPacket {
+            kind: .Data, id: 9, timestamp: 8, difference: 0, window: 65536,
+            seq: 4, ack: 65534, sack: 0, payload: [3]
+        }
+        udp_input(mut p, gap, 8)
+        if p.stream is .Utp { connection } {
+            assert connection.view().in_flight() == 0 && connection.view().buffered() == expected.len()
+        }
+
+        let fd = std.sys.Net.socket(.V4, .Datagram)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.bind(fd, std.sys.SocketAddr.localhost(0))?
+        std.sys.Net.set_nonblocking(fd, true)?
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(fd)?)
+        // Force the host's actual EMSGSIZE mapping above our synthetic
+        // path cap. The impossible IPv4 payload never reaches loopback.
+        let impossible = Vec.filled<u8>(65508, 0)
+        state.blocked = false
+        drive_datagrams(mut p, mut state, mut budget, 900000) { bytes =>
+            if bytes.len() > 626 {
+                assert bytes.len() == 1226
+                try std.sys.Net.send_to(fd, addr, impossible)
+            } else {
+                try std.sys.Net.send_to(fd, addr, bytes)
+            }
+        }?
+        assert state.sent == 4 && budget == 4 && !state.blocked && p.pending_udp.is_empty()
+        assert state.size_errors == 1 && state.reductions == 1
+        let received = std.bytes.Bytes.new()
+        for i in 0..4 {
+            let raw = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv_from(fd, mut raw, 2048)?
+            let data = wire.UtpPacket.decode(raw)?
+            assert data.kind == .Data && data.id == 8 && data.seq == ((65535 + i) % 65536).to_u16()
+            assert data.timestamp == 900000 && data.sack == 1 && data.ack == 2 && raw.len() <= 626
+            received.push_bytes(data.payload)
+        }
+        assert std.bytes.eq(received, expected)
+        if p.stream is .Utp { connection } {
+            let c = connection.view()
+            assert c.in_flight() == expected.len() && c.congestion_window() == 2400
+            assert c.retransmissions() == 0 && c.next_timer(900000) == .Some(1900000)
+        }
+        ack.ack = 2
+        ack.timestamp = 900050
+        udp_input(mut p, ack, 900100)
+        if p.stream is .Utp { connection } {
+            assert connection.view().buffered() == 0 && connection.view().rtt_us() == 100
+        }
+        assert p.data.rates.uploaded == payload.len() && job.rates.uploaded == payload.len()
+    }
+}
+
+priv fn queue_udp(mut p: Peer, size: u64) {
+    let payload = Vec.filled<u8>(size, 17)
+    let queued = with_utp(mut p.stream) { mut c => c.enqueue(payload) }
+    assert queued == .Some(size)
+}
+
+priv fn too_large() -> Result<u64, std.sys.IoError> {
+    .Err(std.sys.io(.Other { code: std.os.EMSGSIZE }, "send_to"))
+}
+
+test "udp size reductions spend send budget and stop at the floor without inflating flight" {
+    provide { std.sys.Host } {
+        let p = udp_peer()?
+        defer close_peer(move p)
+        queue_udp(mut p, wire.UTP_BUFFER)
+        let state = DatagramState {}
+        let budget: u64 = 1
+        drive_datagrams(mut p, mut state, mut budget, 6) { bytes =>
+            assert bytes.len() == 1220
+            too_large()
+        }?
+        assert budget == 0 && !state.blocked && p.pending_udp.is_empty()
+        assert datagram_wait(p, 6, SECOND) == 0
+        budget = 32
+        let result = try drive_datagrams(mut p, mut state, mut budget, 7) { _ => too_large() }
+        assert result.is_err() && budget == 29 && state.sent == 0 && p.pending_udp.is_empty()
+        assert state.size_errors == 4 && state.reductions == 3
+        let full = with_utp(mut p.stream) { mut c =>
+            c.buffered() == wire.UTP_BUFFER && c.enqueue(b"x") == 0 &&
+                c.in_flight() == 0 && c.retransmissions() == 0 && c.congestion_window() == 2400
+        }
+        assert full ?? false
+    }
+}
+
+test "udp backpressure rechecks peer credit after another send and a size rejection" {
+    provide { std.sys.Host } {
+        let p = udp_peer()?
+        defer close_peer(move p)
+        queue_udp(mut p, 2400)
+        let state = DatagramState {}
+        let budget: u64 = 8
+        drive_datagrams(mut p, mut state, mut budget, 6) { bytes =>
+            if std.bytes.load_u16_be(bytes, 16) == 65535 {
+                .Ok(bytes.len())
+            } else if bytes.len() > 620 {
+                too_large()
+            } else {
+                .Err(std.sys.io(.WouldBlock, "busy"))
+            }
+        }?
+        assert budget == 5 && state.sent == 1 && state.blocked && p.pending_udp.is_empty()
+        let ack = wire.UtpPacket {
+            kind: .State, id: 9, timestamp: 7, difference: 0, window: 0,
+            seq: 3, ack: 65535, sack: 1, payload: []
+        }
+        udp_input(mut p, ack, 7)
+        state.blocked = false
+        drive_datagrams(mut p, mut state, mut budget, 8) { bytes => .Ok(bytes.len()) }?
+        assert budget == 5 && state.sent == 1
+        ack.timestamp = 9
+        ack.window = 233
+        ack.sack = 0
+        udp_input(mut p, ack, 9)
+        drive_datagrams(mut p, mut state, mut budget, 10) { bytes =>
+            assert bytes.len() == 253 && std.bytes.load_u16_be(bytes, 16) == 0
+            .Ok(bytes.len())
+        }?
+        assert budget == 4 && state.sent == 2
+        if p.stream is .Utp { connection } {
+            assert connection.view().in_flight() == 233 && connection.view().buffered() == 1200
+        }
+    }
+}
+
+test "udp size errors cannot split a pending retransmission even after its ACK" {
+    provide { std.sys.Host } {
+        let p = udp_peer()?
+        defer close_peer(move p)
+        queue_udp(mut p, 2400)
+        let budget: u64 = 1
+        let state = DatagramState {}
+        drive_datagrams(mut p, mut state, mut budget, 6) { bytes => .Ok(bytes.len()) }?
+        budget = 8
+        drive_datagrams(mut p, mut state, mut budget, 1000006) { bytes =>
+            assert bytes.len() == 1220
+            .Err(std.sys.io(.WouldBlock, "busy"))
+        }?
+        assert p.pending_udp.len() == 1220 && state.blocked
+        udp_input(mut p, wire.UtpPacket {
+            kind: .State, id: 9, timestamp: 1000007, difference: 0, window: 65536,
+            seq: 3, ack: 65535, sack: 0, payload: []
+        }, 1000007)
+        state.blocked = false
+        let result = try drive_datagrams(mut p, mut state, mut budget, 1000008) { bytes =>
+            assert bytes.len() == 1220 && std.bytes.load_u16_be(bytes, 16) == 65535
+            too_large()
+        }
+        assert result.is_err() && state.sent == 1 && budget == 6
+        assert state.size_errors == 1 && state.reductions == 0
+        if p.stream is .Utp { connection } {
+            assert connection.view().buffered() == 1200 && connection.view().retransmissions() == 1
+        }
+    }
+}
+
+test "udp short writes and unrelated socket errors never retry with a smaller body" {
+    provide { std.sys.Host } {
+        for mode in 0..2 {
+            let p = udp_peer()?
+            defer close_peer(move p)
+            queue_udp(mut p, 1200)
+            let budget: u64 = 8
+            let state = DatagramState {}
+            let result = try drive_datagrams(mut p, mut state, mut budget, 6) { bytes =>
+                if mode == 0 { .Ok(bytes.len() - 1) } else { .Err(std.sys.io(.Other { code: std.os.EIO }, "io")) }
+            }
+            assert result.is_err() && budget == 7 && state.sent == 0 && !state.blocked
+            assert state.size_errors == 0 && state.reductions == 0
+        }
+    }
+}

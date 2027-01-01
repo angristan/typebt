@@ -907,6 +907,8 @@ class Daemon(DaemonHarness):
             until(lambda: b"typebt_utp_closing 0\n" in self.request("/metrics"))
             metrics = self.request("/metrics")
             self.assertIn(b"typebt_utp_timeouts_total 0\n", metrics)
+            self.assertIn(b"typebt_utp_size_errors_total 0\n", metrics)
+            self.assertIn(b"typebt_utp_size_reductions_total 0\n", metrics)
             self.assertIn(b"typebt_uploaded_bytes_total 66\n", metrics)
 
     def test_udp_requests_share_listener_with_tcp_and_account_once(self):

@@ -1,0 +1,42 @@
+namespace typebt
+
+// Only installed in the disposable CLI built by reference_utp_size.py.
+// Count actual DATA sends, including any repeats, just as the relay does.
+priv layer SizeLimit(move sent: std.sync.Atomic<u64>): std.sys.Net needs { std.sys.Net, std.sys.Stdio } {
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if bytes.len() < 20 || bytes[0] != 1 { return std.sys.Net.send_to(fd, addr, bytes)? }
+        if sent.load(.Relaxed) >= 128 && bytes.len() > 626 {
+            // Exercise the real host error mapping. The rejected offer
+            // itself must never reach the socket or the relay.
+            let impossible = Vec.filled<u8>(65508, 0)
+            let _ = std.sys.Net.send_to(fd, addr, impossible) catch {
+                err => {
+                    if err.kind is .Other { code } && code == std.os.EMSGSIZE {
+                        std.sys.Stdio.write_out("EMSGSIZE ${sent.load(.Relaxed)} ${std.enc.hex_str(bytes)}\n")?
+                    }
+                    fail err
+                }
+            }
+            fail std.sys.io(.Invalid, "unexpected oversized UDP success")
+        }
+        let n = std.sys.Net.send_to(fd, addr, bytes)?
+        if n == bytes.len() { let _ = sent.fetch_add(1, .Relaxed) }
+        n
+    }
+    ..
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, storage.PublishPosix, swarmnet.Device.Live } {
+        let args = std.os.args()
+        if args.is_empty() || args[0] != "seed" { return 2 }
+        let sent = std.sync.Atomic.new<u64>(0)
+        provide { SizeLimit(move sent) } {
+            run(args) catch {
+                Usage {} => 2
+                torrent.Error { .. } => 1
+                std.sys.IoError { .. } => 1
+            }
+        }
+    }
+}

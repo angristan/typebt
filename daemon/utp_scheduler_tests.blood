@@ -1,0 +1,126 @@
+namespace typebtd
+
+// Make send_to report backpressure and withhold writable notifications.
+// Keep real UDP input, poll registration and all successful sends.
+priv layer BlockDatagrams: std.sys.Net needs { std.sys.Net } {
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io(.WouldBlock, "busy")
+    }
+    ..
+}
+
+priv layer DeferWritable: std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+        for i in 0..n { out[i].writable = false }
+        n
+    }
+    ..
+}
+
+priv fn open_senders(mut e: session.Engine, peer: std.os.Fd, count: u64) -> Vec<u16>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.os.Libc, swarmnet.Device, std.sys.Clock }
+    fails { std.sys.IoError, torrent.Error } {
+    let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(peer)?)
+    for i in 0..count {
+        let m = torrent.inspect("d4:infod6:lengthi1e4:name1:${i}12:piece lengthi1e6:pieces20:00112233445566778899ee")?
+        let j = session.Job.new(move m, "/", .Seed, .Some(addr))?
+        j.state = .Seeding
+        e.add(move j)?
+    }
+    e.tick(0)?
+    let ids: Vec<u16> = []
+    for _ in 0..count {
+        let syn = std.bytes.Bytes.new()
+        let from = std.sys.Net.recv_from(peer, mut syn, 1280)?
+        assert from.addr == e.bind && syn.len() == 20 && syn.byte(0) == 65
+        let id = std.bytes.load_u16_be(syn, 2)
+        assert !ids.contains(id)
+        ids.push(id)
+        udp_reply(peer, e.bind, id, 33, 1, 65536)?
+    }
+    e.tick(1_000_000)?
+    assert quiet_udp(peer)?
+    move ids
+}
+
+priv fn udp_reply(peer: std.os.Fd, addr: std.sys.SocketAddr, id: u16, tag: u8, stamp: u32, window: u32)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let reply = std.bytes.Bytes.new()
+    reply.push_byte(tag)
+    reply.push_byte(0)
+    reply.push_u16_be(id)
+    reply.push_u32_be(stamp)
+    reply.push_u32_be(0)
+    reply.push_u32_be(window)
+    reply.push_u16_be(17)
+    reply.push_u16_be(1)
+    assert std.sys.Net.send_to(peer, addr, reply)? == 20
+}
+
+priv fn check_udp_hello(peer: std.os.Fd, id: u16, length: u64)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let raw = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_from(peer, mut raw, 1280)?
+    assert raw.len() == 20 + length && raw.byte(0) == 1 && raw.byte(1) == 0
+    assert std.bytes.load_u16_be(raw, 2) == ((id.to_u64() + 1) % 65536).to_u16()
+    assert std.bytes.load_u16_be(raw, 16) == 2 && raw.byte(20) == 19
+}
+
+test "udp scheduler waits for writable after a blocked fresh offer and rotates across streams" {
+    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live } {
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.reset()
+            let local = std.sys.SocketAddr.localhost(0)
+            let e = session.Engine.listen(local, .Utp)?
+            defer { let _ = try e.close() }
+            let peer = swarmnet.Policy.local().datagram(local)?
+            defer std.sys.Net.close_quiet(move peer)
+            let ids = open_senders(mut e, peer, 2)?
+            provide { DeferWritable } {
+                provide { BlockDatagrams } { e.tick(0)? }
+                // The blocked peer reduces its window during a readable
+                // event. The other stream should get the first send turn.
+                udp_reply(peer, e.bind, ids[0], 33, 2, 13)?
+                for _ in 0..3 {
+                    e.tick(0)?
+                    assert quiet_udp(peer)?
+                }
+                assert e.metrics(std.sys.Clock.now()).to_str()?.contains("typebt_utp_received_total 3\n")
+            }
+            e.tick(1_000_000)?
+            assert quiet_udp(peer)?
+            e.tick(0)?
+            check_udp_hello(peer, ids[1], 68)?
+            check_udp_hello(peer, ids[0], 13)?
+            assert quiet_udp(peer)?
+        }
+    }
+}
+
+test "udp scheduler discards a blocked retransmission on remote reset before writable recovery" {
+    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live } {
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.reset()
+            let local = std.sys.SocketAddr.localhost(0)
+            let e = session.Engine.listen(local, .Utp)?
+            defer { let _ = try e.close() }
+            let peer = swarmnet.Policy.local().datagram(local)?
+            defer std.sys.Net.close_quiet(move peer)
+            let ids = open_senders(mut e, peer, 1)?
+            e.tick(0)?
+            check_udp_hello(peer, ids[0], 68)?
+            std.sys.Clock.Test.advance(std.time.seconds(2))
+            provide { BlockDatagrams, DeferWritable } { e.tick(0)? }
+            let blocked = e.metrics(std.sys.Clock.now()).to_str()?
+            assert blocked.contains("typebt_utp_retransmissions_total 1\n")
+            assert blocked.contains("typebt_utp_buffered_bytes 68\n")
+            udp_reply(peer, e.bind, ids[0], 49, 2, 0)?
+            for _ in 0..3 { e.tick(0)? }
+            let reset = e.metrics(std.sys.Clock.now()).to_str()?
+            assert reset.contains("typebt_utp_received_total 2\n")
+            assert reset.contains("typebt_utp_buffered_bytes 0\n")
+            assert quiet_udp(peer)?
+        }
+    }
+}
