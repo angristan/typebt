@@ -129,6 +129,23 @@ delta against a subsequent full snapshot and reads back the manifest.
 Use the [label integration tests](../tests/test_labels.py) for restart and
 failed-write coverage.
 
+## Preview a flat collection
+
+```sh
+dogrun --no-cache --packages python3 -- python3 -I -B bench/preview.py \
+  build/typebt --count 10000 --trials 12
+```
+
+This Linux test creates 10,000 single-file v1 torrents, a `.fastresume`
+sidecar per torrent and 312.5 MiB of payload. Each trial starts two
+fresh CLI processes, alternating which runs first: size matching or full
+verification. Both write JSON to a temporary file. `wall_ns` includes
+process startup through exit; `cpu_ns` comes from `/proc/PID/schedstat`.
+The driver checks every name, identity, size and result after timing.
+Each pair must differ in `rchar` by exactly the logical payload size.
+The files were just generated and may already be cached. This measures
+logical reads and CLI cost; it cannot measure physical drive throughput.
+
 ## Other profiles
 
 The remaining cases use fresh temporary version-1 manifests and digest-named torrent

@@ -1,0 +1,76 @@
+namespace typebt
+
+// Inject a concurrent write at the first payload read, after the metainfo
+// has been decoded. Changing the file in place leaves its parent unchanged.
+priv layer EditDuringPreview(move path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Fs.read_at(fd, at, len, mut into)?
+        if std.sys.Fs.stat_fd(fd)?.len == 6 { std.sys.write_text(path, "changed")? }
+        n
+    }
+    ..
+}
+
+priv fn preview_blob() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("d4:infod6:lengthi6e4:name1:X12:piece lengthi6e6:pieces20:")
+    b.push_bytes(std.crypto.sha1("abcdef"))
+    b.push_str("ee")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "preview checks source generations before releasing any rows" {
+    provide { std.sys.Host, std.os.Libc } {
+        let base = if std.os.target() == .MacOs { "/private/tmp" } else { "/tmp" }
+        let tmp = std.r#test.TempDir.new_in(base, "typebt-preview")?
+        defer tmp.close_quiet()
+        let source = "${tmp.path()}/torrents"
+        let root = "${tmp.path()}/data"
+        std.sys.Fs.make_dir_all(source)?
+        std.sys.Fs.make_dir_all(root)?
+        let saved = "$source/new.torrent"
+        std.sys.Fs.write(saved, preview_blob())?
+        std.sys.write_text("$root/X", "abcdef")?
+        let args = ["preview", source.clone(), root.clone(), "--verify", "--json"]
+        for changed in [saved.clone(), "$source/added", "$root/added"] {
+            provide { std.sys.Stdio.Capture, EditDuringPreview(changed.clone()) } {
+                let result = preview(args) catch {
+                    Usage {} => 2
+                    std.sys.IoError { path, .. } => if path.contains("changed") { 9 } else { 1 }
+                }
+                assert result == 9
+                assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+            }
+            assert std.sys.Fs.read_text(changed)? == "changed"
+            std.sys.Fs.write(saved, preview_blob())?
+        }
+        let dir = storage.open_root(root)?
+        defer dir.close_quiet()
+        let meta = torrent.inspect(preview_blob())?
+        provide { EditDuringPreview("$root/X") } {
+            assert (try storage.preview(meta, dir, true)).is_err()
+        }
+        assert std.sys.Fs.read_text("$root/X")? == "changed"
+    }
+}
+
+test "preview checks both hybrid keys before claiming either one" {
+    provide { std.sys.Host } {
+        let seen = std.SecureMap.new<str, Owner>()?
+        let first = torrent.inspect(preview_blob())?
+        let row = PreviewRow { source: "first.torrent", status: "" }
+        assert claim_identity(mut seen, first, mut row)
+        // Simulate overlapping wire aliases by substituting the key fields.
+        let other = torrent.inspect(preview_blob())?
+        other.format = .Hybrid
+        other.info_hash[0] = other.info_hash[0] ^ 1
+        for i in 0..20 { other.layout_hash[i] = first.info_hash[i] }
+        let conflict = PreviewRow { source: "other.torrent", status: "" }
+        assert !claim_identity(mut seen, other, mut conflict)
+        assert conflict.status == "identity_conflict" && conflict.duplicate_of.is_empty()
+        assert !seen.contains(std.enc.hex_str(other.info_hash))
+        other.layout_hash[0] = other.info_hash[0]
+        assert !claim_identity(mut seen, other, mut conflict)
+        assert !seen.contains(std.enc.hex_str(other.info_hash))
+    }
+}

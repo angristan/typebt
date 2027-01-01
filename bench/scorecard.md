@@ -344,6 +344,27 @@ for profile in max empty empty max max empty; do
 done
 ```
 
+### Previewing a stopped library
+
+The [flat collection test](library.md#preview-a-flat-collection) ran
+12 alternating pairs of fresh release CLI processes against 10,000
+32 KiB v1 seeds and 10,000 ignored resume sidecars. These are medians,
+including startup and writing the complete JSON report.
+
+| Pass | Wall (ms) | CPU (ms) | Logical bytes read | Output (bytes) | Write calls |
+|---|---:|---:|---:|---:|---:|
+| Match sizes | 84.71 | 84.23 | 1,232,715 | 2,500,055 | 39 |
+| Verify contents | 324.13 | 323.16 | 328,912,715 | 3,790,054 | 58 |
+
+Every verification read exactly 327,680,000 more bytes than its paired
+size check, equal to one logical pass over the generated files. All
+20,000 pieces passed in each run, with zero reused pieces. The fixtures
+were freshly written on a shared Linux host; device reads were not
+measured. Separate [stopped-profile tests](../tests/reference_preview.py)
+watched for opens on qBittorrent and Transmission resume records.
+Release CLI SHA-256:
+`40e4c85e3b024d8f5d3ac8104eeb8b1519cdf1e6d10e895414053f54d55f466d`.
+
 ## Sustained replacement and replay
 
 One [turnover trial](README.md#sustained-cache-turnover) per piece size

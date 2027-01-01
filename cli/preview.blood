@@ -1,0 +1,235 @@
+namespace typebt
+
+priv const PREVIEW_LIMIT: u64 = 10_000
+priv const DIRECTORY_LIMIT: u64 = 65_536
+
+@derive(std.Json)
+priv struct PreviewRow {
+    source: str
+    status: str
+    @std.Json(omit_empty)
+    id: str = ""
+    @std.Json(omit_empty)
+    name: str = ""
+    @std.Json(omit_empty)
+    format: str = ""
+    @std.Json(omit_empty)
+    total_bytes: Option<u64> = .None
+    @std.Json(omit_empty)
+    padding_bytes: Option<u64> = .None
+    @std.Json(omit_empty)
+    private_torrent: Option<bool> = .None
+    @std.Json(omit_empty)
+    trackers: Option<u64> = .None
+    @std.Json(omit_empty)
+    duplicate_of: str = ""
+    @std.Json(omit_empty)
+    path: str = ""
+    @std.Json(omit_empty)
+    verification: Option<storage.Report> = .None
+}
+
+priv struct Owner {
+    source: str
+    layout: [u8; 32]
+}
+
+// A typical backup directory holds both metadata and fast-resume records.
+// Only inspect direct .torrent children. Bound even the nonmatching entries.
+priv fn preview_sources(dir: std.os.DirFd) -> Vec<Vec<u8>>
+    needs { std.os.Libc } fails { std.sys.IoError } {
+    let names: Vec<Vec<u8>> = []
+    let cursor = std.os.DirCursor.new()
+    let buf = std.bytes.Bytes.new()
+    let scanned: u64 = 0
+    loop {
+        let .Some(entry) = (cursor.next(dir, mut buf, 16384) catch {
+            std.os.Errno { code } => fail std.sys.io(.Other { code }, "cannot list torrent directory")
+        }) else { break }
+        scanned += 1
+        if scanned > DIRECTORY_LIMIT { fail std.sys.io(.Invalid, "more than 65536 directory entries") }
+        let raw = buf.view_range(entry.name_off, entry.name_off + entry.name_len)
+        if raw.len() < 8 || !std.bytes.eq_ignore_ascii_case(raw, raw.len() - 8, raw.len(), ".torrent") { continue }
+        if names.len() == PREVIEW_LIMIT { fail std.sys.io(.Invalid, "more than 10000 torrent files") }
+        names.push(raw.to_vec())
+    }
+    names.sort_by { a, b => std.bytes.cmp(a, b) }
+    names
+}
+
+priv fn source_stamp(dir: std.os.DirFd, name: str) -> std.sys.Stat
+    needs { std.os.Libc } fails { std.sys.IoError } {
+    let raw = dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } => fail std.sys.io(.Other { code }, "cannot inspect torrent directory")
+    }
+    std.sys.stat_meta(raw)
+}
+
+priv fn preview_meta(dir: std.os.DirFd, name: str, mut stamps: Vec<(str, std.sys.Stat)>) -> torrent.Meta
+    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError, torrent.Error } {
+    let before = source_stamp(dir, name)?
+    if before.kind != .File || before.nlink != 1 || before.len > torrent.META_LIMIT {
+        fail std.sys.io(.Invalid, "unavailable metadata")
+    }
+    let fd = dir.open_at_bytes(name, std.sys.open_flags(.ReadNonBlockNoFollow), 0) catch {
+        std.os.Errno { code } => fail std.sys.io(.Other { code }, "cannot open torrent file")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.stat_fd(fd)? != before { fail std.sys.io(.Invalid, "metadata changed") }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, torrent.META_LIMIT)?
+    if std.sys.Fs.stat_fd(fd)? != before { fail std.sys.io(.Invalid, "metadata changed") }
+    stamps.push((name.clone(), before))
+    torrent.inspect(bytes)?
+}
+
+// Mirror the engine's 20-byte wire keys, including both hybrid identities.
+// Distinct outer dictionaries may contain the same original info bytes.
+priv fn claim_identity(mut seen: std.SecureMap<str, Owner>, m: torrent.Meta, mut row: PreviewRow) -> bool {
+    let keys: Vec<str> = [std.enc.hex_str(m.info_hash)]
+    if m.format == .Hybrid {
+        let alias = std.enc.hex_str(m.v2_key())
+        if alias == keys[0] { row.status = "identity_conflict"; return false }
+        keys.push(move alias)
+    }
+    for key in keys {
+        if seen.get_view(key) is .Some(previous) {
+            if previous.layout == m.layout_hash {
+                row.status = "duplicate"
+                row.duplicate_of = previous.source.clone()
+            } else { row.status = "identity_conflict" }
+            return false
+        }
+    }
+    for key in move keys { seen.insert(move key, Owner { source: row.source.clone(), layout: m.layout_hash }) }
+    true
+}
+
+priv fn preview_entry(dir: std.os.DirFd, root: std.os.DirFd, raw: [u8],
+    mut seen: std.SecureMap<str, Owner>, mut stamps: Vec<(str, std.sys.Stat)>, verify: bool) -> PreviewRow
+    needs { std.os.Libc, std.sys.Fs } {
+    // The hex tag cannot collide with a valid name ending in ".torrent".
+    // Never open a lossy substitute, even if it happens to be another file.
+    let source = std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => return PreviewRow { source: "hex:${std.enc.hex_str(raw)}", status: "invalid_filename" }
+    }
+    let m = preview_meta(dir, source, mut stamps) catch {
+        std.sys.IoError { .. } => return PreviewRow { source: move source, status: "metadata_unavailable" }
+        torrent.Error { .. } => return PreviewRow { source: move source, status: "invalid_metadata" }
+    }
+    let row = PreviewRow {
+        source: move source, status: "check_failed", id: m.id(), name: m.name.clone(), format: m.format.label(),
+        total_bytes: .Some(m.total), private_torrent: .Some(m.private_torrent), trackers: .Some(m.tracker_count())
+    }
+    let padding: u64 = 0
+    for f in m.files { if f.padding { padding += f.length } }
+    if padding > 0 { row.padding_bytes = .Some(padding) }
+    if !claim_identity(mut seen, m, mut row) { return move row }
+    // A small v1 dictionary can request terabytes of virtual zero hashing.
+    // Keep an explicit single-torrent verify available for unusual layouts.
+    if verify && padding > torrent.PIECE_LIMIT && padding > m.total - padding {
+        row.status = "padding_limit"
+        return move row
+    }
+    let outcome = storage.preview(m, root, verify) catch { std.sys.IoError { .. } => return move row }
+    match outcome {
+        .Matched => row.status = "matched"
+        .Missing(i) => { row.status = "missing"; row.path = m.relative_path(i) }
+        .HardLink(i) => { row.status = "hard_link"; row.path = m.relative_path(i) }
+        .Reserved(i) => { row.status = "reserved"; row.path = m.relative_path(i) }
+        .Unavailable(i) => { row.status = "unavailable"; row.path = m.relative_path(i) }
+        .WrongSize(i) => { row.status = "wrong_size"; row.path = m.relative_path(i) }
+        .Checked(report) => {
+            row.status = if report.failed == 0 { "verified" } else { "hash_mismatch" }
+            row.verification = .Some(report)
+        }
+    }
+    move row
+}
+
+priv fn preview_quote(mut out: std.bytes.Bytes, name: str) {
+    std.json.push_str_with(mut out, name, std.json.PutStrOptions { escape_del: true, escape_non_ascii: true })
+}
+
+priv fn preview_line(mut out: std.bytes.Bytes, row: PreviewRow) {
+    preview_quote(mut out, row.source)
+    out.push_str("  ${row.status}")
+    if row.total_bytes is .Some(size) {
+        let policy = if row.private_torrent == .Some(true) { " private" } else { "" }
+        out.push_str("  ${row.format}$policy · $size bytes · ")
+        preview_quote(mut out, row.name)
+    }
+    if !row.path.is_empty() { out.push_str(" · "); preview_quote(mut out, row.path) }
+    if !row.duplicate_of.is_empty() { out.push_str(" · see "); preview_quote(mut out, row.duplicate_of) }
+    if row.padding_bytes is .Some(bytes) { out.push_str(" · $bytes bytes of virtual padding") }
+    if row.verification is .Some(report) && report.first_failed is .Some(piece) {
+        out.push_str(" · ${report.failed} failed, first mismatch at piece $piece")
+    }
+    out.push_byte('\n')
+}
+
+priv fn preview_output(rows: [PreviewRow], passed: u64, verify: bool, json: bool)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let issues = rows.len() - passed
+    let out = std.bytes.Bytes.new()
+    if json { out.push_str("{\"verify\":$verify,\"passed\":$passed,\"issues\":$issues,\"entries\":[") }
+    for i in 0..rows.len() {
+        if json {
+            if i > 0 { out.push_byte(',') }
+            out.push_str(std.json.encode(rows[i]))
+        } else { preview_line(mut out, rows[i]) }
+        if out.len() >= 65536 { std.sys.Stdio.write_out(out)?; out.clear() }
+    }
+    if json { out.push_str("]}\n") }
+    else if rows.is_empty() { out.push_str("No .torrent files found.\n") }
+    else {
+        let summary = if verify { "verified" } else { "matched by size, content not verified" }
+        out.push_str("$passed $summary · $issues to review · No changes made.\n")
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+priv fn preview(args: [str]) -> u8
+    needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Random }
+    fails { Usage, std.sys.IoError } {
+    if args.len() < 3 || args[1].is_empty() || args[2].is_empty() ||
+        args[1].starts_with("--") || args[2].starts_with("--") { fail Usage {} }
+    let json = false
+    let verify = false
+    for flag in args[3..] {
+        match flag {
+            "--json" if !json => json = true
+            "--verify" if !verify => verify = true
+            _ => fail Usage {}
+        }
+    }
+    let dir = storage.open_root(args[1])?
+    defer dir.close_quiet()
+    let root = storage.open_root(args[2])?
+    defer root.close_quiet()
+    let before = source_stamp(dir, ".")?
+    let data = source_stamp(root, ".")?
+    let source_path = std.sys.Fs.resolve(args[1])?
+    let data_path = std.sys.Fs.resolve(args[2])?
+    if before == data || source_path == data_path || source_path == "/" || data_path == "/" ||
+        source_path.starts_with("$data_path/") || data_path.starts_with("$source_path/") {
+        fail std.sys.io(.Invalid, "use separate torrent and payload directories")
+    }
+    let names = preview_sources(dir)?
+    let seen = std.SecureMap.new<str, Owner>()?
+    let rows = Vec.with_capacity<PreviewRow>(names.len())
+    let stamps = Vec.with_capacity<(str, std.sys.Stat)>(names.len())
+    let passed: u64 = 0
+    for name in move names {
+        let row = preview_entry(dir, root, name, mut seen, mut stamps, verify)
+        if row.status == "matched" || row.status == "verified" { passed += 1 }
+        rows.push(move row)
+    }
+    for (name, stamp) in stamps {
+        if source_stamp(dir, name)? != stamp { fail std.sys.io(.Invalid, "metadata changed; retry with a stopped client") }
+    }
+    if source_stamp(dir, ".")? != before || source_stamp(root, ".")? != data {
+        fail std.sys.io(.Invalid, "library changed; retry with a stopped client")
+    }
+    preview_output(rows, passed, verify, json)?
+    if rows.len() == passed && passed != 0 { 0 } else { 1 }
+}

@@ -58,6 +58,29 @@ Add `--interface lo` to `typebt seed`, `typebt download`, `typebt magnet` or `ty
 
 The daemon [remembers this requirement](docs/control.md#required-interface) for the entire state directory, including after a crash. Older builds cannot open a pinned session. The standalone CLI applies the option to one invocation.
 
+## Preview a saved library
+
+`typebt preview TORRENTS_DIR ROOT` checks which saved torrents match the
+files under a single data parent. The default checks names and sizes
+without opening payload files. Add `--verify` to read the files and
+check every piece. This command runs locally, without a daemon, tracker
+connection, import or checkpoint.
+
+Try both passes on the [generated example](#try-a-transfer) after stopping
+the seed:
+
+```sh
+mkdir lab/torrents
+cp lab/data/sample.torrent lab/torrents/
+build/typebt preview lab/torrents lab/data
+build/typebt preview lab/torrents lab/data --verify --json
+```
+
+Use separate, stable lab directories with the original torrent names.
+`matched` means only that the layout fits. `verified` also confirms the
+piece hashes. Review [the report and limits](docs/preview.md) before
+interpreting missing files, duplicate entries or hard links.
+
 ## Control a library
 
 Reuse `lab/data` from [the example](#try-a-transfer). If starting here, first run `umask 077; mkdir lab && python3 -I -B tests/fixtures/check-vector.py --write lab/data` in a fresh checkout. The state directory must be private to the current account (0700). Keep it separate from the allowed data root, which already contains the metainfo and payload. Use absolute, physical paths without symlinks, including every ancestor.

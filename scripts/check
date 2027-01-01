@@ -19,6 +19,7 @@ mkdir -p build
 blood --frozen build --release typebt.main -o build/typebt
 python3 -I -B tests/fixtures/check-vector.py
 python3 -I -B tests/test_cli.py build/typebt
+python3 -I -B tests/test_preview.py build/typebt
 python3 -I -B tests/test_lab.py
 blood --frozen build --release typebtd.main -o build/typebtd
 node web/build.cjs
@@ -59,6 +60,7 @@ if [[ ${TYPEBT_BROWSER:-0} == 1 ]]; then
 fi
 if [[ ${TYPEBT_REFERENCE:-0} == 1 ]]; then
   python3 -I -B tests/reference_clients.py all build/typebt
+  python3 -I -B tests/reference_preview.py build/typebt
   python3 -I -B tests/reference_limits.py build/typebt
   if [[ ${TYPEBT_SLOW:-0} == 1 ]]; then
     python3 -I -B tests/reference_limits.py build/typebt --kib-s 1
