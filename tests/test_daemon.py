@@ -78,6 +78,18 @@ class DaemonHarness(unittest.TestCase):
                     self.assertEqual(code, 0)
                     self.assertFalse((self.state / "endpoint").exists())
 
+    def assert_no_payload_handles(self, proc):
+        # Sample only at a control round trip after the peer turn. Other
+        # descriptors (such as the control socket) may close during the walk.
+        if sys.platform != "linux":
+            return
+        for fd in Path(f"/proc/{proc.pid}/fd").iterdir():
+            try:
+                target = fd.readlink()
+            except FileNotFoundError:
+                continue
+            self.assertFalse(target.is_relative_to(self.data), "payload descriptor outlived its turn")
+
     def request(self, path="/v1/snapshot", method="GET", body=None, *,
                 role="token", headers=None, status=200):
         h = {}

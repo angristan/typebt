@@ -319,6 +319,38 @@ class Swarm(control.DaemonHarness):
             self.action("pause", digest.hex())
             self.assertIn(b"typebt_download_reserved_bytes 0\n", self.request("/metrics"))
 
+    def test_direct_proof_and_payload_drop_descriptors_after_success_and_error(self):
+        width = self.f.size
+        data = self.f.data
+        meta = fixture([([b"demo"], data)], width)
+        self.meta.write_bytes(bencode(meta))
+        payload = self.data / "demo"
+        payload.write_bytes(data)
+        digest = hashlib.sha256(bencode(meta[b"info"])).digest()
+        self.identity, self.hash, self.serial = digest[:20], digest.hex(), 0
+        rows = tree(data)
+        with self.server() as proc:
+            self.add()
+            self.transfer("seeding")
+            with self.remote(present=0xf0) as reader:
+                self.expect(reader, b"\x01")
+                for i in (0, 1):
+                    answer = response(rows, 0, i * 4, 2, 3)
+                    proof = b"\x15" + answer[1:49]
+                    block = pack("!BIII", 6, 2, i * BLOCK, BLOCK)
+                    reader.send(pack("!I", len(proof)) + proof + pack("!I", len(block)) + block)
+                    start = 2 * width + i * BLOCK
+                    self.expect(reader, answer, pack("!BII", 7, 2, i * BLOCK) + data[start:start + BLOCK])
+                    self.assertEqual(self.transfer()["seed_read_bytes"], (i + 2) * width)
+                    self.assert_no_payload_handles(proc)
+                with payload.open("r+b") as out:
+                    out.seek(-1, 2)
+                    out.write(bytes([data[-1] ^ 1]))
+                reader.message(pack("!BIII", 6, 3, 0, BLOCK))
+                self.assertEqual(reader.sock.recv(1), b"")
+                self.assertIn("piece 3", self.transfer("error")["reason"])
+                self.assert_no_payload_handles(proc)
+
     def test_different_proof_and_block_pieces_each_load_once_under_contention(self):
         # A 64 MiB proof piece exactly fills the space left by a busy
         # download. A request for the final 16 KiB must not evict each

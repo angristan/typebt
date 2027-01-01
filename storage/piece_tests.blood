@@ -14,6 +14,37 @@ priv fn single_piece(data: [u8]) -> torrent.Meta fails { torrent.Error } {
     torrent.inspect(bytes)?
 }
 
+test "direct misses share one anchored root until the send turn ends" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = fixture_dir()?
+        defer tmp.close_quiet()
+        let root = "${tmp.path()}/data"
+        let old = "${tmp.path()}/renamed"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("$root/x", "abc")?
+        let raw = std.bytes.Bytes.new()
+        raw.push_str("d4:infod6:lengthi3e4:name1:x12:piece lengthi1e6:pieces60:")
+        for part in ["a", "b", "c"] { raw.push_bytes(std.crypto.sha1(part)) }
+        raw.push_str("ee")
+        let meta = torrent.inspect(raw)?
+        let bytes = std.bytes.Bytes.new()
+        let batch = ReadBatch.new()
+        errdefer batch.close()
+        assert batch.dir.is_none()
+        assert batch.load(meta, root, 0, mut bytes)?.is_none() && std.bytes.eq(bytes, "a")
+        std.sys.Fs.rename(root, old)?
+        std.sys.Fs.symlink(old, root)?
+        assert batch.load(meta, root, 1, mut bytes)?.is_none() && std.bytes.eq(bytes, "b")
+        std.sys.write_text("$old/x", "abX")?
+        assert (try batch.load(meta, root, 2, mut bytes)).is_err() && bytes.is_empty()
+        batch.close()
+        let next = ReadBatch.new()
+        defer next.close()
+        assert (try next.load(meta, root, 0, mut bytes)).is_err()
+        assert next.dir.is_none() && bytes.is_empty()
+    }
+}
+
 test "live cache and writes yield across many files and never release partial pieces" {
     provide { std.sys.Host, std.os.Libc, PublishPosix } {
         let tmp = fixture_dir()?

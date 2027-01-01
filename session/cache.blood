@@ -219,7 +219,8 @@ priv fn advance_read(mut e: Engine) needs { std.os.Libc, std.sys.Fs, std.sys.Clo
 
 /// Keep the one-span fast path. All other reads are shared across peers
 /// and advanced in bounded batches even if no socket is ready for writing.
-priv fn load(mut pool: Pool, mut j: Job, index: u64, mut waiting: Option<u64>) -> Option<u64>
+priv fn load(mut pool: Pool, mut j: Job, index: u64, mut waiting: Option<u64>,
+    mut batch: storage.ReadBatch) -> Option<u64>
     needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let key = cache_key(j, index)
     if promote(mut pool, key) {
@@ -256,10 +257,8 @@ priv fn load(mut pool: Pool, mut j: Job, index: u64, mut waiting: Option<u64>) -
     }
     pool.loaded += size
     let bytes = std.bytes.Bytes.with_capacity(size)
-    let dir = storage.open_root(j.root)?
-    defer dir.close_quiet()
     require_hash(mut j, index)?
-    let leaves = storage.load_cache(j.meta, dir, index, mut bytes)?
+    let leaves = batch.load(j.meta, j.root, index, mut bytes)?
     credit_read(mut j, size)
     insert_page(mut pool, key, move bytes, move leaves)
     read_complete(mut pool, mut j, started)

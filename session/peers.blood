@@ -323,15 +323,19 @@ priv fn send_ready(mut p: Peer, mut job: Job, mut pool: Pool, now: u64)
         share_block(mut p.data, mut job)?
         if flush(mut p.stream, mut p.data, mut job, now)? > 0 { p.last_tx = now }
     }
+    // This turn serves a single job. Release its root before returning to
+    // the poller, including on partial sends and storage errors.
+    let batch = storage.ReadBatch.new()
+    defer batch.close()
     if p.data.tx.is_empty() && !p.data.proofs.is_empty() && !pool.blocks_first {
-        serve_proof(mut p.data, mut job, mut pool)?
+        serve_proof(mut p.data, mut job, mut pool, mut batch)?
         if flush(mut p.stream, mut p.data, mut job, now)? > 0 { p.last_tx = now }
     }
     for _ in 0..WRITE_QUANTUM {
         if !p.data.tx.is_empty() { return }
         let .Some(block) = p.data.blocks.front() else { return }
         if !can_send_piece(job, block.index.to_u64()) { fail protocol_error() }
-        let selected = load(mut pool, mut job, block.index.to_u64(), mut p.data.waiting) catch {
+        let selected = load(mut pool, mut job, block.index.to_u64(), mut p.data.waiting, mut batch) catch {
             err => {
                 stop_error(mut job, "Storage check failed for piece ${block.index}")
                 fail err

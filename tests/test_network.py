@@ -345,6 +345,41 @@ class Network(TransferFixture):
             self.assertEqual(proc.wait(timeout=3), 1)
             self.assertIn(b"piece 1", proc.stderr.read())
 
+    def test_seed_reopens_ancestors_between_batches(self):
+        # A symlink to the original tree still has exactly the right data.
+        # A retained descriptor or a follow-on-open would serve that data.
+        fixture = Fixture(single=True)
+        parent = self.root / "source"
+        root = parent / "payload"
+        meta = fixture.write(root, "http://127.0.0.1:1/announce")
+        self.meta.write_bytes(meta.read_bytes())
+        with process("seed", self.meta, root) as (proc, port), connect(port) as sock:
+            w = begin(sock, fixture)
+            w.send(b"".join(request(i, 0) for i in range(6)))
+            for i in range(6):
+                self.assertEqual(w.receive(), struct.pack("!BII", 7, i, 0) + fixture.pieces[i][:BLOCK])
+            moved = parent.rename(self.root / "old")
+            parent.symlink_to(moved, target_is_directory=True)
+            w.send(request(6, 0))
+            self.assertEqual(sock.recv(1), b"")
+            self.assertEqual(proc.wait(timeout=3), 1)
+            self.assertIn(b"piece 6", proc.stderr.read())
+
+    def test_pipelined_miss_verifies_unrequested_tail_of_every_piece(self):
+        fixture = Fixture(single=True)
+        meta = fixture.write(self.root, "http://127.0.0.1:1/announce")
+        with process("seed", meta, self.root) as (proc, port), connect(port) as sock:
+            w = begin(sock, fixture)
+            with (self.root / fixture.name).open("r+b") as payload:
+                payload.seek(5 * fixture.size - 1)
+                payload.write(bytes([fixture.pieces[4][-1] ^ 1]))
+            w.send(b"".join(request(i, 0) for i in range(5)))
+            for i in range(4):
+                self.assertEqual(w.receive(), struct.pack("!BII", 7, i, 0) + fixture.pieces[i][:BLOCK])
+            self.assertEqual(sock.recv(1), b"")
+            self.assertEqual(proc.wait(timeout=3), 1)
+            self.assertIn(b"piece 4", proc.stderr.read())
+
     def test_wrong_torrent_invalid_ranges_and_unknown_messages(self):
         with process("seed", self.meta, self.root) as (proc, port):
             with connect(port) as sock:

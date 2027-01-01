@@ -60,7 +60,7 @@ class SwarmUTP(control.DaemonHarness):
     block = test_swarm.Swarm.block
 
     def test_upload_queue_recovers_after_a_zero_receive_window(self):
-        with self.server("--utp", "--metrics"), endpoint() as sock:
+        with self.server("--utp", "--metrics") as proc, endpoint() as sock:
             self.add()
             self.transfer("seeding")
             reader = Peer(sock, self.peer)
@@ -81,6 +81,7 @@ class SwarmUTP(control.DaemonHarness):
             self.assertEqual((row["pending"], io["buffered_bytes"], io["pending_bytes"]), (3, suffix, waiting))
             self.assertEqual(row["peer_list"][0]["pending_bytes"], waiting)
             self.assertEqual(row["uploaded"] + waiting, 6 * BLOCK)
+            self.assert_no_payload_handles(proc)
             stats = self.request("/metrics")
             self.assertIn(b"typebt_utp_buffered_bytes 65536\n", stats)
             self.assertIn(f"typebt_upload_pending_bytes {waiting}\n".encode(), stats)
@@ -103,6 +104,7 @@ class SwarmUTP(control.DaemonHarness):
             row = self.transfer()
             self.assertEqual((row["pending"], row["io"]["buffered_bytes"], row["io"]["pending_bytes"]), (0, 0, 0))
             self.assertEqual(row["uploaded"], 6 * BLOCK)
+            self.assert_no_payload_handles(proc)
 
     def partial(self, a, b):
         test_swarm.Swarm.start(self, "v1")
