@@ -94,14 +94,183 @@ dogrun --no-cache --packages python3 -- python3 -I -B bench/resume.py \
 
 ## Library scale
 
-A [dense pilot](library.md) verified 10,000 synthetic 32 KiB seeds, each
-with 1,024 digests, in 54.4 seconds. The daemon used 22,443 KiB PSS before
-the first snapshot and 29,120 KiB afterward. The snapshot returned all
-rows (6,830,073 bytes) in 20 ms. Idle CPU was 0.072% of one core over five
-seconds. Small files and a short idle sample leave the full 30-minute,
-tracker-enabled 1 GiB image profile unproven.
+The first full [image profile](library.md#full-image-profile) met the
+memory target and narrowly exceeded the idle CPU target. The daemon
+verified 10,000 single-file v1 torrents (1 GiB each, 1 MiB pieces).
+It accounted for all **9.77 TiB** in 6,624 seconds, including startup
+and initial HTTP announces. The sparse payloads occupied just 39 MiB.
+This workload measures verification and session overhead; device
+throughput remains unknown.
+
+| After verification, before the first snapshot | Observed | Target |
+| --- | ---: | ---: |
+| Additional PSS per 1,000 seeds over an empty process | 1.88 MiB | ≤8 MiB |
+| Average daemon CPU over 30 minutes, one core | 0.5042% | ≤0.5% |
+| Unique seeds that reannounced | 10,000 | 10,000 |
+
+The tracker observed 208,381 regular announcements during the idle
+window. No peer connected. PSS ranged from 20,434 to 21,690 KiB in
+one-minute samples. The final reading was 20,436 KiB against 1,233 KiB
+empty. Two 10,000-row API snapshots took 52 and 13 ms and raised PSS
+to 28,028 KiB. The CLI returned the same row count. The daemon SHA-256
+was `422d86ce52a88e90d8db5797afb9904e890d7001e181afda52b985d1d1f30013`.
+This run predates the tracker scheduler and adjacent verification reads.
+
+### Repeat with the tracker scheduler
+
+The later build met both idle budgets on the same sparse image profile.
+It verified **9.77 TiB** in 5,900.65 s (5,858.25 CPU s), including startup
+and initial announces. During the next 1,800 s it used 8.001 CPU seconds,
+or **0.4445%** of one core. All 10,000 seeds reannounced, with 209,521
+regular announces and no peer traffic.
+
+The 31 PSS readings ranged from 28,603 to 28,704 KiB. The final reading
+was 28,605 KiB against 1,736 KiB empty: **2.62 MiB per 1,000 seeds**.
+Memory increased relative to the first run. A pair of single runs on a
+shared host cannot isolate the cause of the timing or memory changes.
+The 1 MiB pieces exceed the adjacent-read batch limit.
+
+Two full 10,000-row snapshots took 28.7 and 19.1 ms, each returning
+7,460,558 bytes. PSS after the second was 35,805 KiB. The CLI returned
+all rows in 25.7 ms. Release binary SHA-256:
+
+- Daemon: `6fc8d4320894253f2588aae284771538c5bb65bd250df60f257f419069281c76`
+- CLI: `9856227c63b57c57e1f83d5a52d9683e7ba5a37ed9748878929071138b5ffefd`
 
 ```sh
 dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
-  build/typebtd --dense --counts 10000 --idle 5 --cli build/typebt
+  build/typebtd --images --counts 10000 --announce --idle 1800 \
+  --deadline 21600 --cli build/typebt
 ```
+
+### Small files with regular tracker traffic
+
+After both changes, a separate 30-minute test used 10,000 single-file
+seeds of 32 KiB each with the same 60–119 second tracker intervals.
+Verification and initial announces took 0.524 s (0.459 CPU s). The tracker
+saw **203,820** regular announces and heard again from every seed.
+No peer connected. The daemon used **0.3794%** of one core and
+**3.14 MiB per 1,000 seeds** above the empty process (33,803 vs 1,653 KiB).
+Both figures met the proposed limits for this workload.
+
+The first two snapshots after idle took 23.9 and 23.7 ms. The CLI
+returned all 10,000 rows in 32.9 ms. Daemon SHA-256:
+`6fc8d4320894253f2588aae284771538c5bb65bd250df60f257f419069281c76`.
+The smaller hash tables and shorter verification phase make this a
+different workload from the 1 GiB images.
+
+```sh
+dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
+  build/typebtd --counts 10000 --announce --idle 1800 --cli build/typebt
+```
+
+### Startup experiments
+
+A separate series uses 10,000 small 32 KiB files. Readiness includes
+full verification and, where enabled, a successful start for each seed.
+Daemon CPU is cumulative at readiness. The first two comparisons are
+medians of three trials before and after queueing tracker wakeups.
+
+| Workload | Before, wall / CPU (s) | After, wall / CPU (s) |
+| --- | ---: | ---: |
+| Two pieces per seed, HTTP tracker | 1.098 / 0.894 | 0.624 / 0.523 |
+| Two pieces per seed, discovery off | 0.937 / 0.885 | 0.424 / 0.421 |
+
+A second change batches up to 256 adjacent v1 pieces per read and still
+checks each digest. On a dense fixture with 1,024 32-byte pieces per
+seed and discovery off, one trial went from 51.458 to 1.392 seconds
+(51.309 to 1.373 CPU seconds) for 10,240,000 pieces. At 1,000 seeds the
+same comparison went from 5.441 to 0.148 seconds. Tiny pieces expose
+per-read overhead. Typical 1 MiB pieces already exceed the 256 KiB batch
+limit.
+
+Daemon SHA-256, in order:
+
+- Before queueing: `7eacfc13c7c9a16f960b34b033feaff007127ddeb67151416641a2d771c4058e`
+- After queueing: `d6f3b96c9c03b8ce3ae486dc748a594834285c28c06f9536f298d1930f890878`
+- After batching: `0d70c62b7ab1278f1158d45687ca9ef2eb0aeddc41b219c25d6ba74d29038c84`
+
+```sh
+dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
+  build/typebtd --counts 10000 --announce --idle 2 --cli build/typebt
+dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
+  build/typebtd --counts 10000 --idle 2 --cli build/typebt
+dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
+  build/typebtd --dense --counts 1000 10000 --idle 2 --cli build/typebt
+```
+
+## Sustained replacement and replay
+
+One [turnover trial](README.md#sustained-cache-turnover) per piece size
+filled 128 MiB, replaced that working set five times, then replayed the
+last 128 MiB. The receiver checked all 896 MiB during the timed intervals.
+Each cell reports **MiB/s · sender CPU seconds/GiB · minor page faults**.
+
+| Piece | First fill | Five replacements | Resident replay |
+| --- | ---: | ---: | ---: |
+| 1 MiB | 343 · 1.849 · 32,727 | 412 · 1.364 · 0 | 743 · 0.356 · 0 |
+| 16 KiB | 174 · 2.842 · 32,750 | 249 · 1.964 · 82 | 659 · 0.346 · 0 |
+
+Logical reads equaled payload in the fill and replacement phases.
+Replay recorded zero reads. The sharp drop in faults after the initial
+fill suggests that the allocator already reuses resident pages. Faults
+do not count allocations. The release executable's SHA-256 was
+`d22676d17b55a88cdd82ebe408b2b3ee1012809cc8dd5148098214c79e6c76e5`.
+
+The [storage probes](fill.md) measured three rotated trials per probe
+on warm data. At 16 KiB, median root traversal alone cost 0.197 CPU s/GiB
+and the complete verified fill cost 1.006. With a reusable buffer the
+verified path cost 1.017. At 1 MiB those numbers were 0.003, 0.739 and
+0.726. The probes overlap and exclude cache management and networking.
+The next experiment measures traversal in the end-to-end turnover test.
+
+```sh
+dogrun --no-cache --packages python3 -- python3 -I -B bench/turnover.py \
+  build/typebt --turnovers 5 --piece-kib 1024
+dogrun --no-cache --packages python3 -- python3 -I -B bench/turnover.py \
+  build/typebt --turnovers 5 --piece-kib 16
+```
+
+### Keeping a directory open for one send turn
+
+The seed now opens the payload root on the first direct cache miss in a
+peer's send turn. It can reuse that directory for up to 16 block requests
+and a proof step. It closes the directory before returning to the poller,
+including on backpressure or errors. Each miss still opens the payload
+file, checks its identity before and after the read and verifies the piece.
+If an ancestor moves, that turn can finish against the original directory.
+The next turn resolves the path again without following symlinks.
+
+Twelve paired trials per piece size alternated the order of the two
+release builds and rotated the piece sizes. Each trial filled 128 MiB,
+replaced it three times and replayed the last 128 MiB. The table shows
+the medians across trials. CPU change is the median of the **paired**
+percentage changes, calculated before rounding. Replacement rates use
+the total time to serve all three windows.
+
+| Piece | Replacement CPU s/GiB, before → after | Paired CPU change | Replacement MiB/s, before → after | Pairs with lower CPU |
+| --- | ---: | ---: | ---: | ---: |
+| 16 KiB | 1.361 → 1.083 | −21.0% | 691 → 824 | 12/12 |
+| 64 KiB | 0.993 → 0.974 | −3.3% | 918 → 917 | 9/12 |
+| 1 MiB | 1.059 → 1.076 | +1.0% | 587 → 570 | 5/12 |
+
+First-fill CPU changed by −16.4%, −3.2% and +0.9%, respectively. Replay
+never opened the root and was noisy: +2.5%, −2.7% and +9.6% paired CPU.
+For 1 MiB replay, median throughput fell from 971 to 930 MiB/s and the
+sender's median wait on the run queue rose from 0.3 to 6.6 ms. These
+results support a gain on small pieces. There is no clear gain on 1 MiB
+pieces. The host was shared and another library check ran concurrently.
+In all 360 intervals, logical reads equaled payload on fill and
+replacement and were zero on replay. The receiver checked every block.
+
+Release CLI SHA-256:
+
+- Before: `787d29c405e7f5cc11fc22b672f003a0b1236383d46ae51c26a96d242e571166`
+- After: `da564b9cb45a3d1643f8034f08b1220921f54c816e980429af96356c9762856d`
+
+```sh
+dogrun --no-cache --packages python3 -- python3 -I -B bench/turnover.py \
+  build/typebt --turnovers 3 --piece-kib 16
+```
+
+Repeat with `--piece-kib 64` and `--piece-kib 1024` on both revisions.
