@@ -143,6 +143,37 @@ dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
   --deadline 21600 --cli build/typebt
 ```
 
+### Sparse images with tracker IDs
+
+The [binary ID workload](#per-transfer-tracker-identity) also passed
+with 10,000 sparse 1 GiB images. The release daemon verified all
+10,737,418,240,000 logical bytes and completed initial announces in
+6,005.77 s (5,926.00 CPU s). Only 40,960,000 payload bytes occupied
+filesystem blocks. The run measures hashing and scheduling on sparse
+data; physical read amplification remains unmeasured.
+
+All 10,000 seeds returned the right tracker ID during the following
+30 minutes. The tracker saw 209,383 regular announces. The daemon used
+7.824 CPU seconds, **0.4347%** of one core. All 31 samples showed nine
+descriptors. PSS ranged from 33,723 to 33,732 KiB and ended at 33,725
+against 1,969 KiB empty: **3.10 MiB per 1,000 seeds**. Both idle
+budgets held. The earlier run without IDs reached readiness 105 s
+sooner and used 2.62 MiB per 1,000 seeds. The builds differ, so this
+comparison cannot attribute either change to the tracker IDs alone.
+
+Two 8,550,769-byte snapshots took 34.9 and 24.7 ms. PSS after the
+second reached 45,917 KiB. CLI status returned all rows in 37.4 ms.
+Release SHA-256:
+
+- Daemon: `2bf22ec190fd95d098a5272f31084520dd9016248fd36461b1d74852a9e1344b`
+- CLI: `c71824dbed453e1bb660342cdc2c7f411bf144bb5720868011a403829d81e083`
+
+```sh
+dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
+  build/typebtd --images --counts 10000 --announce --tracker-ids \
+  --idle 1800 --deadline 21600 --cli build/typebt
+```
+
 ### Small files with regular tracker traffic
 
 After both changes, a separate 30-minute test used 10,000 single-file
@@ -191,6 +222,52 @@ dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
 for seconds in 125 250; do
   dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
     build/typebtd --counts 10000 --announce --tracker-ids --idle "$seconds"
+done
+```
+
+### HTTPS with a fresh connection per announce
+
+The [library test](library.md#tracker-and-verification) used 10,000
+32 KiB seeds, binary tracker IDs and 60–119 s intervals. Each row is
+one run, in order. **The HTTPS daemon spent 5.51–5.84% of a core on a
+library with no peers**, above the proposed 0.5% budget. It opened a
+new TLS connection for every regular announce.
+
+| Transport | Ready wall / CPU (s) | Regular announces in 250 s | CPU (% of one core) | Extra MiB per 1,000 seeds | Confirmed replies through final check |
+|---|---:|---:|---:|---:|---:|
+| HTTPS | 4.839 / 4.595 | 24,542 | 5.8386 | 3.925 | 35,021 |
+| HTTP | 0.651 / 0.524 | 24,534 | 0.4304 | 3.869 | 34,864 |
+| HTTP | 0.646 / 0.542 | 24,534 | 0.3612 | 3.874 | 34,863 |
+| HTTPS | 4.779 / 4.544 | 24,571 | 5.5150 | 3.924 | 35,033 |
+
+Ready includes verification and the first successful announce for
+every seed. The next 250 s measure daemon CPU during regular tracker
+traffic. PSS is the increase over an empty process at the end of that
+window. All four windows ended with nine descriptors. Every seed
+returned its own tracker ID. The final counts include startup, snapshots
+and a second, five-second window; the harness checked responses per
+seed. Both viewer snapshots and CLI status returned all 10,000 rows.
+
+The tracker shared the host with the daemon. HTTP ran serially; HTTPS
+used 16 workers with `TCP_NODELAY` and a temporary CA. The comparison
+includes the different server behavior. A separate 125 s pilot on an
+earlier build measured 0.3361% over HTTP and 4.9550% over HTTPS, with
+10,516 and 10,583 regular announces. The shorter window captured fewer
+announces per second.
+
+Release daemon SHA-256:
+`9712554f9bdb3ded91332a7e9383a4d05e0e16026864f5afbcd8eaa299eebd61`
+(250 s) and
+`21b51bee2b7411fbbaf4cdf161daf18ea119941fa71fe5349fded93926e67460`
+(125 s). Both used Blood 0.0.28 and OpenSSL 3.5.9.
+
+```sh
+for transport in https http http https; do
+  flags=()
+  if [[ $transport == https ]]; then flags+=(--https); fi
+  dogrun --no-cache --packages python3,openssl -- python3 -I -B bench/library.py \
+    build/typebtd --counts 10000 --announce --tracker-ids "${flags[@]}" \
+    --idle 250 --cli build/typebt
 done
 ```
 
