@@ -100,7 +100,7 @@ include control polling. A very small fixture can finish before the kill;
 the driver reports this as a failed trial.
 
 [Development scorecard](scorecard.md) · [Library scale](library.md) ·
-[Merkle proof replay](proofs.md)
+[Merkle proof replay](proofs.md) · [Concurrent TCP uploads](fanout.md)
 
 ## Sustained cache turnover
 
