@@ -36,6 +36,19 @@ the known listener and one-sided discovery. It compares all files with
 the source, then rechecks them with TypeBT and a fresh qBittorrent
 profile. This covers loopback TCP; VPN routing needs a separate lab.
 
+The [IPv6 µTP test](../tests/reference_ipv6_utp.py) exercises the same
+three roles through a UDP-only relay on `::1`. It records the initial SYN,
+its acknowledgement and the two real endpoints. It reconstructs both
+BitTorrent handshakes and checks every payload byte in PIECE frames.
+Each role runs clean and with loss, duplication and reordering. The
+outbound seed also sends a 524,325-byte single file while the relay
+changes the UDP ceiling from 1,452 to 1,232 bytes and back, once with
+an intentional loss at the transition. Six repetitions of all eight
+cases passed, including rechecks by both clients. TypeBT stayed at or
+below 1,220 bytes during those changes. The test exercises recovery from
+the lost packet; the ceiling alone dropped no datagrams. The relay
+changes its filter while the actual loopback interface MTU stays fixed.
+
 [Direct Transmission downloads](../tests/reference_transmission.py) use
 a peer learned from an earlier handshake between two empty downloaders.
 The test inspects Transmission's saved endpoint, leaves its resume file
@@ -182,6 +195,8 @@ reverse-MTU gaps:
 ```sh
 dogrun --no-cache --packages python3,qbittorrent-nox -- \
   python3 -I -B tests/reference_ipv6.py build/typebt
+dogrun --no-cache --packages python3,qbittorrent-nox -- \
+  python3 -I -B tests/reference_ipv6_utp.py build/typebt
 dogrun --no-cache --packages python3,transmission_4 -- \
   python3 -I -B tests/reference_transmission.py build/typebt
 dogrun --no-cache --packages python3,transmission_4 -- \

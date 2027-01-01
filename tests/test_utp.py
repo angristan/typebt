@@ -54,10 +54,12 @@ def packet(raw):
 
 
 @contextmanager
-def endpoint():
+def endpoint(host=HOST):
     # Keep the same-numbered TCP port bound but never listening. No TCP relay.
-    with socket.socket() as guard, socket.socket(type=socket.SOCK_DGRAM) as udp:
-        guard.bind((HOST, 0))
+    check(host in (HOST, "::1"), "relay requires numeric loopback")
+    family = socket.AF_INET6 if host == "::1" else socket.AF_INET
+    with socket.socket(family) as guard, socket.socket(family, socket.SOCK_DGRAM) as udp:
+        guard.bind((host, 0))
         udp.bind(guard.getsockname())
         udp.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
         yield udp
@@ -68,7 +70,9 @@ class Relay:
 
     def __init__(self, sock, target, seed_dials, profile):
         self.sock = sock
-        self.target = (HOST, target)
+        host = sock.getsockname()[0] if sock is not None else HOST
+        check(host in (HOST, "::1"), "relay requires numeric loopback")
+        self.target = (host, target)
         self.dialer = None
         self.seed_dials = seed_dials
         self.profile = profile
@@ -100,12 +104,15 @@ class Relay:
 
     def receive(self):
         raw, sender = self.sock.recvfrom(65535)
-        check(sender[0] == HOST, "non-loopback datagram")
+        sender = sender[:2]  # Omit IPv6 flow information and scope ID on ::1.
+        check(sender[0] == self.target[0], "unexpected datagram address")
         kind, cid, seq, ack, body = packet(raw)
         outgoing = sender != self.target
         if self.dialer is None:
             check(outgoing and kind == SYN, "expected dialer's µTP SYN")
             self.dialer, self.cid, self.syn = sender, cid, seq
+        if kind == SYN:
+            check(outgoing and seq == self.syn, "unexpected µTP SYN")
         check(not outgoing or sender == self.dialer, "unexpected UDP source")
         if kind != RESET:
             expected = (self.cid + int(outgoing and kind != SYN)) & 65535
@@ -219,6 +226,23 @@ def verify_files(root, fixture):
 
 
 class ObserverTests(unittest.TestCase):
+    def test_ipv6_relay_requires_the_same_dialer_and_syn(self):
+        with endpoint("::1") as sender, endpoint("::1") as relay, endpoint("::1") as receiver:
+            observer = Relay(relay, receiver.getsockname()[1], True, "clean")
+            relay.settimeout(1)
+            receiver.settimeout(1)
+            syn = struct.pack("!BBH12xHH", SYN * 16 + 1, 0, 9, 15, 0)
+            sender.sendto(syn, relay.getsockname())
+            observer.receive()
+            self.assertEqual(receiver.recv(65535), syn)
+            self.assertEqual(observer.dialer, sender.getsockname()[:2])
+            receiver.sendto(syn, relay.getsockname())
+            with self.assertRaisesRegex(ValueError, "unexpected µTP SYN"):
+                observer.receive()
+            sender.sendto(syn[:-4] + struct.pack("!HH", 16, 0), relay.getsockname())
+            with self.assertRaisesRegex(ValueError, "unexpected µTP SYN"):
+                observer.receive()
+
     def test_only_complete_piece_frames_are_evidence(self):
         frame = struct.pack("!IBII", 12, 7, 3, 10) + b"abc"
         other = struct.pack("!IB", 1 + len(frame), 20) + frame

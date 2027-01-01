@@ -50,6 +50,7 @@ fi
 if [[ ${TYPEBT_REFERENCE:-0} == 1 ]]; then
   python3 -I -B tests/reference_clients.py all build/typebt
   python3 -I -B tests/reference_ipv6.py build/typebt
+  python3 -I -B tests/reference_ipv6_utp.py build/typebt
   python3 -I -B tests/reference_swarm.py build/typebtd build/typebt build/index.html
   python3 -I -B tests/reference_swarm_v2.py build/typebtd build/typebt build/index.html
   python3 -I -B tests/reference_swarm_utp.py build/typebtd build/typebt build/index.html

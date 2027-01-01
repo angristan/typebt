@@ -74,7 +74,7 @@ def tracker(target):
 
 
 @contextmanager
-def qb(home, root, fixture, *, download=False, target=None):
+def qb(home, root, fixture, *, download=False, target=None, utp=False):
     home.mkdir()
     with tracker(target) as (url, records):
         meta = home / "fixture.torrent"
@@ -82,7 +82,7 @@ def qb(home, root, fixture, *, download=False, target=None):
         with socket.create_server((HOST, 0), family=socket.AF_INET6) as peer, listen() as web:
             port = peer.getsockname()[1]
             args = clients.client_command("qbittorrent", home, root, meta, port,
-                                          web.getsockname()[1], peer_host=HOST)
+                                          web.getsockname()[1], peer_host=HOST, utp=utp)
         with clients.process(args, home) as proc:
             clients.wait_for(proc, lambda: records, "IPv6 tracker announce")
             first = records[0]
@@ -140,6 +140,20 @@ def seed_port(seed):
     return int(match[1])
 
 
+def recheck(binary, base, meta, dest, fixture, *, utp=False):
+    data = clients.read_files(dest, fixture)
+    check(data is not None, "missing or wrongly sized file")
+    fixture.verify(data)
+    with clients.process([binary, "verify", meta, dest, "--json"], base,
+                         stdout=subprocess.PIPE) as verify:
+        report = json.loads(verify.communicate(timeout=clients.LIMIT)[0])
+        check(verify.returncode == 0 and report["bytes_read"] == report["verified_bytes"] == len(data),
+              "TypeBT disk recheck failed")
+    with qb(base / "recheck", dest, fixture, utp=utp):
+        pass
+    print(f"  {len(data)} bytes verified; fresh TypeBT and qBittorrent rechecks OK", flush=True)
+
+
 def transfer(binary, mode):
     fixture = Fixture()
     with tempfile.TemporaryDirectory() as tmp:
@@ -193,16 +207,7 @@ def transfer(binary, mode):
         check(len(dials) == 1, f"expected one new IPv6 TCP connection, got {dials}")
         dial = dials.pop()
         print(f"{mode}: dial {roles}: [::1]:{dial} -> [::1]:{port}", flush=True)
-        data = clients.read_files(dest, fixture)
-        check(data is not None, "missing or wrongly sized file")
-        fixture.verify(data)
-        with clients.process([binary, "verify", meta, dest, "--json"], base,
-                             stdout=subprocess.PIPE) as verify:
-            report = json.loads(verify.communicate(timeout=clients.LIMIT)[0])
-            check(verify.returncode == 0 and report["bytes_read"] == report["verified_bytes"] == len(data),
-                  "TypeBT disk recheck failed")
-        with qb(base / "recheck", dest, fixture):
-            print(f"  {len(data)} bytes verified; fresh TypeBT and qBittorrent rechecks OK", flush=True)
+        recheck(binary, base, meta, dest, fixture)
 
 
 if __name__ == "__main__":
