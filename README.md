@@ -27,9 +27,11 @@ on one Linux host, over loopback with a warm OS cache.
 
 | Upload (MiB/s) | First | Repeat |
 | :--- | ---: | ---: |
-| TypeBT [a75631d](https://github.com/angristan/typebt/commit/a75631d52ab98140232c6b58b3dbbb74cbc6624c) | 717.0 | 3879.8 |
-| qBittorrent 5.3.1 | 586.5 | 565.3 |
-| Transmission 4.1.4 | 136.7 | 137.0 |
+| TypeBT | 717.0 | 3879.8 |
+| qBittorrent | 586.5 | 565.3 |
+| Trans&shy;mission | 136.7 | 137.0 |
+
+*TypeBT [a75631d](https://github.com/angristan/typebt/commit/a75631d52ab98140232c6b58b3dbbb74cbc6624c) · qBittorrent 5.3.1 with libtorrent 2.1.3 · Transmission 4.1.4*
 
 TypeBT kept the whole file in its 128 MiB piece pool and served the second
 pass from memory. Median logical reads on that pass were **0 B** for TypeBT
@@ -50,7 +52,7 @@ page shared with other processes.
 | :--- | ---: | ---: |
 | TypeBT | 2.07 | 66,781 |
 | qBittorrent | 2.39 | 32,563 |
-| Transmission | 1.15 | 9,342 |
+| Trans&shy;mission | 1.15 | 9,342 |
 
 </details>
 
