@@ -19,6 +19,11 @@ pub struct PriorityChange {
     pub version: str
 }
 
+@derive(std.Json)
+pub struct ActionVersion {
+    pub version: str
+}
+
 pub fn import_route(path: str) -> bool {
     path == "/v1/transfers" || path == "/v1/transfers/paused"
 }

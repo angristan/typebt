@@ -25,7 +25,16 @@ priv fn show_files(body: [u8]) needs { std.sys.Stdio } fails { std.json.Bad, std
     let files = page.field("files")?
     if page.opt_str("priority_version")? is .Some(version) {
         if !control.hex(version, 16) { fail std.sys.io(.Invalid, "file priority version") }
-        std.sys.Stdio.write_out("Version $version · Priority changes the order. All files download.\n")?
+        let advice = if page.bool_or("can_select_files", false)? {
+            "Choose files with skip. Resume or recheck locks your selection."
+        } else { "File selection is locked. Priority changes the order." }
+        std.sys.Stdio.write_out("Version $version · $advice\n")?
+    }
+    if page.opt_field("selection")? is .Some(s) {
+        let selected = s.field("selected_bytes")?.as_u64()?
+        let required = s.field("required_bytes")?.as_u64()?
+        let skipped = s.field("skipped_files")?.as_u64()?
+        std.sys.Stdio.write_out("$selected bytes selected · $required bytes in whole pieces · $skipped files skipped\n")?
     }
     std.sys.Stdio.write_out("Index\tPriority\tBytes\tPath\n")?
     while files.next_elem()? is .Some(f) {
@@ -37,7 +46,7 @@ priv fn show_files(body: [u8]) needs { std.sys.Stdio } fails { std.json.Bad, std
         if priority != "-" && session.Priority.parse(priority).is_none() {
             fail std.sys.io(.Invalid, "file priority")
         }
-        let label = if pad { "padding" } else { priority }
+        let label = if pad { "padding" } else if f.bool_or("skipped", false)? { "skip" } else { priority }
         std.sys.Stdio.write_out("$index\t$label\t$size\t${std.json.encode(path)}\n")?
         index += 1
     }

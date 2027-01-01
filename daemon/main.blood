@@ -103,7 +103,7 @@ priv fn run_control(state: str, mut lib: Library, mut engine: session.Engine,
     // Both control listeners must be ready before upgrading the session.
     // No requests, announces or peer handshakes run before the durable save.
     if engine.interface_required() && lib.manifest.interface.is_empty() {
-        lib.manifest.version = 2
+        lib.manifest.version = if lib.manifest.version == 3 { 4 } else { 2 }
         lib.manifest.interface = "lo"
         save(mut lib)?
     }

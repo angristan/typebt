@@ -41,7 +41,7 @@ priv fn rgb(n: u32) -> ui.Color { ui.Color.from_rgb(n, 1.0) }
 
 priv fn tint(s: State, state: str) -> u32 {
     match state {
-        "seeding" | "complete" => s.colors.up
+        "seeding" | "complete" | "sharing" => s.colors.up
         "downloading" => s.colors.down
         "checking" => s.colors.check
         "error" => s.colors.alert
@@ -145,7 +145,7 @@ priv fn rail(s: State, mut v: ui.View<Msg>) {
             let f = filters[i]
             let active = s.filter == f
             let count: u64 = 0
-            for t in s.data.transfers { if f == "all" || f == t.state { count += 1 } }
+            for t in s.data.transfers { if in_filter(f, t.state) { count += 1 } }
             let st = v.style(ui.Style { bg: .Some(rgb(if active { s.colors.active } else { s.colors.rail })), hover_bg: .Some(rgb(s.colors.hover)), radius: 6.0 })
             v.row(f, ui.Box { h: .fixed(36.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), gap: 8.0, style: st }) { mut v =>
                 v.on_click(.Filter(f.clone()))
@@ -190,11 +190,12 @@ priv fn heading(s: State, mut v: ui.View<Msg>, key: str, name: str, width: f32) 
 priv fn columns(s: State, mut v: ui.View<Msg>, wide: bool, t: Option<view Transfer>) {
     if t is .Some(item) {
         cell(mut v, "name", item.name, 0.0, s.colors.ink, 14.0)
-        if wide { cell(mut v, "size", bytes(item.size), 88.0, s.colors.muted) }
+        if wide { cell(mut v, "size", bytes(selected_bytes(item)), 88.0, s.colors.muted) }
         v.row("progress", ui.Box { w: .fixed(146.0), align: .Center, gap: 8.0 }) { mut v =>
             v.row("track", ui.Box { w: .fixed(76.0), h: .fixed(5.0), style: fill(mut v, s.colors.rest) }) { mut v =>
-                if item.size > 0 && item.verified_bytes > 0 {
-                    let bar = 76.0 * item.verified_bytes.to_f32() / item.size.to_f32()
+                let total = required_bytes(item)
+                if total > 0 && item.verified_bytes > 0 {
+                    let bar = 76.0 * item.verified_bytes.to_f32() / total.to_f32()
                     v.rect("bar", ui.Box { w: .fixed(bar), h: .Fill, style: fill(mut v, tint(s, item.state)) })
                 }
             }

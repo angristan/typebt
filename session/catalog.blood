@@ -51,7 +51,7 @@ pub fn Engine.compact_seed(mut e: Engine, i: u64) {
     e.metadata_bytes -= e.jobs[i].cost
     e.jobs[i].order = .None
     e.jobs[i].reserved = []
-    e.jobs[i].priority_version = ""
+    e.jobs[i].file_choices = false
     e.jobs[i].meta.index_hashes()
     e.jobs[i].cost = e.jobs[i].meta.resident_cost() + e.jobs[i].metadata_path.len() + current_cost(e.jobs[i])
     e.metadata_bytes += e.jobs[i].cost

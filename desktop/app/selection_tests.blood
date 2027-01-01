@@ -1,0 +1,256 @@
+namespace ribbon
+
+priv fn subset_snapshot() -> str {
+    let extra = r#""can_select_files":true,"selection":{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","selected_bytes":150,"required_bytes":200,"required_pieces":2,"skipped_files":1},"priority_version":"0123456789abcdef","file_count":2,"files":[{"path":"omit","length":150,"offset":0,"padding":false,"skipped":true,"priority":"skip"},{"path":"sample","length":150,"offset":150,"padding":false,"priority":"normal"}]"#
+    example().replace(r#""file_count":1,"files":[{"path":"sample","length":300,"offset":0,"padding":false}]"#, extra)
+        .replace("downloading", "paused")
+}
+
+test "selection metadata, coverage and skipped entries must agree" {
+    let body = subset_snapshot()
+    let assert .Some(snap) = decode(body)
+    let t = snap.transfers[0]
+    assert t.can_select_files && t.files[0].skipped && progress(t) == "50%"
+    assert file_summary(t) == "150 B of 300 B selected · 1 file skipped"
+    assert file_hint(t).contains("2 whole pieces required (200 B)")
+    let full = fixture()
+    let other = full.data.transfers[0].clone()
+    other.verified_bytes = 120
+    assert compare(t, other, "size", false) is .Less
+    assert compare(t, other, "progress", false) is .Greater
+    assert compare(t, other, "progress", true) is .Less
+    assert decode(body.replace("aaaaaaaa", "AAAAAAAa")).is_none()
+    assert decode(body.replace("aaaaaaaa", "a")).is_none()
+    assert decode(body.replace("paused", "downloading")).is_none()
+    assert decode(body.replace(r#""priority_version":"0123456789abcdef","#, "")).is_none()
+    assert decode(body.replace(r#""selected_bytes":150"#, r#""selected_bytes":0"#)).is_none()
+    assert decode(body.replace(r#""required_bytes":200"#, r#""required_bytes":149"#)).is_none()
+    assert decode(body.replace(r#""required_bytes":200"#, r#""required_bytes":301"#)).is_none()
+    assert decode(body.replace(r#""verified_bytes":100"#, r#""verified_bytes":201"#)).is_none()
+    assert decode(body.replace(r#""verified_pieces":1"#, r#""verified_pieces":3"#)).is_none()
+    assert decode(body.replace(r#""required_pieces":2"#, r#""required_pieces":4"#)).is_none()
+    assert decode(body.replace(r#""skipped_files":1"#, r#""skipped_files":0"#)).is_none()
+    assert decode(body.replace(r#""skipped":true,"#, "")).is_none()
+    assert decode(body.replace(r#""priority":"skip""#, r#""priority":"low""#)).is_none()
+    assert decode(body.replace(r#""padding":false,"skipped""#, r#""padding":true,"skipped""#)).is_none()
+    assert decode(body.replace(r#""length":150,"offset":0"#, r#""length":0,"offset":0"#)).is_none()
+    assert decode(example().replace("downloading", "sharing")).is_none()
+}
+
+test "a small omission does not show two identical rounded sizes" {
+    let assert .Some(snap) = decode(subset_snapshot())
+    let t = snap.transfers[0].clone()
+    let assert .Some(sel) = t.selection
+    t.size = 129 * 16384
+    sel.selected_bytes = 128 * 16384
+    t.selection = .Some(move sel)
+    assert file_summary(t) == "2.0 MiB selected · 1 file skipped"
+}
+
+test "a queued first resume or recheck cannot lock a different selection" {
+    let assert .Some(snap) = decode(subset_snapshot())
+    let changed = snap.clone()
+    changed.transfers[0].selection = .None
+    changed.transfers[0].files[0].skipped = false
+    changed.transfers[0].files[0].priority = .Some("normal")
+    for action in ["resume", "recheck"] {
+        let s = State {}
+        accept(mut s, snap.clone(), 10)
+        update(mut s, .Change(s.selected.clone(), action.clone()))
+        let assert .Some(request) = s.queued
+        assert request.body == r#"{"version":"0123456789abcdef"}"#
+        accept(mut s, changed.clone(), 11)
+        assert s.queued.is_none() && s.notice.contains("cancelled")
+    }
+    let old = State {}
+    accept(mut old, move snap, 10)
+    update(mut old, .Open(.Confirm(old.selected.clone())))
+    update(mut old, .Change(old.selected.clone(), "remove"))
+    let assert .Some(removal) = old.queued
+    assert removal.body.is_empty()
+}
+
+test "a pending page change preserves the reviewed action version even for a locked subset" {
+    let requests = std.sync.Channel.new<Request>(1)
+    defer requests.release()
+    let sink = requests.sink()
+    defer sink.release()
+    let replies = std.sync.Channel.new<Reply>(1)
+    defer replies.release()
+    let locked = subset_snapshot().replace(r#""can_select_files":true,"#, r#""action_version":"0123456789abcdef","#)
+    let assert .Some(snap) = decode(locked)
+    assert decode(locked.replace("action_version\":\"0", "action_version\":\"1")).is_none()
+    assert decode(locked.replace("action_version\":\"0", "action_version\":\"Z")).is_none()
+    snap.transfers[0].files.clear()
+    snap.transfers[0].files_deferred = true
+    snap.transfers[0].file_count = 129
+    for action in ["resume", "recheck"] {
+        let s = State {}
+        accept(mut s, snap.clone(), 10)
+        update(mut s, .Open(.Files))
+        let _ = pump(mut s, sink, replies, 11)
+        assert requests.try_recv() is .Ok(req) && req.page
+        update(mut s, .Change(s.selected.clone(), action.clone()))
+        update(mut s, .Page(128))
+        assert replies.try_send(.PageFailed).is_ok()
+        let _ = pump(mut s, sink, replies, 12)
+        let assert .Ok(sent) = requests.try_recv()
+        assert s.writing && s.page_error.is_empty()
+        assert sent.path == "transfers/${s.selected}/$action"
+        assert sent.body == r#"{"version":"0123456789abcdef"}"#
+    }
+}
+
+test "a replacement cancels an open removal confirmation even without priorities" {
+    let s = fixture()
+    s.data.transfers[0].action_version = .Some("0000000000000000")
+    let id = s.selected.clone()
+    update(mut s, .Open(.Confirm(id.clone())))
+    assert s.panel is .Confirm
+    let snap = s.data.clone()
+    snap.transfers[0].action_version = .Some("1111111111111111")
+    accept(mut s, move snap, 22)
+    update(mut s, .Change(id.clone(), "remove"))
+    assert s.queued.is_none() && s.notice.contains("Review") && s.panel is .Activity
+    update(mut s, .Open(.Confirm(id.clone())))
+    update(mut s, .Change(move id, "remove"))
+    let assert .Some(req) = s.queued
+    assert req.body == r#"{"version":"1111111111111111"}"#
+}
+
+test "skip and restore use the existing priority endpoint only while selection is open" {
+    let assert .Some(snap) = decode(subset_snapshot())
+    let s = State {}
+    accept(mut s, snap.clone(), 10)
+    update(mut s, .Open(.Files))
+    let id = s.selected.clone()
+    let version = "0123456789abcdef"
+    let scene = ui.Scene.open<Msg>(256, 960.0, 640.0)
+    let shell = ui.FakeShell {}
+    let details = ui.key("root").child("main").child("inspector").child("details-$id-0")
+    let row = details.child("file-0")
+    let options = row.child("priority-$version")
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let assert .Some(skip) = scene.rect_of(options.child("skip"))
+    let assert .Some(area) = scene.rect_of(details)
+    assert skip.x + skip.w <= area.x + area.w && skip.y + skip.h <= area.y + area.h
+    for level in ["low", "normal", "high"] {
+        let change = Priority { index: 0, priority: level.clone(), version: version.clone() }
+        update(mut s, .Priority(id.clone(), s.generation, change.clone()))
+        let assert .Some(req) = std.mem.replace(mut s.queued, .None)
+        assert req.path == "transfers/$id/priority" && req.body == std.json.encode(change)
+    }
+    let all = snap.clone()
+    all.transfers[0].selection = .None
+    all.transfers[0].files[0].skipped = false
+    all.transfers[0].files[0].priority = .Some("normal")
+    accept(mut s, all.clone(), 11)
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let x = skip.x + 5.0
+    let y = skip.y + 5.0
+    scene.input_with(mut s, .Down { x, y }, draw, on)
+    scene.input_with(mut s, .Up { x, y }, draw, on)
+    let assert .Some(req) = s.queued
+    assert req.body == r#"{"index":0,"priority":"skip","version":"0123456789abcdef"}"#
+    all.transfers[0].can_select_files = false
+    accept(mut s, move all, 12)
+    assert s.queued.is_none()
+    update(mut s, .Priority(id.clone(), s.generation, Priority { index: 0, priority: "skip", version: version.clone() }))
+    assert s.queued.is_none()
+    s.viewer = true
+    accept(mut s, move snap, 13)
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert scene.rect_of(options).is_none() && scene.rect_of(row.child("skipped")).is_some()
+    update(mut s, .Priority(id.clone(), s.generation, Priority { index: 0, priority: "normal", version: version.clone() }))
+    assert s.queued.is_none()
+}
+
+test "locked skipped files stay static through download, pause and publication" {
+    let body = subset_snapshot().replace(r#""can_select_files":true,"#, "")
+    let assert .Some(snap) = decode(body.replace("paused", "downloading"))
+    let s = State {}
+    accept(mut s, snap.clone(), 10)
+    update(mut s, .Open(.Files))
+    let id = s.selected.clone()
+    let scene = ui.Scene.open<Msg>(256, 960.0, 640.0)
+    let shell = ui.FakeShell {}
+    let details = ui.key("root").child("main").child("inspector").child("details-$id-0")
+    let options = "priority-0123456789abcdef"
+    for state in ["downloading", "paused"] {
+        snap.transfers[0].state = state.clone()
+        accept(mut s, snap.clone(), 11)
+        scene.invalidate()
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+        assert scene.rect_of(details.child("file-0").child("skipped")).is_some()
+        assert scene.rect_of(details.child("file-0").child(options)).is_none()
+        assert scene.rect_of(details.child("file-1").child(options).child("skip")).is_none()
+        let change = Priority { index: 0, priority: "high", version: "0123456789abcdef" }
+        update(mut s, .Priority(id.clone(), s.generation, change.clone()))
+        assert s.queued.is_none()
+        change.index = 1
+        update(mut s, .Priority(id.clone(), s.generation, move change))
+        assert s.queued.is_some()
+        s.queued = .None
+    }
+    let published = body.replace("paused", "sharing").replace(r#""priority_version":"0123456789abcdef","#, "")
+        .replace(r#","priority":"skip""#, "").replace(r#","priority":"normal""#, "")
+        .replace(r#""verified_bytes":100"#, r#""verified_bytes":200"#).replace(r#""verified_pieces":1"#, r#""verified_pieces":2"#)
+    let assert .Some(shared) = decode(published)
+    accept(mut s, move shared, 12)
+    update(mut s, .Filter("complete"))
+    assert s.selected == id && !in_filter("seeding", "sharing")
+    assert progress(s.data.transfers[0]) == "100%" && file_hint(s.data.transfers[0]).starts_with("Locked")
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert scene.rect_of(details.child("file-0").child("skipped")).is_some()
+    assert scene.rect_of(details.child("file-1").child(options)).is_none()
+    for action in ["pause", "recheck"] {
+        update(mut s, .Change(id.clone(), action.clone()))
+        let assert .Some(req) = std.mem.replace(mut s.queued, .None)
+        assert req.path == "transfers/$id/$action"
+    }
+}
+
+test "selection identity and lock changes invalidate pages, late replies and queued edits" {
+    let assert .Some(snap) = decode(subset_snapshot())
+    let page = FilePage { offset: 0, file_count: 2, priority_version: .Some("0123456789abcdef"),
+        can_select_files: true, selection: snap.transfers[0].selection.clone(), files: snap.transfers[0].files.clone() }
+    snap.transfers[0].files.clear()
+    snap.transfers[0].files_deferred = true
+    let s = State {}
+    accept(mut s, snap.clone(), 10)
+    update(mut s, .Open(.Files))
+    s.fetching = .Some(requested_page(s))
+    receive(mut s, .Files(page.clone()), 11)
+    assert !need_page(s) && s.page.is_some()
+    let change = Priority { index: 1, priority: "high", version: "0123456789abcdef" }
+    let old = s.generation
+    update(mut s, .Priority(s.selected.clone(), old, change.clone()))
+    assert s.queued.is_some()
+    let assert .Some(sel) = snap.transfers[0].selection
+    let updated = sel.clone()
+    updated.id = std.text.repeat("b", 64)
+    snap.transfers[0].selection = .Some(updated.clone())
+    accept(mut s, snap.clone(), 12)
+    assert need_page(s) && s.queued.is_none()
+    s.fetching = .Some(requested_page(s))
+    receive(mut s, .Files(page.clone()), 13)
+    assert !s.page_error.is_empty()
+    update(mut s, .Page(0))
+    page.selection = .Some(move updated)
+    s.fetching = .Some(requested_page(s))
+    snap.transfers[0].can_select_files = false
+    accept(mut s, move snap, 14)
+    receive(mut s, .Files(page.clone()), 15)
+    assert need_page(s) && s.page_error.is_empty() && !page_current(s.data.transfers[0], page)
+    page.can_select_files = false
+    s.fetching = .Some(requested_page(s))
+    receive(mut s, .Files(move page), 16)
+    assert !need_page(s) && s.page.is_some()
+    update(mut s, .Priority(s.selected.clone(), old, change.clone()))
+    assert s.queued.is_none()
+    update(mut s, .Priority(s.selected.clone(), s.generation, move change))
+    assert s.queued.is_some()
+}

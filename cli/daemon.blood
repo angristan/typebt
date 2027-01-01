@@ -56,7 +56,8 @@ priv fn command(args: [str]) -> Command needs { std.sys.Fs, std.sys.Stdio } fail
                 i += 1
                 offset = .Some(file_index(args[i])?)
             }
-            "--version" if args[0] == "priority" && i + 1 < args.len() && version.is_empty() => {
+            "--version" if (args[0] == "priority" || control.action(args[0])) &&
+                i + 1 < args.len() && version.is_empty() => {
                 i += 1
                 if !control.hex(args[i], 16) { fail Usage {} }
                 version = args[i].clone()
@@ -83,6 +84,8 @@ priv fn command(args: [str]) -> Command needs { std.sys.Fs, std.sys.Stdio } fail
         cmd.priority = .Some(control.PriorityChange {
             index: file_index(args[2])?, priority: args[3].clone(), version: move version
         })
+    } else if !version.is_empty() {
+        cmd.body = std.json.encode(control.ActionVersion { version: move version })
     }
     if add {
         if cmd.path == "/v1/transfers/paused" && opts.mode != "download" { fail Usage {} }
@@ -142,12 +145,18 @@ priv fn status(body: [u8]) needs { std.sys.Stdio } fails { std.json.Bad, std.sys
         let state = row.field("state")?.as_str()?
         let verified = row.field("verified_bytes")?.as_u64()?
         let size = row.field("size")?.as_u64()?
+        let progress = "$verified/$size bytes"
+        if row.opt_field("selection")? is .Some(s) {
+            let required = s.field("required_bytes")?.as_u64()?
+            let selected = s.field("selected_bytes")?.as_u64()?
+            progress = "$verified/$required required bytes · $selected of $size bytes selected"
+        }
         let peers = row.field("peers")?.as_u64()?
         let up = row.field("up_rate")?.as_u64()?
         let down = row.field("down_rate")?.as_u64()?
         let reason = row.field("reason")?.as_str()?
         let heading = if row.opt_field("heading")? is .Some(h) { "${h.as_str()?}: " } else { "" }
-        std.sys.Stdio.write_out("$id  $state  ${std.json.encode(name)}\n  $verified/$size bytes · $peers peers · ↓ $down B/s · ↑ $up B/s\n  $heading$reason\n")?
+        std.sys.Stdio.write_out("$id  $state  ${std.json.encode(name)}\n  $progress · $peers peers · ↓ $down B/s · ↑ $up B/s\n  $heading$reason\n")?
         if row.opt_field("io")? is .Some(io) { queue_status(io.decode<session.IoActivity>()?, reason)? }
         count += 1
     }

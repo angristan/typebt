@@ -34,9 +34,10 @@ commands load credentials from files.
 
 ## Requests
 
-Use one HTTP/1.1 request per connection. For an import or a priority edit
-send UTF-8 JSON with `Content-Type: application/json` and `Content-Length`
-in bytes. Leave the body empty for pause, resume, recheck and remove.
+Use one HTTP/1.1 request per connection. Send request bodies as UTF-8
+JSON with `Content-Type: application/json` and `Content-Length` in bytes.
+Imports and priority edits require a body. Pause, resume, recheck and
+remove accept an optional version.
 The server closes each connection. Chunked requests,
 upgrades and compressed bodies are unsupported.
 
@@ -47,7 +48,7 @@ upgrades and compressed bodies are unsupported.
 | `GET /metrics` | Prometheus text when `--metrics` is enabled |
 | `POST /v1/transfers` | `{"ok":true}` after saving and admitting the transfer |
 | `POST /v1/transfers/paused` | Imports a download in the paused state |
-| `POST /v1/transfers/ID/priority` | Saves a file's priority for future piece requests |
+| `POST /v1/transfers/ID/priority` | Saves a file's inclusion or request priority |
 | `POST /v1/transfers/ID/pause` | Stops transfer activity and records the paused state |
 | `POST /v1/transfers/ID/resume` | Resumes through a check of local data |
 | `POST /v1/transfers/ID/recheck` | Discards current piece trust and schedules verification |
@@ -76,15 +77,15 @@ The first three fields are required. For a file import, paths refer to the **dae
 filesystem, must be absolute and normalized under `--allow-root`, and must
 avoid symlinks. `root` must exist. Use `seed` to check existing content or
 `download` to stage a new payload under a free final name. Verification
-runs after acceptance unless you start paused. A daemon download starts
-seeding after publication.
+runs after acceptance unless you start paused. After publication the
+daemon reports `seeding` for the full torrent or `sharing` for a subset.
 
 When the snapshot advertises `paused_import: true`, send the same download
-body to **`POST /v1/transfers/paused`** to set priorities before fetching
-payload. The daemon saves the paused state with the import. It waits for
-resume before staging, discovery or payload exchange. A magnet still
-requires contacting its explicit peer to fetch and verify metadata. An
-explicit recheck can inspect local data while paused. Use the separate
+body to **`POST /v1/transfers/paused`** to choose files before fetching
+payload. The daemon saves the paused state with the import. Resume or
+recheck can create the stage. Discovery and payload exchange wait for
+resume. A magnet still requires contacting its explicit peer to fetch
+and verify metadata. Use the separate
 route so an older daemon can reject the request safely. Never fall back
 to an active import without the operator's agreement.
 
@@ -157,39 +158,94 @@ The 32 KiB request limit covers the entire encoded JSON body.
 A download with at least two nonempty payload files can have a custom
 order. While editing is available, the transfer and its file pages have a
 `priority_version` of 16 lowercase hex digits. Each eligible file includes
-`priority`: `high`, `normal` (the default) or `low`. Empty files and padding
-keep their positions in the list and have no setting. Viewers can inspect
-the order. Only operators can change it.
+`priority`: `high`, `normal` (the default), `low` or `skip`. Empty files
+and padding keep their positions and have no setting. Viewers can inspect
+the choices. Only operators can change them.
+
+**Choose files before starting.** Only a new, explicitly paused download
+can advertise `can_select_files: true`. While present, set `skip` to omit
+a nonempty payload file, or another priority to include it again. Keep at
+least one nonempty file; skipping the last returns 400. TypeBT preserves
+empty files and never creates padding files. The first resume or recheck
+durably locks inclusion, even if a recheck leaves the transfer paused.
+Pausing later does not reopen selection. Attempts to change a locked
+selection return 409. Included files remain reorderable while downloading.
 
 For `POST /v1/transfers/ID/priority`, use the version from the file list
 and its **zero-based** index across the whole torrent. For example, the
 second file on the page at offset 128 has index 129:
 
 ```json
-{"index":129,"priority":"high","version":"e37bc647fe09a243"}
+{"index":129,"priority":"skip","version":"e37bc647fe09a243"}
 ```
 
-The daemon saves the order before acknowledging a change. A changed
-order, restart or reimport gives the download a fresh version. Repeating
+The daemon saves the policy before acknowledging a change. A change,
+first lock, restart or reimport gives the download a fresh version. Repeating
 the current choice with the current version succeeds without a write.
 A stale edit returns 409. Refresh the snapshot and page before deciding
 whether to try again. A 409 can also mean editing is unavailable or the
 session has no memory budget for a custom order. Discard pages whose
-version differs from the current row. When the version is absent, show
-the files without edit controls.
+version, selection or edit capability differs from the current row.
+When the version is absent, show the files without edit controls.
+
+Every row also carries `action_version`. It equals `priority_version` when
+that field is present and remains available for seeds and locked subsets.
+For pause, resume, recheck or remove, send the value you reviewed, for
+example `{"version":"e37bc647fe09a243"}`. This checks the admission and
+file choices, not the current rates or pause state. A stale version returns
+409 before the daemon locks selection or starts work. The web and desktop
+clients send this condition when supported. An empty body applies to the
+current transfer unconditionally.
 
 `typebt files ID --state DIR [--offset N] [--viewer] [--json]` reads a
 single page. `typebt priority ID INDEX high --state DIR` reads the current
-version first. Supply `--version HEX` to require the exact version you
-reviewed. The CLI never retries a failed edit.
+version first. Supply `--version HEX` to `priority`, `pause`, `resume`,
+`recheck` or `remove` to require the exact version you reviewed. The CLI
+never retries a failed edit.
+
+```sh
+typebt files "$id" --state "$state"
+typebt priority "$id" 129 skip --state "$state" --version "$version"
+# Read the new version after a successful change.
+typebt files "$id" --state "$state"
+typebt resume "$id" --state "$state" --version "$new_version"
+```
 
 Each peer or HTTP mirror picks the highest priority among pieces it can
 serve that are still missing and unreserved. A piece shared by several
-files uses their highest priority. Padding has no vote. Fast suggestions
+files uses the highest priority among included files. Fast suggestions
 break ties. An unavailable high-priority file cannot stall the others.
 An edit preserves active pieces, HTTP ranges, writes and verified data.
-All pieces still count toward completion. TypeBT publishes the entire
-torrent together and discards the order when it becomes a seed.
+
+### Progress and sharing a subset
+
+The row and file pages include `selection` when at least one file is
+skipped. A skipped file carries `skipped: true` even after publication.
+Indices and offsets always refer to the original torrent.
+
+| `selection` field | Meaning |
+| --- | --- |
+| `id` | 64 lowercase hex digits identifying the torrent layout and skipped files. Reordering included files preserves this value. |
+| `selected_bytes` | Sum of the included payload file lengths. |
+| `required_bytes`, `required_pieces` | Size and count of the whole pieces touching those files, counting each piece once. |
+| `skipped_files` | Number of omitted payload files. |
+
+Use `verified_bytes / selection.required_bytes` for progress, or
+`verified_bytes / size` without a selection. `size` and `pieces` always
+describe the whole torrent. Both graphical clients show the selected
+payload size in the Size column. A shared boundary can require bytes from a
+skipped file, even every byte of a small file. TypeBT downloads, verifies
+and can **upload** those bytes. It stores them in private `.typebt-edge-N`
+files inside `.typebt-<layout digest>` beside the published payload.
+Keep that directory and its ownership marker intact, even if the subset
+needs no boundary bytes. Reusing an unfinished stage requires the same
+selection. To start over with another selection use a fresh destination.
+
+At `sharing`, the daemon has published the selected files and can serve
+the verified pieces. Peers see their actual bitfield. Tracker `left`
+counts all missing torrent bytes. Reaching 100% of a selection only
+qualifies for `completed` if every torrent piece was verified. Removal
+preserves the published files and private directory.
 
 ### Required interface
 
@@ -197,13 +253,22 @@ On Linux, start `typebtd` with `--interface lo` to require device binding.
 This lab accepts only `lo`, `127.0.0.1` and `::1`. The control HTTP listener
 and Unix socket keep their separate access rules.
 
-The daemon records `interface: "lo"` in a version 2 session manifest
-before servicing peers or starting discovery. It restores the requirement
-even if the next invocation omits `--interface`. Older binaries reject
-that version. A missing or unrecognized interface in version 2 prevents
-startup. The daemon leaves an unpinned version 1 library in that format
-until an operator requests a pin. There is no command to remove the
-requirement. Use a separate state directory for an unpinned experiment.
+The daemon records `interface: "lo"` before servicing peers or starting
+discovery. It restores the requirement even if the next invocation omits
+`--interface`. There is no command to remove the requirement. Use a
+separate state directory for an unpinned experiment.
+
+| Session manifest | Unpinned | Requires `lo` |
+| --- | --- | --- |
+| Original file order or priority changes only | 1 | 2 |
+| Supports file selection | 3 | 4 |
+
+The first import that allows selection upgrades 1 to 3 or 2 to 4.
+Adding a pin upgrades 1 to 2 or 3 to 4. A missing or unrecognized
+interface in 2 or 4 stops startup. Older binaries reject unsupported
+versions. Legacy paused transfers remain locked. The daemon keeps the
+upgraded version after removal. Published subsets use the internal
+manifest mode `selected`; only `seed` and `download` are valid imports.
 
 The session snapshot includes `"interface":"lo"` and
 `"interface_status":"bound"` or `"held"` when pinned. It omits both by
@@ -291,7 +356,7 @@ available.
 
 ### Why is the upload idle?
 
-Start with `upload_state`. Each seeding or downloading transfer reports
+Start with `upload_state`. Each seeding, sharing or downloading transfer reports
 one value, even during simultaneous downloads. Other states omit the
 field. The first matching condition below wins. Check `io` and `peer_list`
 for overlapping work: one peer can be waiting on disk while another
@@ -368,8 +433,8 @@ lists. It also saves the final verified tail. A pause can lose the work
 since the last save. `recheck` removes the record and syncs its directory
 before acknowledging the action, even in strict mode. The fresh check can
 save new progress. `remove` clears the record, and a new import discards
-any orphan. Neither download staging nor interrupted publication trusts
-a seed checkpoint.
+any orphan. Staging, published subsets and interrupted publication always
+rehash the required pieces and never trust a seed checkpoint.
 
 - `reused_pieces` and `reused_bytes` describe the current pass. They are
   included in `verified_pieces` and `verified_bytes`. Missing fields mean

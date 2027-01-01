@@ -38,10 +38,13 @@ function fixture(root){
   contents.set(metadata,encode({info}));
   for(const [path,bytes] of contents)fs.writeFileSync(path,bytes);
   const magnet='magnet:?xt=urn:btih:'+createHash('sha1').update(encode(info)).digest('hex');
-  return {metadata,magnet,verify(copy){
+  return {metadata,magnet,verify(copy,omitted=[]){
     for(const [path,bytes] of contents){
       if(copy&&path===metadata)continue;
-      assert.ok(fs.readFileSync(copy?copy+path.slice(root.length):path).equals(bytes),'payload changed');
+      const file=copy?copy+path.slice(root.length):path;
+      if(omitted.includes(path.slice(directory.length+1))){
+        assert.ok(!fs.existsSync(file),'skipped payload unexpectedly published');
+      }else assert.ok(fs.readFileSync(file).equals(bytes),'payload changed');
     }
   }};
 }
@@ -90,7 +93,11 @@ test('real daemon: operator lifecycle, file pagination, viewer and preserved sou
   page.on('request',req=>{
     const url=new URL(req.url());
     if(url.origin!==origin||url.hash||/token/i.test(url.search))issues++;
-    if(req.method()==='POST')posts.push(url.pathname.split('/').at(-1));
+    if(req.method()==='POST'){
+      const action=url.pathname.split('/').at(-1);
+      if(['pause','resume','recheck','remove'].includes(action)&&!/^[0-9a-f]{16}$/.test(req.postDataJSON()?.version))issues++;
+      posts.push(action);
+    }
   });
   async function connect(file){
     // Avoid propagating a Playwright call log containing a password on failure.
@@ -257,7 +264,7 @@ test('real daemon: operator lifecycle, file pagination, viewer and preserved sou
   source.verify();
 });
 
-test('real daemon: cancel a pending magnet, then verify a fresh download',async t=>{
+test('real daemon: cancel a pending magnet, then select and publish a subset',async t=>{
   const root=fs.realpathSync(fs.mkdtempSync('/tmp/typebt-magnet-'));
   const original=`${root}/original`,copy=`${root}/copy`;
   for(const path of [original,copy])fs.mkdirSync(path);
@@ -356,14 +363,29 @@ test('real daemon: cancel a pending magnet, then verify a fresh download',async 
     await $('#panel').evaluate(panel=>panel.scrollTop=panel.scrollHeight);
     await $('#inspector').screenshot({path:'build/web-live/paused-priority.png'});
   }
+  // The final two files make up the entire last piece. Omitting both
+  // must leave eight whole pieces, with the original 130-file list intact.
+  for(const index of [129,128]){
+    const field=$(`[data-priority="${index}"]`);
+    await field.selectOption('skip');
+    await $(`[data-priority="${index}"][data-value=skip][aria-disabled=false]`).waitFor();
+  }
+  const choice=await last.getAttribute('data-version');
+  const activation=page.waitForRequest(req=>req.url().endsWith('/resume'));
   await $('#act').click();
-  await $('#rows .status.seed').waitFor();
-  assert.equal(writes,4);
+  assert.deepEqual((await activation).postDataJSON(),{version:choice});
+  await $('#rows .status').filter({hasText:'Sharing'}).waitFor();
+  await $('.file-rows .skipped').nth(1).waitFor();
+  assert.equal(await $('.file-rows select').count(),0);
+  assert.match(await $('.piece-meta').innerText(),/8 of 8 required pieces verified/);
+  assert.match(await $('.files').innerText(),/128 KiB of 130 KiB selected · 2 skipped/);
+  if(process.env.REVIEW)await $('#inspector').screenshot({path:'build/web-live/sharing.png'});
+  assert.equal(writes,6);
   assert.equal(issues,0);
   assert.ok(!fs.readFileSync(`${copy}/state/session.json`,'utf8').includes('magnet:'));
   assert.ok(!await page.evaluate(()=>JSON.stringify(sessionStorage).includes('magnet:')));
   source.verify();
-  source.verify(copy);
+  source.verify(copy,['tile-129.bin','tile-130.bin']);
   const viewer=await browser.newPage({viewport:{width:1280,height:800}});
   viewer.setDefaultTimeout(7500);
   await viewer.goto(seed.origin);

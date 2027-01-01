@@ -20,7 +20,7 @@ priv enum Msg {
     Dht(str)
     Mode(bool)
     StartPaused
-    Priority(str, Priority)
+    Priority(str, u64, Priority)
     Page(u64)
     Submit
     Change(str, str)
@@ -68,6 +68,7 @@ priv struct State {
     offset: u64 = 0
     page: Option<FilePage> = .None
     generation: u64 = 0
+    revision: u64 = 0
     fetching: Option<PageRequest> = .None
     page_error: str = ""
     queued: Option<Request> = .None
@@ -97,11 +98,11 @@ priv fn compare(a: Transfer, b: Transfer, key: str, descending: bool) -> std.Ord
     let order = match key {
         "name" => name_order(a.name, b.name)
         "state" => std.text.cmp(title(a.state), title(b.state))
-        "size" => a.size.cmp(b.size)
+        "size" => selected_bytes(a).cmp(selected_bytes(b))
         "peers" => a.peers.cmp(b.peers)
         "down" => a.down_rate.cmp(b.down_rate)
         "up" => a.up_rate.cmp(b.up_rate)
-        "progress" => return fraction_order(a.verified_bytes, a.size, b.verified_bytes, b.size, descending)
+        "progress" => return fraction_order(a.verified_bytes, required_bytes(a), b.verified_bytes, required_bytes(b), descending)
         "ratio" => return fraction_order(a.uploaded, a.downloaded, b.uploaded, b.downloaded, descending)
         _ => return .Equal
     }
@@ -115,14 +116,19 @@ priv fn reorder(mut s: State) {
     s.data.transfers.sort_by({ a, b => compare(a, b, key, descending) })
 }
 
+priv fn in_filter(filter: str, state: str) -> bool {
+    filter == "all" || filter == state || (filter == "complete" && state == "sharing")
+}
+
 priv fn matches(s: State, t: Transfer) -> bool {
-    (s.filter == "all" || s.filter == t.state) &&
+    in_filter(s.filter, t.state) &&
         (s.search.is_empty() || std.text.ascii_lower_str(t.name).contains(std.text.ascii_lower_str(s.search.trim())))
 }
 
 priv fn choose(mut s: State, id: str) {
     if s.selected != id {
         s.selected = id.clone()
+        s.revision += 1
         s.reveal = true
         s.history.clear()
         reset_page(mut s, 0)
@@ -165,14 +171,18 @@ priv fn accept(mut s: State, move snap: Snapshot, now: u64) {
         if is_magnet(s) { s.metadata = "" }
         if s.panel is .AddForm || s.panel is .Confirm { s.panel = .Activity }
     }
-    let previous = selected_version(s)
+    if files_changed(s, snap) {
+        s.generation += 1
+        s.revision += 1
+        s.page_error = ""
+        if s.panel is .Confirm && !s.writing {
+            s.panel = .Activity
+            s.notice = "Files changed. Review the transfer before removing it."
+        }
+    }
     s.data = move snap
     reorder(mut s)
     reconcile(mut s)
-    if previous != selected_version(s) {
-        s.generation += 1
-        s.page_error = ""
-    }
     // Small sessions can resume sending the first page inline. Detach any
     // old file request, but let the worker finish before sending another one.
     if s.offset == 0 && (s.page.is_some() || !s.page_error.is_empty() || s.fetching.is_some()) {
@@ -187,7 +197,7 @@ priv fn accept(mut s: State, move snap: Snapshot, now: u64) {
     }
     if s.queued is .Some(req) && !can_dispatch(s, req) {
         s.notice = if req.path == "transfers/paused" { "Paused import is unavailable. Nothing was added." }
-            else if req.priority_version.is_some() { "File selection or priorities changed. Edit cancelled." }
+            else if req.revision.is_some() { "File selection or priorities changed. Action cancelled." }
             else { "Selection changed. Action cancelled." }
         s.queued = .None
     }
@@ -335,15 +345,34 @@ priv fn reset_page(mut s: State, offset: u64) {
     s.page_error = ""
 }
 
-priv fn selected_version(s: State) -> Option<str> {
-    for t in s.data.transfers { if t.id == s.selected { return t.priority_version.clone() } }
-    .None
+priv fn same_selection(a: Option<Selection>, b: Option<Selection>) -> bool {
+    let .Some(x) = a else { return b.is_none() }
+    let .Some(y) = b else { return false }
+    x.id == y.id && x.selected_bytes == y.selected_bytes && x.required_bytes == y.required_bytes &&
+        x.required_pieces == y.required_pieces && x.skipped_files == y.skipped_files
+}
+
+// Selection changes already reset the page in choose(). While the same
+// transfer stays selected, invalidate even if its priority version is absent.
+priv fn files_changed(s: State, snap: Snapshot) -> bool {
+    for old in s.data.transfers {
+        if old.id != s.selected { continue }
+        for t in snap.transfers {
+            if t.id == s.selected {
+                return old.action_version != t.action_version || old.priority_version != t.priority_version || old.file_count != t.file_count ||
+                    old.can_select_files != t.can_select_files || !same_selection(old.selection, t.selection)
+            }
+        }
+        break
+    }
+    false
 }
 
 // Retain the old rows while refreshing so the native scroll range stays intact.
 // A retained page cannot supply a priority or an index for a new revision.
 priv fn page_current(t: Transfer, page: FilePage) -> bool {
-    page.priority_version == t.priority_version && page.file_count == t.file_count
+    page.priority_version == t.priority_version && page.file_count == t.file_count &&
+        same_selection(page.selection, t.selection) && page.can_select_files == t.can_select_files
 }
 
 priv fn need_page(s: State) -> bool {
@@ -357,28 +386,30 @@ priv fn need_page(s: State) -> bool {
     false
 }
 
-priv fn priority_target(files: [Entry], index: u64, priority: str) -> bool {
+priv fn priority_target(files: [Entry], index: u64, priority: str, selectable: bool) -> bool {
     if index >= files.len() { return false }
     let f = files[index]
-    f.length > 0 && !f.padding && f.priority is .Some(current) && current != priority
+    f.length > 0 && !f.padding && (selectable || (!f.skipped && priority != "skip")) &&
+        f.priority is .Some(current) && current != priority
 }
 
 priv fn set_priority(mut s: State, id: str, change: Priority) {
     if !writable(s) || !(s.panel is .Files) || s.selected != id || change.index < s.offset ||
-        !valid_priority(change.priority) { return }
+        (change.priority != "skip" && !valid_priority(change.priority)) { return }
     for t in s.data.transfers {
         if t.id != id || change.index >= t.file_count { continue }
         let .Some(version) = t.priority_version else { return }
         if version != change.version { return }
         let index = change.index - s.offset
         if s.offset == 0 && !t.files.is_empty() {
-            if !priority_target(t.files, index, change.priority) { return }
+            if !priority_target(t.files, index, change.priority, t.can_select_files) { return }
         } else {
             let .Some(page) = s.page else { return }
-            if page.offset != s.offset || !page_current(t, page) || !priority_target(page.files, index, change.priority) { return }
+            if page.offset != s.offset || !page_current(t, page) ||
+                !priority_target(page.files, index, change.priority, t.can_select_files) { return }
         }
         s.queued = .Some(Request {
-            path: "transfers/$id/priority", body: std.json.encode(change), priority_version: t.priority_version.clone()
+            path: "transfers/$id/priority", body: std.json.encode(change), revision: .Some(s.revision)
         })
         return
     }
@@ -388,7 +419,7 @@ priv fn can_dispatch(s: State, req: Request) -> bool {
     if req.path == "transfers" { return true }
     if req.path == "transfers/paused" { return s.data.paused_import }
     if !req.path.starts_with("transfers/${s.selected}/") { return false }
-    req.priority_version.is_none() || req.priority_version == selected_version(s)
+    req.revision.is_none() || req.revision == .Some(s.revision)
 }
 
 priv fn writable(s: State) -> bool { !s.data.read_only && s.online && !s.writing && s.queued.is_none() }
@@ -454,7 +485,7 @@ priv fn update(mut s: State, move msg: Msg) {
             s.start_paused = !s.start_paused
             s.notice = ""
         }
-        .Priority(id, change) => set_priority(mut s, id, change)
+        .Priority(id, generation, change) => if generation == s.generation { set_priority(mut s, id, change) }
         .Submit => { let _ = submit_import(mut s) }
         .Change(id, action) => {
             if !writable(s) || s.selected != id { return }
@@ -465,7 +496,14 @@ priv fn update(mut s: State, move msg: Msg) {
             for t in s.data.transfers {
                 if t.id != id || !matches(s, t) { continue }
                 if action == "resume" && t.state != "paused" || action == "pause" && t.state == "paused" { return }
-                s.queued = .Some(Request { path: "transfers/$id/$action" })
+                // A page turn does not change the transfer. Replacing the
+                // transfer or its file policy must invalidate a queued action.
+                let version: Option<str> = if t.action_version.is_some() { t.action_version.clone() }
+                    else if t.can_select_files && (action == "resume" || action == "recheck") { t.priority_version.clone() }
+                    else { .None }
+                s.queued = .Some(Request { path: "transfers/$id/$action",
+                    body: if version.is_some() { "{\"version\":${std.json.encode(version)}}" } else { "" },
+                    revision: .Some(s.revision) })
             }
         }
     }

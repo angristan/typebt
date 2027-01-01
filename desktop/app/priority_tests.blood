@@ -27,7 +27,7 @@ test "priority versions and file eligibility must agree, including deferred snap
     assert decode(body.replace(r#""padding":true"#, r#""priority":"low","padding":true"#)).is_none()
     assert decode(body.replace(r#""length":0"#, r#""length":0,"priority":"low""#)).is_none()
     let legacy = fixture()
-    assert !legacy.data.paused_import && selected_version(legacy).is_none()
+    assert !legacy.data.paused_import && legacy.data.transfers[0].priority_version.is_none()
 }
 
 test "paused file and magnet imports keep the same body and never fall back to an active download" {
@@ -95,11 +95,11 @@ test "inline priorities are explicit, scoped to a version and disabled for viewe
     let id = s.selected.clone()
     let change = Priority { index: 2, priority: "high", version: "0123456789abcdef" }
     for i in [0u64, 1, 3] {
-        update(mut s, .Priority(id.clone(), Priority { index: i, priority: "high", version: change.version.clone() }))
+        update(mut s, .Priority(id.clone(), s.generation, Priority { index: i, priority: "high", version: change.version.clone() }))
         assert s.queued.is_none()
     }
     for level in ["normal", "invalid"] {
-        update(mut s, .Priority(id.clone(), Priority { index: 2, priority: level.clone(), version: change.version.clone() }))
+        update(mut s, .Priority(id.clone(), s.generation, Priority { index: 2, priority: level.clone(), version: change.version.clone() }))
         assert s.queued.is_none()
     }
     let scene = ui.Scene.open<Msg>(256, 960.0, 640.0)
@@ -121,12 +121,12 @@ test "inline priorities are explicit, scoped to a version and disabled for viewe
     snap.transfers[0].priority_version = .Some("0123456789abcde0")
     accept(mut s, snap.clone(), 12)
     assert s.queued.is_none() && s.notice.contains("cancelled")
-    update(mut s, .Priority(id.clone(), change.clone()))
+    update(mut s, .Priority(id.clone(), s.generation, change.clone()))
     assert s.queued.is_none()
     s.viewer = true
     snap.transfers[0].priority_version = .Some(change.version.clone())
     accept(mut s, move snap, 13)
-    update(mut s, .Priority(id.clone(), move change))
+    update(mut s, .Priority(id.clone(), s.generation, move change))
     assert s.queued.is_none()
     scene.invalidate()
     let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
@@ -147,7 +147,7 @@ test "deferred edits use global indices and reject races without losing the sele
     s.fetching = .Some(requested_page(s))
     receive(mut s, .Files(page.clone()), 12)
     let change = Priority { index: 128, priority: "low", version: "0123456789abcdef" }
-    update(mut s, .Priority(id.clone(), change.clone()))
+    update(mut s, .Priority(id.clone(), s.generation, change.clone()))
     let assert .Some(req) = std.mem.replace(mut s.queued, .None)
     assert req.body == r#"{"index":128,"priority":"low","version":"0123456789abcdef"}"#
     s.writing = true
@@ -157,7 +157,7 @@ test "deferred edits use global indices and reject races without losing the sele
     snap.transfers[0].priority_version = .Some(change.version.clone())
     accept(mut s, snap.clone(), 14)
     assert need_page(s) && s.page.is_some() && s.offset == 128 && s.selected == id && s.panel is .Files
-    update(mut s, .Priority(id.clone(), change.clone()))
+    update(mut s, .Priority(id.clone(), s.generation, change.clone()))
     assert s.queued.is_none()
     s.fetching = .Some(requested_page(s))
     receive(mut s, .Files(page.clone()), 15)
@@ -170,7 +170,7 @@ test "deferred edits use global indices and reject races without losing the sele
     receive(mut s, .Files(move page), 16)
     assert !need_page(s) && s.page_error.is_empty()
     change.priority = "high"
-    update(mut s, .Priority(id.clone(), move change))
+    update(mut s, .Priority(id.clone(), s.generation, move change))
     assert s.queued.is_some()
     snap.read_only = true
     accept(mut s, move snap, 17)
@@ -199,7 +199,7 @@ test "deferred list keeps its scroll position during a conflicting edit and refr
     let y = scene.scroll_of(details)
     assert y > 1900.0
     s.writing = true
-    let edit = Request { path: "transfers/${s.selected}/priority", priority_version: page.priority_version.clone() }
+    let edit = Request { path: "transfers/${s.selected}/priority", revision: .Some(s.revision) }
     let conflict = r#"{"ok":false,"error":"File priorities changed. Refresh the file list."}"#
     receive(mut s, interpret("409", conflict, "token", edit), 13)
     assert s.notice.starts_with("File priorities changed.")
@@ -231,7 +231,7 @@ test "a page requested before a version change cannot revive the superseded cont
     accept(mut s, move snap, 12)
     receive(mut s, .Files(page.clone()), 13)
     assert need_page(s) && s.page.is_none() && s.page_error.is_empty()
-    page.priority_version = selected_version(s)
+    page.priority_version = s.data.transfers[0].priority_version.clone()
     page.files[2].priority = .Some("invalid")
     s.fetching = .Some(requested_page(s))
     receive(mut s, .Files(move page), 14)
@@ -285,7 +285,7 @@ test "a missing old page cannot revoke writes for a different selection" {
 }
 
 test "priority failures retain the daemon's reason for rejecting a change" {
-    let edit = Request { path: "transfers/x/priority", priority_version: .Some("0000000000000000") }
+    let edit = Request { path: "transfers/x/priority", revision: .Some(0) }
     let error = r#"{"ok":false,"error":"Session metadata budget reached."}"#
     let assert .Failed(reason) = interpret("409", error, "token", edit)
     assert reason == "Session metadata budget reached."
@@ -312,6 +312,6 @@ test "inline files take ownership from retained and outstanding pages across the
     receive(mut s, .Files(move page), 13)
     assert !s.reading && s.page.is_none() && s.page_error.is_empty()
     let change = Priority { index: 2, priority: "low", version: "0000000000000001" }
-    update(mut s, .Priority(s.selected.clone(), move change))
+    update(mut s, .Priority(s.selected.clone(), s.generation, move change))
     assert s.queued.is_some()
 }

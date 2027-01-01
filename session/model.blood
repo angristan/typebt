@@ -74,7 +74,8 @@ pub struct Job {
     priv order: Option<Box<Priorities>> = .None
     priv selection: storage.Selection = storage.Selection.all()
     priv choosing: bool = false
-    pub priority_version: str = ""
+    pub action_version: str = ""
+    pub file_choices: bool = false
     pub cache_hits: u64 = 0
     pub cache_misses: u64 = 0
     pub canceled: u64 = 0
@@ -134,8 +135,9 @@ pub fn Job.new(move meta: torrent.Meta, root: str, mode: Mode, target: Option<st
     let cost = meta.resident_cost()
     let id = meta.id()
     let peer_id = random_id()?
+    let file_choices = mode == .Download && has_file_choices(meta)
     Job {
-        cost, id: move id, meta: move meta, root: root.clone(), mode, target, peer_id,
+        cost, id: move id, meta: move meta, root: root.clone(), mode, target, peer_id, file_choices,
         rates: Rates { sampled: std.sys.Clock.now() }, state: .Checking
     }
 }

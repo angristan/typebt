@@ -3,7 +3,12 @@ namespace typebtd
 priv const FILE_PREVIEW: u64 = 128
 
 priv fn file_version(mut out: std.bytes.Bytes, j: session.Job) {
-    if editable(j) { out.push_str("\"priority_version\":\"${j.priority_version}\",") }
+    if editable(j) { out.push_str("\"priority_version\":\"${j.action_version}\",") }
+    if j.can_select_files() { out.push_str("\"can_select_files\":true,") }
+    if j.selection_info() is .Some(s) {
+        out.push_str("\"selection\":{\"id\":\"${std.enc.hex_str(s.id)}\",\"selected_bytes\":${s.selected_bytes},")
+        out.push_str("\"required_bytes\":${s.required_bytes},\"required_pieces\":${s.required_pieces},\"skipped_files\":${s.skipped_files}},")
+    }
 }
 
 priv fn files(mut out: std.bytes.Bytes, j: session.Job, offset: u64) {
@@ -17,6 +22,7 @@ priv fn files(mut out: std.bytes.Bytes, j: session.Job, offset: u64) {
         out.push_str("{\"path\":")
         std.json.push_str(mut out, f.path)
         out.push_str(",\"offset\":${f.offset},\"length\":${f.length},\"padding\":${f.padding}")
+        if j.skipped(i) { out.push_str(",\"skipped\":true") }
         if editable(j) && j.file_priority(i) is .Some(priority) {
             out.push_str(",\"priority\":\"${priority.label()}\"")
         }
@@ -28,6 +34,7 @@ priv fn files(mut out: std.bytes.Bytes, j: session.Job, offset: u64) {
 priv fn row(mut out: std.bytes.Bytes, j: session.Job, a: session.Activity, port: u16, preview: bool) {
     out.push_str("{\"id\":\"${j.id}\",\"name\":")
     std.json.push_str(mut out, j.meta.name)
+    out.push_str(",\"action_version\":\"${j.action_version}\"")
     out.push_str(",\"format\":\"${j.meta.format.label()}\"")
     if j.meta.format != .V1 { out.push_str(",\"info_hash_v2\":\"${std.enc.hex_str(j.meta.layout_hash)}\"") }
     out.push_str(",\"state\":\"${j.state.label()}\",\"reason\":")

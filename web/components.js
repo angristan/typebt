@@ -119,7 +119,7 @@ function renderWindow(force=false,reveal=false){
     $('.transfers').setAttribute('aria-rowcount',shown.length+1);
     update($('#rows'),space(before)+items.map((t,i)=>`<tr data-row="${t.id}" aria-rowindex="${start+i+2}" class="${pressed(t)?'selected':''}">
       <td class="c-title"><button title="${esc(t.title)}" aria-pressed="${pressed(t)}" aria-controls="inspector" tabindex="${current===t.id?0:-1}">${entryIcon(t)}<span>${esc(t.title)}</span></button></td>
-      <td class="c-size" title="${count(t.size)} bytes">${bytes(t.size)}</td><td class="c-progress"><div>${meter(t)}<span>${progress(t)}</span></div></td>
+      <td class="c-size" title="${count(selectedBytes(t))} bytes${t.selection?` selected of ${count(t.size)}`:''}">${bytes(selectedBytes(t))}</td><td class="c-progress"${t.selection?' title="Progress of required pieces"':''}><div>${meter(t)}<span>${progress(t)}</span></div></td>
       <td class="c-state">${statusCell(t)}</td><td class="c-peers">${t.peers}</td>
       <td class="c-down">${speed(t,'down')}</td><td class="c-up">${speed(t,'up')}</td><td class="c-ratio" title="Uploaded / downloaded: ${ratio(t)}">${ratio(t)}</td>
     </tr>`).join('')+space(after));
@@ -184,27 +184,42 @@ function workDetails(t){
 function reasonBody(t){
   const [title,action,target]=explain(t);
   return `<div class="finding"><h3>${esc(title)}</h3>
-    <p>${esc(t.reason)||`${count(t.verified_pieces)} of ${count(t.pieces)} pieces verified.`}</p>
+    <p>${esc(t.reason)||`${count(t.verified_pieces)} of ${count(requiredPieces(t))} ${t.selection?'required ':''}pieces verified.`}</p>
+    ${t.can_select_files?'<p>File selection locks permanently on resume or recheck.</p>':''}
     <div class="io-observation">${workDetails(t)}</div>
     <button class="link with-icon" data-jump="${target}">${action}${icon('right',15)}</button></div>`;
 }
-function filePriority(f,index,version){
+const priorityOptions=t=>t.can_select_files?[...priorities,'skip']:priorities;
+function filePriority(f,index,t){
+  if(f.skipped&&!t.can_select_files)return '<b class="skipped">Skipped</b>';
   if(!f.priority)return '';
-  return `<select aria-label="Priority for ${esc(f.path)}" data-priority="${index}" data-version="${version}" data-value="${f.priority}">
-    ${priorities.map(value=>`<option value="${value}">${value[0].toUpperCase()+value.slice(1)}</option>`).join('')}
+  return `<select aria-label="Priority for ${esc(f.path)}" data-priority="${index}" data-version="${t.priority_version}" data-value="${f.priority}">
+    ${priorityOptions(t).map(value=>`<option value="${value}">${value[0].toUpperCase()+value.slice(1)}</option>`).join('')}
   </select>`;
 }
+function selectionSummary(t){
+  const s=t.selection;
+  if(!s&&!t.can_select_files)return t.priority_version?
+    '<p class="checkpoint">Priority changes download order. All files still download. Verified pieces and work in progress are kept.</p>':'';
+  const picked=bytes(selectedBytes(t)),total=bytes(t.size);
+  const amount=picked===total?picked:`${picked} of ${total}`;
+  const totals=s?`<b>${amount} selected · ${count(s.skipped_files)} skipped</b><br>Progress includes whole pieces shared with skipped files. `:'';
+  const hint=t.can_select_files?(readOnly?'':'Use Skip to omit files. Keep at least one non-empty file. ')+
+    'Selection locks permanently on resume or recheck.':
+    'Selection locked.'+(t.priority_version?' Priority changes download order only.':'');
+  return `<p class="checkpoint">${totals}${hint}</p>`;
+}
 function filesBody(t){
-  const {offset,files,error,ready,version}=filePage;
+  const {offset,files,error,ready}=filePage;
   const size=128;
   const end=Math.min(offset+size,t.file_count);
   const step=(title,index,disabled=false)=>`<button class="control" data-offset="${index}" ${disabled||!online?'disabled':''}>${title}</button>`;
   return `<div class="files">
-    <div class="piece-meta"><b>${count(t.verified_pieces)} of ${count(t.pieces)} pieces verified</b>
-      <span>${bytes(t.verified_bytes)} of ${bytes(t.size)} · ${progress(t)}</span></div>
+    <div class="piece-meta"><b>${count(t.verified_pieces)} of ${count(requiredPieces(t))} ${t.selection?'required ':''}pieces verified</b>
+      <span>${bytes(t.verified_bytes)} of ${bytes(requiredBytes(t))} · ${progress(t)}</span></div>
     ${meter(t)}
     ${t.reused_pieces===undefined?'':`<p class="checkpoint">Reused ${count(t.reused_pieces)} ${t.reused_pieces===1?'piece':'pieces'} (${bytes(t.reused_bytes)}) from checkpoint.</p>`}
-    ${version?'<p class="checkpoint">Priority changes download order. All files still download. Verified pieces and work in progress are kept.</p>':''}
+    ${selectionSummary(t)}
     ${t.file_count>size?`<div class="file-nav"><span role="status">Files ${count(offset+1)}–${count(end)} of ${count(t.file_count)}</span>
       ${step('Previous',Math.max(0,offset-size),!offset)}
       ${step('Next',end,end>=t.file_count)}</div>`:''}
@@ -214,7 +229,7 @@ function filesBody(t){
       !files.length?'<p>No files reported.</p>':
       `<ul class="file-rows">${files.map((f,i)=>`<li><span><bdi>${esc(f.path)}</bdi>
         <small>${f.padding?'Padding · ':''}Offset ${count(f.offset)} B</small></span>
-        <span title="${f.length} bytes">${bytes(f.length)}</span>${filePriority(f,offset+i,version)}</li>`).join('')}</ul>`}
+        <span title="${f.length} bytes">${bytes(f.length)}</span>${filePriority(f,offset+i,t)}</li>`).join('')}</ul>`}
   </div>`;
 }
 function peerTransport(p){

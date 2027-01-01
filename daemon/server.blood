@@ -126,8 +126,15 @@ priv fn route(mut s: Server, mut lib: Library, mut e: session.Engine,
                 }
                 return change_priority(mut lib, mut e, parts[3], change)
             }
-            if !body.is_empty() { return problem(400, "Unexpected action body.") }
-            return change(mut lib, mut e, parts[3], parts[4])
+            let version = ""
+            if !body.is_empty() {
+                let expected = std.json.decode_bytes<control.ActionVersion>(body) catch {
+                    std.json.Bad {} => return problem(400, "Supply the current transfer version.")
+                }
+                if !control.hex(expected.version, 16) { return problem(400, "Invalid transfer version.") }
+                version = move expected.version
+            }
+            return change(mut lib, mut e, parts[3], parts[4], version)
         }
         if parts[4].starts_with("files?offset=") {
             let at = std.num.parse_u64(parts[4][13..].clone()) catch {

@@ -16,7 +16,9 @@ function renderInspector(){
   if($('#name').textContent!==t.title)$('#name').textContent=t.title;
   $('#name').title=t.title;
   update($('#act'),t.paused?icon('play',15)+'Resume':icon('pause',15)+'Pause');
-  update($('#compact-status'),`${statusCell(t)}<span>${bytes(t.size)} · ${progress(t)}</span><span>Ratio ${ratio(t)}</span>`);
+  $('#act').title=t.can_select_files?'Resume and lock file selection':'';
+  transferControl(t);
+  update($('#compact-status'),`${statusCell(t)}<span>${bytes(selectedBytes(t))}${t.selection?' selected':''} · ${progress(t)}</span><span>Ratio ${ratio(t)}</span>`);
   update($('.tabs'),tabs.map((label,i)=>`<button role="tab" id="tab${i}" aria-selected="${i===view}" tabindex="${i===view?0:-1}" aria-controls="panel" data-view="${i}">${label}${i===1?` <span>${t.peers}</span>`:''}</button>`).join(''));
   const panel=$('#panel');
   panel.setAttribute('aria-labelledby','tab'+view);
@@ -30,7 +32,16 @@ function renderInspector(){
     t=>`<div class="activity">${reasonBody(t)}${activityChart(t)}</div>`,
     peersBody,sourcesBody,filesBody
   ][view](t));
-  if(view===3)priorityControls();
+  if(view===3){
+    priorityControls();
+    if(filePage.ready&&filePage.position){
+      const {top,index}=filePage.position;
+      panel.scrollTop=top;
+      if(index&&document.activeElement===panel)
+        panel.querySelector(`[data-priority="${index}"]`)?.focus({preventScroll:true});
+      delete filePage.position;
+    }
+  }
   bindHistory(t);
   sizeGrip();
 }
@@ -215,7 +226,8 @@ function pauseOption(){
   hint.hidden=!download||!paused.checked;
   if(hint.hidden)return;
   const message=!pausedImport?'Start paused is unavailable. Clear it to start downloading immediately.':
-    form.elements.metadata.value.trim().startsWith('magnet:')?'Fetch metadata now. Resume to download files.':'Resume to download files.';
+    (form.elements.metadata.value.trim().startsWith('magnet:')?'Fetch metadata now. ':'')+
+    'Review files before starting. Resume to download.';
   if(hint.textContent!==message)hint.textContent=message;
 }
 function add(){
@@ -339,6 +351,7 @@ function actions(){
     <dt>Outstanding downloads</dt><dd>${count(t.outstanding)}</dd>
     <dt>Piece length</dt><dd>${bytes(t.piece_length)}</dd>
     <dt>Hash failures</dt><dd>${count(t.hash_failures)}</dd></dl></div>
+    ${t.can_select_files?'<p>Rechecking permanently locks the file selection.</p>':''}
     <p role="alert"></p><div class="modal-end"><button class="control" id="recheck" data-write>Recheck</button>
     <button class="control danger" id="remove" data-write>Remove…</button></div>`);
   const status=dialog.querySelector('[role=status]');
@@ -458,8 +471,11 @@ $('#panel').onchange=e=>{
   if(!field)return;
   const t=selectedItem(),index=Number(field.dataset.priority),priority=field.value;
   field.value=field.dataset.value;
-  if(!t||!t.priority_version||field.dataset.version!==t.priority_version||!canPrioritize()||
-    priority===field.value||!priorities.includes(priority))return;
+  if(dialog.open||!canPrioritize(t)||field.dataset.version!==t.priority_version||field.disabled||
+    field.getAttribute('aria-disabled')!=='false'||priority===field.value)return;
+  const file=filePage.files[index-filePage.offset];
+  if(!file?.priority||file.priority!==field.dataset.value||file.padding||!file.length||
+    (file.skipped&&!t.can_select_files)||!priorityOptions(t).includes(priority))return;
   mutate('priority',t,{index,priority,version:t.priority_version});
 };
 $('#panel').onclick=e=>{

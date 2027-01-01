@@ -4,11 +4,16 @@ function credential(){
     return /^[a-f0-9]{64}$/i.test(token)?token:null;
   }catch{return null}
 }
+function transferControl(t){
+  $('#act').disabled=!online||pending||readOnly!==false||!t||(t.paused&&stalePriorities.has(t.id));
+}
 function controls(){
   pauseOption();
   priorityControls();
+  transferControl(selectedItem());
   $('#viewer').hidden=readOnly!==true;
-  for(const button of $$('#add,#act,[data-write]'))button.disabled=!online||pending||readOnly!==false;
+  for(const button of $$('#add,[data-write]'))button.disabled=!online||pending||readOnly!==false;
+  if($('#recheck')&&stalePriorities.has(selected))$('#recheck').disabled=true;
 }
 function connection(text,snapshot){
   const bar=$('#connection');
@@ -115,6 +120,17 @@ async function poll(){
 // Serialize writes and discard in-flight reads. Never replay a mutation on timeout.
 async function mutate(action,t,body,cancel){
   if(pending||!online||readOnly!==false)return;
+  if(t&&action!=='priority'){
+    const current=data.find(row=>row.id===t.id);
+    if(!current||stalePriorities.has(t.id)||t.action_version!==current.action_version||!sameFileContext(t,current)){
+      const message='Files changed. Review the current selection before continuing.';
+      if(dialog.open)dialog.querySelector('[role=alert]').textContent=message;
+      else announce(message);
+      return;
+    }
+    if(t.action_version)body={version:t.action_version};
+    else if(t.can_select_files&&(action==='resume'||action==='recheck'))body={version:t.priority_version};
+  }
   const owner=session;
   const form=dialog.open?dialog.querySelector('[role=alert]'):null;
   const button=dialog.open?dialog.querySelector('[data-write]'):action==='priority'?null:$('#act');
@@ -135,9 +151,11 @@ async function mutate(action,t,body,cancel){
     if(!t){filter='all';$('#q').value='';port.scrollTop=0}
     if(action==='priority'){
       stalePriorities.set(t.id,body.version);
-      announce(`File ${body.index+1} priority set to ${body.priority} · ${t.title}`);
+      const change=body.priority==='skip'?'skipped':`priority set to ${body.priority}`;
+      announce(`File ${body.index+1} ${change} · ${t.title}`);
       return;
     }
+    if(t?.can_select_files&&(action==='resume'||action==='recheck'))stalePriorities.set(t.id,t.priority_version);
     const result={add:'Torrent added',paused:'Torrent added paused',remove:'Entry removed',pause:'Pause accepted',resume:'Resume accepted',recheck:'Recheck accepted'};
     announce(t?`${result[action]} · ${t.title}`:result[action]);
   }catch(error){
@@ -172,8 +190,9 @@ function resetFiles(){
   filePage?.controller?.abort();
   filePage=null;
 }
-function canPrioritize(){
-  return online&&!pending&&readOnly===false&&filePage?.ready&&!stalePriorities.has(filePage.id);
+function canPrioritize(t=selectedItem()){
+  return online&&!pending&&readOnly===false&&view===3&&t?.priority_version&&
+    filePage?.ready&&filePage.id===t.id&&sameFileContext(filePage,t)&&!stalePriorities.has(t.id);
 }
 function priorityControls(){
   const allowed=canPrioritize();
@@ -187,45 +206,49 @@ function priorityControls(){
 }
 function loadFiles(offset){
   const t=selectedItem();
-  if(!online||!t||view!==3||offset<0||offset>=t.file_count)return;
+  if(!online||pending||!t||view!==3||!Number.isInteger(offset)||offset<0||offset>=t.file_count)return;
   resetFiles();
   $('#panel').scrollTop=0;
   syncFiles(t,offset);
   renderInspector();
   $('#panel').focus({preventScroll:true});
 }
-// Retain the current offset across snapshot changes. While replacing a page
-// keep its rows in place for scroll and focus, but never use them for edits.
+// Retain the reading position across edits, never rows from a different selection.
 function syncFiles(t,offset=filePage?.offset??0){
   if(offset>=t.file_count)offset=0;
   const inline=!offset&&t.files.length;
-  const version=t.priority_version;
-  if(inline||!t.file_count){
-    resetFiles();
-    filePage={id:t.id,offset,count:t.file_count,inline:true,version,files:t.files,ready:true};
-    return;
-  }
-  if(filePage&&!filePage.inline&&filePage.version===version&&filePage.count===t.file_count){
+  if(!inline&&t.file_count&&filePage&&!filePage.inline&&filePage.file_count===t.file_count&&sameFileContext(filePage,t)){
     if(online&&!filePage.controller&&!filePage.ready&&!filePage.error)fetchFiles(filePage);
     return;
   }
-  const files=filePage?.count===t.file_count&&!!filePage.version===!!version?filePage.files:undefined;
+  const {id,file_count,priority_version,selection,can_select_files}=t;
+  const page={id,offset,file_count,priority_version,selection,can_select_files,ready:false};
+  if(filePage&&!sameFileContext(filePage,t)){
+    const panel=$('#panel');
+    page.position={top:panel.scrollTop,index:document.activeElement.dataset.priority};
+    if(page.position.index)panel.focus({preventScroll:true});
+    panel.querySelector('.file-rows')?.remove();
+  }
   resetFiles();
-  const page=filePage={id:t.id,offset,count:t.file_count,version,files,ready:false};
-  if(online)fetchFiles(page);
+  filePage=page;
+  if(inline||!t.file_count){
+    page.inline=true;
+    page.files=t.files;
+    page.ready=true;
+  }else if(online)fetchFiles(page);
 }
 async function fetchFiles(page){
-  const {id,offset,count,version}=page;
+  const {id,offset,file_count}=page;
   const controller=page.controller=new AbortController();
   try{
     const reply=await request(`transfers/${id}/files?offset=${offset}`,'GET',
       AbortSignal.any([controller.signal,AbortSignal.timeout(5000)]));
     if(page!==filePage)return;
-    if(reply.priority_version!==version){
-      page.error='File priorities changed. Waiting for an updated snapshot.';
+    if(!sameFileContext(reply,page)){
+      page.error='File selection or priorities changed. Waiting for an updated snapshot.';
     }else{
-      if(reply.offset!==offset||reply.file_count!==count||
-        !validFiles(reply.files,version)||reply.files.length!==Math.min(128,count-offset))
+      if(reply.offset!==offset||reply.file_count!==file_count||
+        !validFiles(reply.files,page)||reply.files.length!==Math.min(128,file_count-offset))
         throw Error('Invalid file page');
       page.files=reply.files;
       page.ready=true;

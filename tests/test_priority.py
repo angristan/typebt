@@ -21,7 +21,7 @@ from v2_vectors import fixture
 PAUSED = "/v1/transfers/paused"
 
 
-class Priority(control.DaemonHarness):
+class FileHarness(control.DaemonHarness):
     def setUp(self):
         super().setUp()
         self.dest = self.data / "incoming"
@@ -79,6 +79,8 @@ class Priority(control.DaemonHarness):
                 first_block()
                 first_block = None
 
+
+class Priority(FileHarness):
     def published(self):
         row = self.transfer("seeding")
         self.assertEqual((row["verified_bytes"], row["verified_pieces"]), (len(self.f.data), len(self.f.pieces)))
@@ -143,7 +145,7 @@ class Priority(control.DaemonHarness):
             self.change(0, "high", role=None, status=401)
             self.change(0, "normal")
             self.change(0, "unknown", status=400)
-            self.change(0, "skip", status=400)
+            self.change(0, "SKIP", status=400)
             self.change(0, "low", version="FFFFFFFFFFFFFFFF", status=400)
             self.change(3, "high", status=400)
             self.change(-1, "high", status=400)
@@ -173,11 +175,12 @@ class Priority(control.DaemonHarness):
                 self.manifest.rmdir()
                 old.rename(self.manifest)
             self.action("resume")
-            self.transfer("downloading")
+            active = self.transfer("downloading")["priority_version"]
+            self.assertNotEqual(active, current)
             self.assertEqual(self.saved()["priorities"], [2, 2, 3])
             self.action("pause")
             self.action("recheck")
-            self.assertEqual(self.transfer("paused")["priority_version"], current)
+            self.assertEqual(self.transfer("paused")["priority_version"], active)
             self.change(2, "normal")
             self.assertNotIn("priorities", self.saved())
             self.assertFalse((self.dest / self.f.name).exists())
@@ -210,7 +213,7 @@ class Priority(control.DaemonHarness):
             self.cli("priority", self.hash, "0", "low", "--version", last["priority_version"], status=1)
             self.cli("priority", self.hash, "0", "low")
             for args in (("files", self.hash, "--offset", "65536"), ("files", self.hash, "--offset", "-1"),
-                         ("priority", self.hash, "0", "skip"), ("priority", self.hash, "0", "high", "--viewer"),
+                         ("priority", self.hash, "0", "SKIP"), ("priority", self.hash, "0", "high", "--viewer"),
                          ("priority", self.hash, "65536", "low"), ("priority", self.hash, "0", "low", "--version", "1")):
                 self.cli(*args, status=2)
             self.assertFalse(list(self.dest.iterdir()))

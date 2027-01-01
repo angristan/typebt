@@ -1,23 +1,25 @@
 namespace typebtd
 
-// Scope the revision to this download and process. A stale page from a
-// previous admission of the same info hash must never authorize an edit.
+// Scope the revision to this admission and file policy. Even a paused
+// seed can be replaced by an unstarted download under the same info hash.
 priv fn new_version() -> str needs { std.sys.Random } fails { std.sys.IoError } {
     let bytes = std.sys.Random.bytes(8) catch { _ => fail std.sys.io(.Invalid, "priority revision") }
     std.enc.hex_str(bytes)
 }
 
 priv fn editable(j: session.Job) -> bool {
-    j.mode == .Download && !j.priority_version.is_empty() && !j.recovering &&
+    j.mode == .Download && j.file_choices && !j.recovering &&
         !j.ready_to_publish() && j.state != .Error
 }
 
-priv fn save_order(mut lib: Library, index: u64, move values: Vec<u8>) needs { std.sys.Fs }
+priv fn save_order(mut lib: Library, index: u64, plan: session.Priorities) needs { std.sys.Fs }
     fails { std.sys.IoError } {
-    let old = std.mem.replace(mut lib.manifest.transfers[index].priorities, move values)
+    let old = std.mem.replace(mut lib.manifest.transfers[index].priorities, plan.saved())
+    let previous = std.mem.replace(mut lib.manifest.transfers[index].selection_id, plan.selection_id())
     save(mut lib) catch {
         err => {
             lib.manifest.transfers[index].priorities = move old
+            lib.manifest.transfers[index].selection_id = move previous
             fail err
         }
     }
@@ -26,18 +28,21 @@ priv fn save_order(mut lib: Library, index: u64, move values: Vec<u8>) needs { s
 priv fn change_priority(mut lib: Library, mut e: session.Engine, id: str, change: control.PriorityChange) -> Reply
     needs { std.sys.Fs, std.sys.Random } {
     if !control.hex(change.version, 16) { return problem(400, "Invalid priority version.") }
-    let .Some(level) = session.Priority.parse(change.priority) else { return problem(400, "Use low, normal or high.") }
+    let .Some(level) = session.Priority.parse(change.priority) else { return problem(400, "Use low, normal, high or skip.") }
     let .Some(i) = e.find(id) else { return problem(404, "Transfer no longer exists.") }
     if !editable(e.jobs[i]) { return problem(409, "This download has no editable file priorities.") }
-    if e.jobs[i].priority_version != change.version { return problem(409, "File priorities changed. Refresh the file list.") }
+    if e.jobs[i].action_version != change.version { return problem(409, "File priorities changed. Refresh the file list.") }
     let .Some(prior) = e.jobs[i].file_priority(change.index) else { return problem(400, "Choose a nonempty payload file.") }
     if prior == level { return ack() }
+    if (level == .Skip || prior == .Skip) && !e.jobs[i].can_select_files() {
+        return problem(409, "File selection is locked after the first resume or recheck.")
+    }
     let plan = e.jobs[i].with_priority(change.index, level) catch {
-        std.sys.IoError {} => return problem(400, "Invalid file priority.")
+        std.sys.IoError {} => return problem(400, "Keep at least one nonempty file selected.")
     }
     if !e.accepts_priorities(i, plan) { return problem(409, "Session metadata budget reached.") }
     let version = new_version() catch { std.sys.IoError {} => return problem(503, "Cannot refresh priorities.") }
-    save_order(mut lib, i, plan.saved()) catch {
+    save_order(mut lib, i, plan) catch {
         std.sys.IoError {} => return problem(503, "Could not confirm the priority change.")
     }
     // Nothing else runs between preparation and installation. If those
@@ -48,7 +53,7 @@ priv fn change_priority(mut lib: Library, mut e: session.Engine, id: str, change
             return problem(500, "Restart the daemon to reload the saved session.")
         }
     }
-    e.jobs[i].priority_version = move version
+    e.jobs[i].action_version = move version
     lib.revision += 1
     ack()
 }

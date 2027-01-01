@@ -5,7 +5,7 @@ const views = {
 };
 const states = new Map(Object.entries({
   downloading:'get', seeding:'seed', checking:'check', paused:'stop',
-  queued:'queued', complete:'complete', error:'issue'
+  queued:'queued', complete:'complete', sharing:'complete', error:'issue'
 }));
 const tabs = ['Activity','Peers','Sources','Files'];
 const columns = [['title','Name'],['size','Size'],['progress','Progress'],['state','Status'],['peers','Peers'],['down','Down'],['up','Up'],['ratio','Ratio']];
@@ -20,14 +20,17 @@ const esc = value => String(value).replace(/[&<>"']/g,c=>({
   '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
 })[c]);
 const state=t=>states.get(t.state);
-const statusInfo=t=>views[state(t)];
-const running=t=>['seed','get'].includes(state(t));
+const statusInfo=t=>t.state==='sharing'?['Sharing','up']:views[state(t)];
+const running=t=>t.state==='sharing'||['seed','get'].includes(state(t));
 const selectedItem=()=>shown.find(t=>t.id===selected);
 const sum=(list,fn)=>list.reduce((s,x)=>s+fn(x),0);
 const onFilter=(t,f)=>f==='all'||state(t)===f;
 const byName=new Intl.Collator('en',{numeric:true});
 const count=v=>v.toLocaleString('en-US');
-const progress=t=>t.size?`${Math.floor(t.verified_bytes*1000/t.size)/10}%`:'—';
+const selectedBytes=t=>t.selection?.selected_bytes??t.size;
+const requiredBytes=t=>t.selection?.required_bytes??t.size;
+const requiredPieces=t=>t.selection?.required_pieces??t.pieces;
+const progress=t=>t.size?`${Math.floor(t.verified_bytes*1000/requiredBytes(t))/10}%`:'—';
 const ratio=t=>t.downloaded?t.ratio.toFixed(2):'—';
 function bytes(v){
   const units=['B','KiB','MiB','GiB','TiB','PiB','EiB'];
@@ -40,7 +43,7 @@ function visible(){
   const q=$('#q').value.trim().toLocaleLowerCase();
   const result=data.filter(t=>onFilter(t,filter) && (!q||t.title.toLocaleLowerCase().includes(q)));
   if(!sortKey)return result;
-  const get=t=>sortKey==='state'?statusInfo(t)[0]:t[sortKey];
+  const get=t=>sortKey==='state'?statusInfo(t)[0]:sortKey==='size'?selectedBytes(t):t[sortKey];
   return result.sort((a,b)=>{
     const x=get(a),y=get(b);
     if(x===null||y===null)return Number(x===null)-Number(y===null);
@@ -51,9 +54,43 @@ function integers(obj,keys){
   return keys.every(k=>Number.isSafeInteger(obj[k]) && obj[k]>=0);
 }
 const priorities=['low','normal','high'];
-function validFiles(files,version){
-  return Array.isArray(files)&&files.every(f=>typeof f.path==='string'&&typeof f.padding==='boolean'&&integers(f,['offset','length'])&&
-    (version&&!f.padding&&f.length?priorities.includes(f.priority):f.priority===undefined));
+const selectionFields=['selected_bytes','required_bytes','required_pieces','skipped_files'];
+function validSelection(t){
+  if(t.action_version!==undefined&&(typeof t.action_version!=='string'||!/^[a-f0-9]{16}$/.test(t.action_version)||
+    (t.priority_version!==undefined&&t.priority_version!==t.action_version)))return false;
+  if(t.can_select_files!==undefined&&typeof t.can_select_files!=='boolean')return false;
+  if(t.can_select_files&&(!t.priority_version||t.state!=='paused'))return false;
+  const s=t.selection;
+  if(s===undefined)return t.state!=='sharing';
+  return s&&typeof s.id==='string'&&/^[a-f0-9]{64}$/.test(s.id)&&integers(s,selectionFields)&&
+    s.skipped_files>0&&s.skipped_files<t.file_count&&s.selected_bytes>0&&
+    s.selected_bytes<=s.required_bytes&&s.required_bytes<=t.size&&
+    s.required_pieces>0&&s.required_pieces<=t.pieces&&t.state!=='seeding'&&
+    (t.state!=='sharing'||(t.verified_bytes===s.required_bytes&&t.verified_pieces===s.required_pieces));
+}
+function sameFileContext(a,b){
+  return a.priority_version===b.priority_version&&a.can_select_files===b.can_select_files&&
+    (a.selection===b.selection||(a.selection&&b.selection&&a.selection.id===b.selection.id&&
+      selectionFields.every(k=>a.selection[k]===b.selection[k])));
+}
+function validFiles(files,t){
+  if(!Array.isArray(files))return false;
+  let skipped=0,included=0;
+  for(const f of files){
+    if(typeof f.path!=='string'||typeof f.padding!=='boolean'||!integers(f,['offset','length'])||
+      (f.skipped!==undefined&&typeof f.skipped!=='boolean'))return false;
+    const payload=!f.padding&&f.length>0;
+    if(f.skipped){
+      if(!payload||!t.selection)return false;
+      skipped++;
+    }else if(payload)included++;
+    if(t.priority_version&&payload){
+      if(f.skipped?f.priority!=='skip':!priorities.includes(f.priority))return false;
+    }else if(f.priority!==undefined)return false;
+  }
+  const total=t.selection?.skipped_files??0;
+  const unseen=t.file_count-files.length;
+  return skipped<=total&&total-skipped<=unseen&&(!total||included>0||total-skipped<unseen);
 }
 function validIO(io){
   return io&&integers(io,['pending_bytes','buffered_bytes','pending_proofs','reads','unread_bytes','writes','uncommitted_bytes'])&&
@@ -81,7 +118,7 @@ function transfer(t){
     ((t.reused_pieces!==undefined||t.reused_bytes!==undefined)&&
       (!integers(t,['reused_pieces','reused_bytes'])||t.reused_pieces>t.verified_pieces||
        t.reused_bytes>t.verified_bytes||(!t.reused_pieces)!==(!t.reused_bytes)))||
-    t.verified_bytes>t.size||t.verified_pieces>t.pieces||(t.io!==undefined&&!validIO(t.io))||
+    !validSelection(t)||t.verified_bytes>requiredBytes(t)||t.verified_pieces>requiredPieces(t)||(t.io!==undefined&&!validIO(t.io))||
     !t.peer_list.every(p=>typeof p.address==='string'&&['inbound','outbound'].includes(p.direction)&&
       (p.source===undefined||['direct','tracker','dht','pex','inbound'].includes(p.source))&&
       (p.transport===undefined||['tcp','utp'].includes(p.transport))&&
@@ -89,12 +126,12 @@ function transfer(t){
       ['utp_rtt_us','utp_window','retransmissions','pending_bytes'].every(k=>p[k]===undefined||integers(p,[k]))&&
       typeof p.interested==='boolean'&&typeof p.unchoked==='boolean'&&integers(p,['pending','up_rate','down_rate','uploaded','downloaded']))||
     (t.priority_version!==undefined&&(typeof t.priority_version!=='string'||!/^[a-f0-9]{16}$/.test(t.priority_version)||
-      t.file_count<2||t.state==='seeding'))||
-    !validFiles(t.files,t.priority_version)||t.files.length!==(t.files_deferred===true?0:Math.min(t.file_count,128)))
+      t.file_count<2||['seeding','sharing','error'].includes(t.state)))||
+    !validFiles(t.files,t)||t.files.length!==(t.files_deferred===true?0:Math.min(t.file_count,128)))
     throw Error('Invalid transfer');
   return {...t,title:t.name,up:t.up_rate,down:t.down_rate,paused:t.state==='paused',
     kind:t.file_count>1?'folder':/\.iso$/i.test(t.name)?'disc':'file',
-    progress:t.size?100*(t.verified_bytes/t.size):0,
+    progress:t.size?100*(t.verified_bytes/requiredBytes(t)):0,
     ratio:t.downloaded?t.uploaded/t.downloaded:null};
 }
 
@@ -154,6 +191,7 @@ function explain(t){
     case 'checking':return files('Verifying files');
     case 'queued':return files('Transfer queued');
     case 'complete':return files('Transfer complete');
+    case 'sharing':return peers('Sharing selected files');
   }
   if(t.state==='downloading'){
     const activeMirror=t.web_seed_status==='Fetching a range'||t.web_seed_status==='Verifying pieces';

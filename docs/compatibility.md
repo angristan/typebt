@@ -64,9 +64,18 @@ assert the lifecycle events TypeBT sends.
   virtual. A hybrid must have the same aligned file layout in each format.
 - **Download order:** [scripted peers and an HTTP mirror](../tests/test_priority.py)
   check request order across shared v1 pieces, v2 alignment and hybrid
-  padding. Changing a priority preserves admitted work. The
-  [paused import](control.md#file-priorities) waits for resume before
-  exchanging payload. All files remain required for publication.
+  padding. Changing a priority preserves admitted work.
+- **Selected files:** [qBittorrent over a TCP relay](../tests/reference_selection.py)
+  supplies v1, pure v2 and upgraded hybrid subsets. After restart a fresh
+  qBittorrent profile receives both verified v1 pieces, including part of
+  a skipped file. [TCP, µTP and HTTP tests](../tests/test_selection.py)
+  check request ranges, Fast grants, publication recovery and exact availability.
+  [Scripted v2 and hybrid readers](../tests/test_selection_proofs.py)
+  verify leaf proofs before and after publication and restart.
+  [Private tracker tests](../tests/test_selection_tracker.py) check
+  authorization, remaining bytes and completion. Choose files on a
+  [paused daemon import](control.md#file-priorities) before its first
+  resume or recheck. Standalone downloads always fetch the entire payload.
 - **Sharing incomplete downloads:** a completed piece must pass its hashes
   and every staged write and sync before a peer sees its availability.
   An interested reader can use the verified buffer immediately. On a

@@ -75,7 +75,7 @@ build/typebt add "$PWD/lab/data/sample.torrent" "$PWD/lab/data" --state "$PWD/la
 build/typebt metrics --state "$PWD/lab/state" --viewer
 ```
 
-`add` defaults to checking an existing seed. Add `--download` for a new destination. A daemon download becomes a seed after publication. `pause`, `resume`, `recheck` and `remove` take the transfer ID shown by `status` and the same `--state DIR`. Removal keeps the original torrent, stage and payload. The daemon stores its own metadata copy and a durable session manifest.
+`add` defaults to checking an existing seed. Add `--download` for a new destination. The daemon shares verified pieces after publication. `pause`, `resume`, `recheck` and `remove` take the transfer ID shown by `status` and the same `--state DIR`. Removal keeps the original torrent, stage and payload. The daemon stores its own metadata copy and a durable session manifest.
 
 ### Add a magnet
 
@@ -90,9 +90,9 @@ build/typebt status --state "$PWD/lab/state" --viewer
 
 In the web or desktop app, paste the link in the metadata field and enter the peer address. TypeBT fetches metadata over TCP, verifies every supplied identity and saves a public torrent before starting the transfer. Choose an explicit peer you trust to see the swarm identifier. [Import options and cancellation](docs/control.md#import-a-magnet).
 
-### Choose the download order
+### Choose files and download order
 
-Select **Start paused** when adding a download, then open **Files**. Give the files you want first **High** priority and select **Resume**. Every file still downloads. A shared piece takes the highest priority of the files it touches. Already verified pieces and work in flight are kept.
+Select **Start paused** when adding a download, then open **Files**. Choose **Skip** for files you don't want. Keep at least one nonempty file. To include a file again, choose **Low**, **Normal** or **High**. The first **Resume** or **Recheck** locks which files to download. You can still change their order while downloading. A shared piece takes the highest priority among its included files.
 
 For the [sample](#try-a-transfer), use this instead of the magnet import above, with the same standalone seed and a fresh destination:
 
@@ -103,17 +103,21 @@ mkdir "$PWD/lab/data/downloads"
 build/typebt add "$PWD/lab/data/sample.torrent" "$PWD/lab/data/downloads" \
   --state "$state" --download --paused --connect 127.0.0.1:49160
 build/typebt files "$id" --state "$state"
-build/typebt priority "$id" 2 high --state "$state"
+build/typebt priority "$id" 0 skip --state "$state"
+build/typebt priority "$id" 2 skip --state "$state"
+build/typebt files "$id" --state "$state"
 build/typebt resume "$id" --state "$state"
 ```
 
-Index `2` is file C. The CLI shows up to 128 files at a time; use `--offset 128` for the next page. [Ordering, pause and version rules](docs/control.md#file-priorities).
+This publishes only `typebt-v1-boundary/B` (98,291 bytes). Verifying it requires two whole pieces (131,072 bytes). The first overlaps A. TypeBT keeps the last 32,781 bytes of A in a private `.typebt-…` directory beside the published directory. **Keep both directories together.** The daemon rechecks both on restart. It reports `sharing` and offers the two verified pieces to peers, including the bytes from A.
+
+The CLI shows up to 128 files at a time; use `--offset 128` for the next page. [Selection, priority and version rules](docs/control.md#file-priorities).
 
 ### Interrupted seed checks
 
 The safe default is a full check. Start `typebtd` with `--trust-stat` only if you control the writers and the filesystem reliably changes the file generation on every edit. Keep the state directory private. The daemon then saves verified seed progress under `STATE` and reuses pieces after a restart or pause. Replacing a file invalidates every piece that touches it. Open **Files** in either graphical client to see how much of the current check came from a checkpoint.
 
-Use **Recheck** to discard prior trust and hash the payload again. Download staging and recovery of an interrupted publication always verify the data in full. [Checkpoint details and counters](docs/control.md#seed-checkpoints) · [Restart benchmark](bench/scorecard.md#interrupted-checks).
+Use **Recheck** to discard prior trust and hash the payload again. Staged downloads, published subsets and interrupted publications always rehash all required pieces. [Checkpoint details and counters](docs/control.md#seed-checkpoints) · [Restart benchmark](bench/scorecard.md#interrupted-checks).
 
 ## Integrity and resource limits
 

@@ -48,7 +48,7 @@ priv fn add_form(s: State, mut v: ui.View<Msg>) {
         let hint = if magnet && s.writing { "Fetching and verifying metadata over TCP… Up to 12 seconds." }
             else if unavailable { "Paused import is unavailable." }
             else if magnet && s.start_paused { "Magnet metadata still loads over TCP." }
-            else if s.start_paused { "Resume when ready to download." }
+            else if s.start_paused { "Review Files before resuming." }
             else if magnet { "TCP for metadata. Daemon settings for data." }
             else { "Use absolute paths under the allowed root." }
         cell(mut v, "hint", hint, 0.0, if magnet && s.writing { s.colors.down } else { s.colors.muted })
@@ -241,7 +241,8 @@ priv fn activity(s: State, t: Transfer, mut v: ui.View<Msg>) {
                 let reason = v.style(ui.Style { color: .Some(rgb(s.colors.muted)), font: font(13.0, false) })
                 v.text_box("reason", t.reason, .Fill, .Hug, reason)
             }
-            label(mut v, "${t.verified_pieces} of ${t.pieces} pieces verified · ${progress(t)}", 13.0, s.colors.muted)
+            let total = if t.selection is .Some(sel) { sel.required_pieces } else { t.pieces }
+            label(mut v, "${t.verified_pieces} of $total pieces verified · ${progress(t)}", 13.0, s.colors.muted)
             if t.state == "downloading" {
                 label(mut v, "${t.peers} connected, ${t.outstanding} outstanding requests", 13.0, s.colors.muted)
             } else {
@@ -278,7 +279,7 @@ priv fn tab(s: State, mut v: ui.View<Msg>, name: str, active: bool, move panel: 
 }
 
 priv fn detail(s: State, t: Transfer, mut v: ui.View<Msg>) {
-    let priorities = s.panel is .Files && t.priority_version.is_some()
+    let priorities = s.panel is .Files && (t.priority_version.is_some() || t.selection.is_some())
     v.row("title", ui.Box { gap: 9.0, align: .Center, h: if priorities { .fixed(34.0) } else { .Hug } }) { mut v =>
         cell(mut v, "title", t.name, 0.0, s.colors.ink, 16.0, true)
         if writable(s) && !(s.panel is .Confirm) {
@@ -325,9 +326,12 @@ priv fn detail(s: State, t: Transfer, mut v: ui.View<Msg>) {
 priv fn inspector(s: State, mut v: ui.View<Msg>) {
     if s.selected.is_empty() && !(s.panel is .AddForm) { return }
     rule(s, mut v, "split")
-    let gap: f32 = if s.panel is .AddForm { 9.0 } else if s.panel is .Files && selected_version(s).is_some() { 8.0 } else { 16.0 }
-    if s.panel is .Activity {
-        for t in s.data.transfers { if t.id == s.selected && t.io.is_some() { gap = 10.0; break } }
+    let gap: f32 = if s.panel is .AddForm { 9.0 } else { 16.0 }
+    for t in s.data.transfers {
+        if t.id != s.selected { continue }
+        if s.panel is .Files && (t.priority_version.is_some() || t.selection.is_some()) { gap = 8.0 }
+        if s.panel is .Activity && t.io.is_some() { gap = 10.0 }
+        break
     }
     v.col("inspector", ui.Box { h: .fixed(if s.panel is .AddForm { 326.0 } else { 306.0 }), pad: ui.Insets.xy(24.0, 18.0), gap }) { mut v =>
         if s.panel is .AddForm { add_form(s, mut v) }
@@ -337,20 +341,40 @@ priv fn inspector(s: State, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn file_summary(t: Transfer) -> str {
+    if t.selection is .Some(sel) {
+        let unit = if sel.skipped_files == 1 { "file" } else { "files" }
+        let picked = bytes(sel.selected_bytes)
+        let total = bytes(t.size)
+        let amount = if picked == total { picked.clone() } else { "$picked of $total" }
+        return "$amount selected · ${sel.skipped_files} $unit skipped"
+    }
+    "${t.file_count} files · ${bytes(t.size)} · ${bytes(t.read_bytes)} read"
+}
+
+priv fn file_hint(t: Transfer) -> str {
+    let lock = if t.can_select_files { "Locks on resume or recheck" } else { "Locked" }
+    if t.selection is .Some(sel) {
+        let unit = if sel.required_pieces == 1 { "whole piece" } else { "whole pieces" }
+        return "$lock · ${sel.required_pieces} $unit required (${bytes(sel.required_bytes)})"
+    }
+    if t.can_select_files { return "$lock · Keep at least one nonempty file." }
+    "All files download. Priority changes the order of future pieces."
+}
+
 priv fn file_header(s: State, t: Transfer, mut v: ui.View<Msg>) {
     v.row("pages", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-        label(mut v, "${t.file_count} files · ${bytes(t.size)} · ${bytes(t.read_bytes)} read", 14.0, s.colors.ink, true)
-        v.rect("space", ui.Box {})
+        cell(mut v, "summary", file_summary(t), 0.0, s.colors.ink, 14.0, true)
         if s.offset >= 128 { button(s, mut v, "prev", "Previous", .Page(s.offset - 128)) }
         if t.file_count > 128 {
             label(mut v, "Page ${s.offset / 128 + 1}", 13.0, s.colors.muted)
             if s.offset < t.file_count && t.file_count - s.offset > 128 { button(s, mut v, "next", "Next", .Page(s.offset + 128)) }
         }
     }
-    if t.priority_version.is_some() {
+    if t.priority_version.is_some() || t.selection.is_some() {
         v.row("order", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-            label(mut v, "Priority", 13.0, s.colors.ink, true)
-            cell(mut v, "hint", "All files download. Priority changes the order of future pieces.", 0.0, s.colors.muted)
+            label(mut v, if t.can_select_files || t.selection.is_some() { "Selection" } else { "Priority" }, 13.0, s.colors.ink, true)
+            cell(mut v, "hint", file_hint(t), 0.0, s.colors.muted)
             if s.page.is_some() && !s.page_error.is_empty() {
                 button(s, mut v, "retry", "Retry refresh", .Page(s.offset))
             } else if s.page is .Some(page) && !page_current(t, page) {
@@ -373,34 +397,45 @@ priv fn files(s: State, t: Transfer, mut v: ui.View<Msg>) {
     if t.reused_pieces.is_some() {
         label(mut v, checkpoint_summary(t), 13.0, s.colors.muted)
     }
-    if s.offset == 0 && !t.files.is_empty() { file_rows(s, t, t.files, true, mut v) }
-    else if s.page is .Some(page) { file_rows(s, t, page.files, page_current(t, page), mut v) }
+    if s.offset == 0 && !t.files.is_empty() { file_rows(s, t, t.files, mut v) }
+    else if s.page is .Some(page) {
+        if page_current(t, page) { file_rows(s, t, page.files, mut v) }
+        else {
+            // Preserve the scroll range without displaying stale paths or choices.
+            for i in 0..page.files.len() {
+                v.rect("pending-$i", ui.Box { h: .fixed(28.0) })
+            }
+        }
+    }
     else if !s.page_error.is_empty() { button(s, mut v, "retry", "${s.page_error} Retry", .Page(s.offset)) }
     else if t.file_count > 0 { label(mut v, "Loading files…", 14.0, s.colors.muted) }
 }
 
-priv fn file_rows(s: State, t: Transfer, entries: [Entry], current: bool, mut v: ui.View<Msg>) {
+priv fn file_rows(s: State, t: Transfer, entries: [Entry], mut v: ui.View<Msg>) {
+    let width: f32 = if t.can_select_files { 241.0 } else { 184.0 }
     for i in 0..entries.len() {
         let f = entries[i]
         let height: ui.Sizing = if t.priority_version.is_some() { .fixed(28.0) } else { .Hug }
         v.row("file-$i", ui.Box { align: .Center, h: height, gap: 8.0 }) { mut v =>
-            cell(mut v, "path", f.path, 0.0, s.colors.ink)
+            cell(mut v, "path", f.path, 0.0, if f.skipped { s.colors.muted } else { s.colors.ink })
             if f.padding { label(mut v, "Padding", 13.0, s.colors.muted) }
             label(mut v, bytes(f.length), 13.0, s.colors.muted)
-            if t.priority_version is .Some(version) {
-                if !current { cell(mut v, "pending", "—", 184.0, s.colors.muted) }
-                else if f.priority is .Some(priority) {
-                    if writable(s) { priority_buttons(s, mut v, f, s.offset + i, version, priority) }
-                    else { cell(mut v, "priority", "Priority: $priority", 184.0, s.colors.muted) }
-                } else { v.rect("blank", ui.Box { w: .fixed(184.0) }) }
+            if f.skipped && (!t.can_select_files || !writable(s)) {
+                cell(mut v, "skipped", "Skipped", if t.priority_version.is_some() { width } else { 68.0 }, s.colors.muted)
+            } else if t.priority_version is .Some(version) {
+                if f.priority is .Some(priority) {
+                    if writable(s) { priority_buttons(s, mut v, f, s.offset + i, version, priority, t.can_select_files) }
+                    else { cell(mut v, "priority", "Priority: $priority", width, s.colors.muted) }
+                } else { v.rect("blank", ui.Box { w: .fixed(width) }) }
             }
         }
     }
 }
 
-priv fn priority_buttons(s: State, mut v: ui.View<Msg>, f: Entry, index: u64, version: str, current: str) {
+priv fn priority_buttons(s: State, mut v: ui.View<Msg>, f: Entry, index: u64, version: str, current: str, selectable: bool) {
     v.row("priority-$version", ui.Box { w: .Hug, gap: 3.0, align: .Center }) { mut v =>
-        for level in ["Low", "Normal", "High"] {
+        for level in ["Low", "Normal", "High", "Skip"] {
+            if level == "Skip" && !selectable { continue }
             let value = std.text.ascii_lower_str(level)
             let active = current == value
             let style = v.style(ui.Style {
@@ -411,9 +446,9 @@ priv fn priority_buttons(s: State, mut v: ui.View<Msg>, f: Entry, index: u64, ve
             })
             let change = Priority { index, priority: value.clone(), version: version.clone() }
             v.button_box(value, level, .fixed(if level == "Normal" { 70.0 } else { 54.0 }), .fixed(26.0),
-                style, .Priority(s.selected.clone(), move change))
+                style, .Priority(s.selected.clone(), s.generation, move change))
             v.describe_radio(active)
-            v.describe_label("$level priority for ${f.path}")
+            v.describe_label(if level == "Skip" { "Skip ${f.path}" } else { "$level priority for ${f.path}" })
         }
     }
 }

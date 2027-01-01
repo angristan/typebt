@@ -24,7 +24,7 @@ priv fn receive(mut s: State, move reply: Reply, now: u64) {
                 }
                 if page.offset == s.offset && page.offset < page.file_count &&
                     page.files.len() == std.num.min(128, page.file_count - page.offset) &&
-                    valid_priorities(page.priority_version, page.file_count, page.files) {
+                    valid_priorities(t, page.files) {
                     s.page = .Some(move page)
                     return
                 }
@@ -97,6 +97,9 @@ priv fn pump(mut s: State, requests: std.sync.Sink<Request>, replies: std.sync.C
                 s.writing = requests.try_send(move req).is_ok()
                 s.notice = if !s.writing { "Worker unavailable" }
                     else if s.panel is .AddForm && is_magnet(s) { "" } else { "Working…" }
+            } else {
+                redraw = true
+                s.notice = "Session or selection changed. Action cancelled."
             }
         } else if need_page(s) {
             let path = "transfers/${s.selected}/files?offset=${s.offset}"
@@ -135,7 +138,7 @@ priv fn reveal(mut scene: ui.Scene<Msg>, selected: str) -> bool {
     false
 }
 
-// Report the live values only when all three choices are visible on each row.
+// Report live values only when every available choice is visible on each row.
 priv fn captured_priorities(s: State, scene: ui.Scene<Msg>, page: FilePage) -> str {
     let .Some(version) = page.priority_version else { return "" }
     if page.files.len() < 3 { return "" }
@@ -145,7 +148,8 @@ priv fn captured_priorities(s: State, scene: ui.Scene<Msg>, page: FilePage) -> s
     for i in 0..3 {
         let .Some(value) = page.files[i].priority else { return "" }
         let row = details.child("file-$i").child("priority-$version")
-        for level in ["low", "normal", "high"] {
+        for level in ["low", "normal", "high", "skip"] {
+            if level == "skip" && !page.can_select_files { continue }
             let .Some(box) = scene.rect_of(row.child(level)) else { return "" }
             if box.w <= 0.0 || box.h <= 0.0 || box.x < area.x || box.y < area.y ||
                 box.x + box.w > area.x + area.w || box.y + box.h > area.y + area.h { return "" }
@@ -153,7 +157,8 @@ priv fn captured_priorities(s: State, scene: ui.Scene<Msg>, page: FilePage) -> s
         values.push(value.clone())
     }
     let summary = std.text.join(values, ",")
-    " priorities=$summary controls=9"
+    let controls: u64 = if page.can_select_files { 12 } else { 9 }
+    " priorities=$summary controls=$controls"
 }
 
 @derive(Copy)

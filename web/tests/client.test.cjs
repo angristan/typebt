@@ -27,6 +27,16 @@ function fixture(i){
     files:[{path:'disk.iso',length:104857600,offset:0,padding:false}]
   };
 }
+const MiB=1048576;
+const subset={id:'ab12'.repeat(16),selected_bytes:39.5*MiB,required_bytes:40*MiB,required_pieces:40,skipped_files:1};
+function selectable(){
+  return {...fixture(2),name:'Elevation survey',verified_bytes:0,verified_pieces:0,
+    can_select_files:true,priority_version:'1'.repeat(16),file_count:3,files:[
+      {path:'terrain.tif',length:39.5*MiB,offset:0,padding:false,priority:'normal'},
+      {path:'imagery.tif',length:60.5*MiB,offset:39.5*MiB,padding:false,priority:'normal'},
+      {path:'empty',length:0,offset:100*MiB,padding:false}
+    ]};
+}
 test('TypeBT local lab',async t=>{
   const browser=await chromium.launch();
   t.after(()=>browser.close());
@@ -64,7 +74,7 @@ test('TypeBT local lab',async t=>{
         if(url.pathname.endsWith('/priority')&&api.edit)return api.edit(route,req.postDataJSON());
         if(api.error)return route.fulfill({status:400,json:{ok:false,error:api.error}});
         if(url.pathname.endsWith('/pause'))api.items[0].state='paused';
-        if(url.pathname.endsWith('/resume'))api.items[0].state='seeding';
+        if(url.pathname.endsWith('/resume')&&!api.delayResume)api.items[0].state='seeding';
         if(url.pathname.endsWith('/remove'))api.items.shift();
         return route.fulfill({json:{ok:true,error:''}});
       });
@@ -141,6 +151,179 @@ test('TypeBT local lab',async t=>{
     }
     assert.equal(api.writes.length,2);
   },{width:320,height:640});
+  await example('select files before resume, restore priority and keep skipped files locked',async(p,$,api)=>{
+    const row=api.items[0]=selectable();
+    const first=$('[data-priority="0"]'),second=$('[data-priority="1"]');
+    let version=1;
+    api.edit=(route,body)=>{
+      if(body.priority==='skip'&&body.index===0)
+        return route.fulfill({status:409,json:{ok:false,error:'Keep one non-empty file.'}});
+      const file=row.files[body.index];
+      file.priority=body.priority;
+      file.skipped=body.priority==='skip';
+      row.selection=row.files[1].skipped?subset:undefined;
+      row.priority_version=String(++version).repeat(16);
+      return route.fulfill({json:{ok:true}});
+    };
+    await $('.record .status.stop').waitFor();
+    await $('.record').click();
+    await $('#tab3').click();
+    assert.equal(await $('.file-rows select').count(),2);
+    await second.selectOption('skip');
+    await $('[data-value=skip][aria-disabled=false]').waitFor();
+    assert.deepEqual(api.writes[0],[`/v1/transfers/${row.id}/priority`,{index:1,version:'1'.repeat(16),priority:'skip'}]);
+    assert.match(await $('.files').innerText(),/39\.5 MiB of 100 MiB selected · 1 skipped/);
+    assert.match(await $('.files').innerText(),/whole pieces shared with skipped files/);
+    assert.equal(await $('#panel').evaluate(el=>el.scrollWidth-el.clientWidth),0);
+    if(process.env.REVIEW)await p.screenshot({path:'build/web-review/select-320.png'});
+    await first.selectOption('skip');
+    await $('#notice').filter({hasText:'Keep one non-empty file.'}).waitFor();
+    await $('[data-value=skip][aria-disabled=false]').waitFor();
+    assert.equal(await first.inputValue(),'normal');
+    await second.selectOption('high');
+    await $('[data-value=high][aria-disabled=false]').waitFor();
+    assert.doesNotMatch(await $('.files').innerText(),/skipped/);
+    await second.selectOption('skip');
+    await $('[data-value=skip][aria-disabled=false]').waitFor();
+    api.delayResume=true;
+    await $('#act').click();
+    await $('.files').filter({hasText:'Refreshing files'}).waitFor();
+    assert.deepEqual(api.writes.at(-1),[`/v1/transfers/${row.id}/resume`,{version:row.priority_version}]);
+    await second.evaluate(el=>{el.value='normal';el.dispatchEvent(new Event('change',{bubbles:true}))});
+    assert.equal(api.writes.length,5);
+    Object.assign(row,{state:'downloading',can_select_files:undefined,priority_version:String(++version).repeat(16)});
+    await $('.skipped').waitFor();
+    assert.equal(await second.count(),0);
+    assert.equal(await $('option[value=skip]').count(),0);
+    assert.match(await $('.files').innerText(),/Selection locked/);
+    await first.selectOption('low');
+    await $('[data-value=low][aria-disabled=false]').waitFor();
+    assert.equal(api.writes.at(-1)[1].priority,'low');
+    await $('#act').click();
+    await $('#act').filter({hasText:'Resume'}).waitFor();
+    assert.ok(await $('.skipped').isVisible());
+    assert.equal(await $('option[value=skip]').count(),0);
+    assert.equal(await $('#panel').evaluate(el=>el.scrollWidth-el.clientWidth),0);
+    if(process.env.REVIEW)await p.screenshot({path:'build/web-review/locked-320.png'});
+  },{width:320,height:640,n:1});
+  await example('removal stays bodyless when the daemon only versions activation',async(p,$,api)=>{
+    api.items[0]=selectable();
+    await $('#rows .status.stop').waitFor();
+    await $('#rows button').click();
+    await $('#more').click();
+    await $('#remove').click();
+    await $('#confirm').click();
+    await $('#dialog').waitFor({state:'hidden'});
+    assert.equal(api.writes.length,1);
+    assert.equal(api.writes[0][1],null);
+  },{n:1});
+  await example('versioned actions guard a replacement even when selection is locked',async(p,$,api)=>{
+    const row=api.items[0]=selectable(),version=row.priority_version;
+    Object.assign(row,{can_select_files:undefined,action_version:version,selection:subset});
+    Object.assign(row.files[1],{priority:'skip',skipped:true});
+    await $('#rows .status.stop').waitFor();
+    await $('#rows button').click();
+    await $('#more').click();
+    await $('#recheck').click();
+    await $('#dialog').waitFor({state:'hidden'});
+    assert.deepEqual(api.writes.at(-1),[`/v1/transfers/${row.id}/recheck`,{version}]);
+    api.delayResume=true;
+    await $('#act').click();
+    await $('#notice').filter({hasText:'Resume accepted'}).waitFor();
+    assert.deepEqual(api.writes.at(-1),[`/v1/transfers/${row.id}/resume`,{version}]);
+    await $('#more').click();
+    await $('#remove').click();
+    row.action_version=row.priority_version='a'.repeat(16);
+    row.can_select_files=true;
+    row.name='Replacement import';
+    await $('#rows').filter({hasText:row.name}).waitFor();
+    await $('#confirm').click();
+    await $('#dialog [role=alert]').filter({hasText:'Files changed'}).waitFor();
+    assert.equal(api.writes.length,2);
+  },{n:1});
+  await example('required piece progress, sharing and the Complete filter',async(p,$,api)=>{
+    const row=selectable();
+    Object.assign(row,{state:'downloading',can_select_files:undefined,selection:subset,verified_bytes:30*MiB,verified_pieces:30});
+    Object.assign(row.files[1],{skipped:true,priority:'skip'});
+    api.items=[fixture(1),row];
+    await $('#rows .c-progress').filter({hasText:'75%'}).waitFor();
+    await $('[data-sort=size]').click();
+    assert.equal(await $('#rows button').last().innerText(),row.name);
+    await $('[data-sort=size]').click();
+    assert.equal(await $('#rows button').first().innerText(),row.name);
+    await $('[data-sort=progress]').click();
+    assert.equal(await $('#rows button').first().innerText(),row.name);
+    await $('#rows button').first().click();
+    await $('#tab3').click();
+    assert.match(await $('.piece-meta').innerText(),/30 of 40 required pieces verified/);
+    assert.equal(await $('#rows .c-size').first().innerText(),'39.5 MiB');
+    assert.match(await $('#rows .c-size').first().getAttribute('title'),/bytes selected of /);
+    Object.assign(row,{state:'sharing',priority_version:undefined,verified_bytes:40*MiB,verified_pieces:40,up_rate:2048});
+    for(const f of row.files)delete f.priority;
+    await $('#rows .status').filter({hasText:'Sharing'}).waitFor();
+    assert.equal(await $('.file-rows select').count(),0);
+    assert.ok(await $('.skipped').isVisible());
+    assert.match(await $('.piece-meta').innerText(),/40\.0 MiB of 40\.0 MiB · 100%/);
+    if(process.env.REVIEW)await p.screenshot({path:'build/web-review/sharing-wide.png'});
+    await $('[data-filter=complete]').click();
+    assert.equal(await $('#rows .status').innerText(),'Sharing');
+    assert.equal(await $('[data-filter=seed] .count').innerText(),'0');
+    assert.ok(await $('#act').isEnabled());
+    await $('#more').click();
+    assert.ok(await $('#recheck').isEnabled());
+  },{n:1});
+  await example('deferred file pages follow selection identity and edit capability',async(p,$,api)=>{
+    const row=api.items[0]=selectable(),files=row.files;
+    Object.assign(files[1],{priority:'skip',skipped:true});
+    Object.assign(row,{selection:subset,files:[],files_deferred:true});
+    const reply={offset:0,file_count:3,files,priority_version:row.priority_version,selection:subset};
+    api.page=route=>route.fulfill({json:reply});
+    await $('#rows .status.stop').waitFor();
+    await $('#rows button').click();
+    await $('#tab3').click();
+    await $('.files [role=alert]').waitFor();
+    assert.equal(await $('.file-rows select').count(),0);
+    reply.can_select_files=true;
+    await $('.files [data-offset]').click();
+    await $('[data-value=skip]').waitFor();
+    await $('#more').click();
+    assert.match(await $('#dialog').innerText(),/permanently locks/);
+    row.selection={...subset,id:'c'.repeat(64)};
+    await $('.files [role=alert]').waitFor();
+    assert.equal(await $('.file-rows select').count(),0);
+    await $('#recheck').click();
+    await $('#dialog [role=alert]').filter({hasText:'Files changed'}).waitFor();
+    await p.keyboard.press('Escape');
+    reply.selection=row.selection;
+    reply.can_select_files=row.can_select_files=undefined;
+    await $('.skipped').waitFor();
+    assert.equal(await $('.file-rows select').count(),1);
+    await p.evaluate(hash=>location.hash=hash,'token='+viewer);
+    await $('#viewer').waitFor();
+    await $('#tab3').click();
+    await $('.skipped').waitFor();
+    assert.ok(await $('.file-rows select').isDisabled());
+    assert.equal(api.writes.length,0);
+  },{n:1});
+  await example('invalid selections leave the last snapshot read-only',async(p,$,api)=>{
+    const row=api.items[0]=selectable();
+    row.selection={...subset};
+    Object.assign(row.files[1],{skipped:true,priority:'skip'});
+    await $('#rows .status.stop').waitFor();
+    await $('#rows button').click();
+    await $('#tab3').click();
+    await $('[data-value=skip]').waitFor();
+    for(const [target,key,value] of [[row.selection,'id','A'.repeat(64)],[row,'verified_bytes',41*MiB],
+      [row.selection,'required_pieces',101],[row.files[1],'priority','normal'],[row.files[1],'padding',true]]){
+      const previous=target[key];
+      target[key]=value;
+      await $('#connection').filter({hasText:'Cannot read'}).waitFor();
+      assert.ok(await $('#act').isDisabled());
+      assert.ok(await $('[data-value=skip]').isDisabled());
+      target[key]=previous;
+      await $('#connection').waitFor({state:'hidden'});
+    }
+  },{n:1});
   await example('paused file priority: keyboard, stale edits, page races and viewer access',async(p,$,api)=>{
     const files=Array.from({length:180},(_,i)=>({path:i===3?hostile:`tile-${i}.bin`,length:i===0?0:1,
       offset:i,padding:i===1,priority:i<2?undefined:'normal'}));

@@ -185,10 +185,10 @@ def reader(port, info_hash):
                 raise errors[0]
 
 
-def render(client, lab, directory, name, count=10):
+def render(client, lab, directory, name, count=10, *, capture=None):
     viewer = name in ("viewer", "files", "trackers")
     role = "--viewer" if viewer else "--state"
-    png = directory / (name + ".png")
+    png = directory / ((capture or name) + ".png")
     args = [client, role, lab.state, "--headless-render", png]
     if name not in ("activity", "viewer"):
         args.append("--" + name)
@@ -199,7 +199,7 @@ def render(client, lab, directory, name, count=10):
     if name in ("files", "priorities"):
         summary += " offset=0 files=128"
     if name == "priorities":
-        summary += " priorities=high,low,normal controls=9"
+        summary += " priorities=high,low,skip controls=12"
     check(result.returncode == 0 and summary in result.stderr.splitlines(),
           f"{name}: native client did not confirm the requested live view (exit {result.returncode})")
     with png.open("rb") as stream:
@@ -459,20 +459,23 @@ def peer_review(client, lab, directory, port, binary):
         render(client, lab, directory, "compact-peers")
 
 
-def priority_review(client, lab, directory):
+def priority_review(client, lab, directory, source_port):
     name = "Coastal survey · Field notes"
     digest = lab.add(name, 129, "download", many=True, stage_only=True)
     lab.request("transfers/paused", post=True, body={
-        "metadata": str(lab.data / (name + ".torrent")), "root": str(lab.data), "mode": "download", "connect": "",
+        "metadata": str(lab.data / (name + ".torrent")), "root": str(lab.data), "mode": "download",
+        "connect": f"127.0.0.1:{source_port}",
     })
     route = f"transfers/{digest}/"
     row = lab.wait(lambda rows: rows and rows[0]["id"] == digest and rows[0]["state"] == "paused")[0]
     check(row["files_deferred"] and not row["files"], "expected paused import with deferred files")
     version = row["priority_version"]
-    for index, value in ((128, "high"), (1, "low"), (0, "high")):
+    check(row.get("can_select_files"), "paused download should allow file selection")
+    for index, value in ((128, "high"), (1, "low"), (0, "high"), (2, "skip")):
         offset = index // 128 * 128
         page = lab.request(route + f"files?offset={offset}")
-        check(page["priority_version"] == version and page["files"][index - offset]["priority"] == "normal",
+        check(page.get("can_select_files") and page["priority_version"] == version
+              and page["files"][index - offset]["priority"] == "normal",
               "unexpected priority before edit")
         body = {"index": index, "version": version, "priority": value}
         lab.request(route + "priority", post=True, body=body)
@@ -482,7 +485,23 @@ def priority_review(client, lab, directory):
         page = lab.request(route + f"files?offset={offset}", viewer=True)
         check(updated["state"] == "paused" and page["priority_version"] == version
               and page["files"][index - offset]["priority"] == value, "priority not visible to viewer")
+    selection = updated["selection"]
+    check(page["selection"] == selection and page["files"][2]["skipped"] and selection["skipped_files"] == 1
+          and selection["selected_bytes"] == selection["required_bytes"] == 128 * BLOCK
+          and selection["required_pieces"] == 128, "unexpected file selection")
     render(client, lab, directory, "priorities", count=1)
+    lab.request(route + "resume", post=True, body={"version": version})
+    shared = lab.wait(lambda rows: rows[0]["state"] == "sharing")[0]
+    check(shared["selection"] == selection and not shared.get("can_select_files") and "priority_version" not in shared
+          and shared["verified_bytes"] == 128 * BLOCK and shared["verified_pieces"] == 128,
+          "published selection should share only the required pieces")
+    page = lab.request(route + "files?offset=0", viewer=True)
+    check(page["selection"] == selection and page["files"][2]["skipped"] and "priority" not in page["files"][2],
+          "skipped file must remain visible after publication")
+    for i in range(129):
+        path = lab.data / name / f"Survey sheet {i + 1:03}.bin"
+        check(not path.exists() if i == 2 else path.read_bytes() == DATA, "unexpected selected payload")
+    render(client, lab, directory, "files", count=1, capture="sharing")
     lab.request(route + "remove", post=True)
     lab.wait(lambda rows: not rows)
 
@@ -570,18 +589,23 @@ def main():
         target = directory / "priority"
         target.mkdir()
         pinned = Lab(target)
-        with daemon(binary, pinned, pinned=True):
+        source = directory / "priority-source"
+        source.mkdir()
+        seed = Lab(source)
+        with daemon(binary, pinned, pinned=True), daemon(binary, seed) as source_port:
             snap = pinned.request("snapshot")
             check(snap.get("interface") == "lo" and snap.get("interface_status") == "bound",
                   "expected swarm bound to loopback")
             check(snap.get("paused_import") is True, "daemon does not advertise paused imports")
-            priority_review(args.client.resolve(), pinned, directory)
+            seed.add("Coastal survey · Field notes", 129, many=True)
+            seed.wait(lambda rows: rows and rows[0]["state"] == "seeding")
+            priority_review(args.client.resolve(), pinned, directory, source_port)
         with daemon(binary, lab, utp=args.utp_peers) as port:
             exercise(args.client.resolve(), lab, port, directory, binary if args.utp_peers else None)
         if args.review:
             review = DESKTOP / ".tools/review"
             review.mkdir(exist_ok=True)
-            names = ["activity", "dark", "files", "viewer", "add", "add-error", "magnet", "priorities"]
+            names = ["activity", "dark", "files", "viewer", "add", "add-error", "magnet", "priorities", "sharing"]
             if args.native_actions:
                 names.extend(["trackers", "dht"])
             if args.utp_peers:

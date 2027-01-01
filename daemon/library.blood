@@ -48,8 +48,9 @@ priv fn import_bytes(mut lib: Library, mut e: session.Engine, move args: control
     }
     job.tracking = args.announce
     job.pex = args.pex
-    if kind == .Download && session.has_file_choices(job.meta) {
-        job.priority_version = new_version() catch { std.sys.IoError {} => return problem(503, "Cannot initialize priorities.") }
+    job.action_version = new_version() catch { std.sys.IoError {} => return problem(503, "Cannot initialize the transfer version.") }
+    if job.file_choices && paused {
+        job.allow_selection() catch { std.sys.IoError {} => return problem(400, "Cannot initialize file selection.") }
     }
     if !e.can_add(job) { return problem(409, "Session metadata budget reached.") }
     if args.announce { job.tracker_status = "Waiting for verification" }
@@ -58,12 +59,17 @@ priv fn import_bytes(mut lib: Library, mut e: session.Engine, move args: control
         std.sys.IoError { .. } => return problem(503, "Cannot clear earlier verification state.")
     }
     durable("${lib.state}/$digest.torrent", bytes) catch { std.sys.IoError { .. } => return problem(503, "Cannot save metadata.") }
+    let prior_version = lib.manifest.version
+    let choosing = job.can_select_files()
+    if choosing && prior_version < 3 { lib.manifest.version += 2 }
     lib.manifest.transfers.push(Entry {
         id: move id, digest: move digest, root: args.root, mode: args.mode, connect: args.connect,
-        announce: args.announce, pex: args.pex, web_seed: args.web_seed, dht: args.dht, paused, publishing: false
+        announce: args.announce, pex: args.pex, web_seed: args.web_seed, dht: args.dht, paused,
+        choosing: if choosing { .Some(true) } else { .None }, publishing: false
     })
     save(mut lib) catch {
         std.sys.IoError { .. } => {
+            lib.manifest.version = prior_version
             let _ = lib.manifest.transfers.pop() catch { std.NotFound {} => return problem(500, "Invalid session.") }
             return problem(503, "Could not confirm the session write.")
         }
@@ -73,10 +79,15 @@ priv fn import_bytes(mut lib: Library, mut e: session.Engine, move args: control
     ack()
 }
 
-priv fn change(mut lib: Library, mut e: session.Engine, id: str, action: str) -> Reply
+priv fn change(mut lib: Library, mut e: session.Engine, id: str, action: str, expected: str) -> Reply
     needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, swarmnet.Device } {
     let .Some(index) = e.find(id) else { return problem(404, "Transfer no longer exists.") }
     if !control.action(action) { return problem(404, "Unknown transfer action.") }
+    // Compare before saving, invalidating a checkpoint or claiming a stage.
+    // Another operator might have edited or replaced this paused import.
+    if !expected.is_empty() && e.jobs[index].action_version != expected {
+        return problem(409, "Files changed. Review the current selection before continuing.")
+    }
     let prior = lib.manifest.transfers[index].paused
     if action == "remove" {
         let removed = lib.manifest.transfers.swap_remove(index) catch { std.NotFound {} => return problem(500, "Invalid session.") }
@@ -103,32 +114,62 @@ priv fn change(mut lib: Library, mut e: session.Engine, id: str, action: str) ->
         }
     } else {
         if lib.held.get(index) { return problem(409, e.jobs[index].failure) }
+        let paused = if action == "recheck" { prior } else { action == "pause" }
+        let next = e.jobs[index].mode
+        if action != "pause" && lib.manifest.transfers[index].publishing {
+            next = recovery_mode(e.jobs[index].root, e.jobs[index].meta.name, e.jobs[index].selection_info().is_some()) catch {
+                std.sys.IoError {} => return problem(503, "Cannot inspect the publication destination.")
+            }
+        }
         if action == "recheck" {
             invalidate_checkpoint(lib.state, lib.manifest.transfers[index].digest) catch {
                 std.sys.IoError { .. } => return problem(503, "Could not discard prior verification. Recheck did not start.")
             }
-        } else {
-            let paused = action == "pause"
-            if paused == prior && (e.jobs[index].state == .Paused) == paused && e.jobs[index].state != .Error {
-                return ack()
+        } else if paused == prior && (e.jobs[index].state == .Paused) == paused && e.jobs[index].state != .Error {
+            return ack()
+        }
+        // Persist the lock with the first activation. A paused recheck can
+        // also create a stage, so it must cross the same durable boundary.
+        let lock = lib.manifest.transfers[index].choosing == .Some(true) && action != "pause"
+        if action != "recheck" || lock {
+            let version = ""
+            if lock {
+                version = new_version() catch { std.sys.IoError {} => return problem(503, "Cannot refresh priorities.") }
+                lib.manifest.transfers[index].choosing = .None
             }
             lib.manifest.transfers[index].paused = paused
             save(mut lib) catch {
                 std.sys.IoError { .. } => {
                     lib.manifest.transfers[index].paused = prior
+                    if lock { lib.manifest.transfers[index].choosing = .Some(true) }
                     return problem(503, "Could not confirm the session write.")
                 }
             }
+            if lock { e.jobs[index].action_version = move version }
         }
         e.stop_tracking(index)
         if action == "pause" { e.suspend(index) } else {
-            let physical = std.sys.Fs.exists(std.path.join(e.jobs[index].root, e.jobs[index].meta.name)) ?? false
-            if lib.manifest.transfers[index].publishing && physical { e.jobs[index].mode = .Seed }
+            e.jobs[index].mode = next
             e.recheck(index)
         }
     }
     lib.revision += 1
     ack()
+}
+
+priv fn published(mut lib: Library, mut e: session.Engine, i: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if e.jobs[i].state == .Sharing {
+        lib.manifest.transfers[i].mode = "selected"
+    } else {
+        lib.manifest.transfers[i].mode = "seed"
+        lib.manifest.transfers[i].priorities = []
+    }
+    lib.manifest.transfers[i].web_seed = false
+    lib.manifest.transfers[i].publishing = false
+    e.jobs[i].recovering = false
+    save(mut lib)?
+    e.compact_seed(i)
 }
 
 priv fn advance(mut lib: Library, mut e: session.Engine) -> bool
@@ -138,14 +179,8 @@ priv fn advance(mut lib: Library, mut e: session.Engine) -> bool
     if e.jobs[i].state == .Checking {
         e.jobs[i].check_next()
         if e.jobs[i].state == .Checking { return true }
-        if lib.manifest.transfers[i].publishing && e.jobs[i].state == .Seeding {
-            lib.manifest.transfers[i].mode = "seed"
-            lib.manifest.transfers[i].web_seed = false
-            lib.manifest.transfers[i].priorities = []
-            e.jobs[i].recovering = false
-            lib.manifest.transfers[i].publishing = false
-            save(mut lib)?
-            e.compact_seed(i)
+        if lib.manifest.transfers[i].publishing && e.jobs[i].state.published() {
+            published(mut lib, mut e, i)?
         }
         e.wake_sources(i)
         if e.jobs[i].state != .Error && lib.manifest.transfers[i].paused { e.suspend(i) }
@@ -156,14 +191,8 @@ priv fn advance(mut lib: Library, mut e: session.Engine) -> bool
             save(mut lib)?
         }
         e.jobs[i].publish_and_seed()
-        if e.jobs[i].state == .Seeding {
-            lib.manifest.transfers[i].mode = "seed"
-            lib.manifest.transfers[i].web_seed = false
-            lib.manifest.transfers[i].priorities = []
-            e.jobs[i].recovering = false
-            lib.manifest.transfers[i].publishing = false
-            save(mut lib)?
-            e.compact_seed(i)
+        if e.jobs[i].state.published() {
+            published(mut lib, mut e, i)?
             e.completed(i)
             e.refresh_peers(i)
         }

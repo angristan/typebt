@@ -20,7 +20,7 @@ priv struct Priority {
 }
 
 priv struct Request {
-    priority_version: Option<str> = .None
+    revision: Option<u64> = .None
     page: bool = false
     path: str = "snapshot"
     body: str = ""
