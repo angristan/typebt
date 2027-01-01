@@ -61,8 +61,15 @@ priv fn import_bytes(mut lib: Library, mut e: session.Engine, move args: control
     }
     durable("${lib.state}/$digest.torrent", bytes) catch { std.sys.IoError { .. } => return problem(503, "Cannot save metadata.") }
     let prior_version = lib.manifest.version
+    let prior_limits = lib.manifest.limits
     let choosing = job.can_select_files()
-    if choosing && prior_version < 3 { lib.manifest.version += 2 }
+    if choosing {
+        lib.manifest.version = feature_version(prior_version, !lib.manifest.interface.is_empty(),
+            lib.manifest.https == .Some(true), 3)
+        if lib.manifest.version >= 5 && lib.manifest.limits.is_none() {
+            lib.manifest.limits = .Some(e.limits())
+        }
+    }
     lib.manifest.transfers.push(Entry {
         id: move id, digest: move digest, root: args.root, mode: args.mode, connect: args.connect,
         announce: args.announce, pex: args.pex, web_seed: args.web_seed, dht: args.dht, paused,
@@ -71,6 +78,7 @@ priv fn import_bytes(mut lib: Library, mut e: session.Engine, move args: control
     save(mut lib) catch {
         std.sys.IoError { .. } => {
             lib.manifest.version = prior_version
+            lib.manifest.limits = prior_limits
             let _ = lib.manifest.transfers.pop() catch { std.NotFound {} => return problem(500, "Invalid session.") }
             return problem(503, "Could not confirm the session write.")
         }

@@ -1,0 +1,38 @@
+namespace control
+
+pub const SESSION_LIMIT: u64 = 32
+pub const MAX_TTL: u64 = 86_400
+
+pub fn role(value: str) -> bool { value == "operator" || value == "viewer" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Issue {
+    pub role: str
+    pub ttl_seconds: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Issued {
+    pub ok: bool
+    pub id: str
+    pub role: str
+    pub ttl_seconds: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Revocation { pub id: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Session {
+    pub id: str
+    pub role: str
+    pub remaining_seconds: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SessionList { pub sessions: Vec<Session> }

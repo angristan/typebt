@@ -33,10 +33,63 @@ priv struct Manifest {
     @std.Json(omit_empty)
     interface: str = ""
     @std.Json(omit_empty)
+    https: Option<bool> = .None
+    @std.Json(omit_empty)
     limits: Option<session.Limits> = .None
     @std.Json(omit_empty)
     pending_moves: Map<str, MoveIntent> = Map.new()
     transfers: Vec<Entry>
+}
+
+// Version pairs keep an interface pin and the HTTPS requirement explicit.
+// Feature upgrades never lower a newer session's version.
+priv fn feature_version(current: u64, pinned: bool, https: bool, minimum: u64) -> u64 {
+    let base = std.num.max(current, minimum)
+    let required = if https && base < 11 { 11 } else { base }
+    if pinned && required % 2 == 1 { std.u64.saturating_add(required, 1) } else { required }
+}
+
+priv fn prepare_startup_manifest(mut lib: Library, pinned: bool, https: bool, limits: session.Limits) -> bool {
+    let required_https = https || lib.manifest.https == .Some(true)
+    let minimum = if required_https { 11 } else { lib.manifest.version }
+    let next = feature_version(lib.manifest.version, pinned, required_https, minimum)
+    let changed = next != lib.manifest.version || (pinned && lib.manifest.interface.is_empty()) ||
+        (required_https && lib.manifest.https != .Some(true)) ||
+        (next >= 5 && lib.manifest.limits.is_none())
+    if !changed { return false }
+    lib.manifest.version = next
+    if pinned { lib.manifest.interface = "lo" }
+    if required_https { lib.manifest.https = .Some(true) }
+    if next >= 5 && lib.manifest.limits.is_none() { lib.manifest.limits = .Some(limits) }
+    true
+}
+
+priv fn supported_manifest(manifest: Manifest) -> bool {
+    let interface_ok = match manifest.version {
+        1 | 3 | 5 | 7 | 9 | 11 => manifest.interface.is_empty()
+        2 | 4 | 6 | 8 | 10 | 12 => manifest.interface == "lo"
+        _ => false
+    }
+    let https_ok = if manifest.version >= 11 { manifest.https == .Some(true) } else { manifest.https.is_none() }
+    interface_ok && https_ok && (manifest.version >= 5) == manifest.limits.is_some() &&
+        manifest.transfers.len() <= LIBRARY_LIMIT
+}
+
+// Option<bool> distinguishes an absent flag from false, but JSON null must
+// not silently become absence. Check the raw field as well as the derive's
+// strict unknown-field and duplicate-field handling.
+priv fn https_json_shape(data: [u8]) -> bool fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(data)
+    let found: u64 = 0
+    loop {
+        let next = cursor.next_field()?
+        let .Some(field) = next else { break }
+        if field.key_str()? == "https" {
+            found += 1
+            if found > 1 || field.value.kind()? != .Bool { return false }
+        }
+    }
+    true
 }
 
 priv struct Library {
@@ -117,8 +170,7 @@ priv fn secret(path: str) -> str needs { std.sys.Fs, std.os.Libc, std.sys.Random
     fails { std.sys.IoError } {
     control.read_token(path) catch {
         std.sys.IoError { kind: .NotFound, .. } => {
-            let bytes = std.sys.Random.bytes(32) catch { _ => fail std.sys.io(.Other { code: 0 }, "randomness") }
-            let key = std.enc.hex_str(bytes)
+            let key = new_secret()?
             durable(path, "$key\n")?
             key
         }
@@ -135,10 +187,15 @@ priv fn read_keys(state: str) -> Credentials needs { std.sys.Fs, std.os.Libc, st
 }
 
 priv fn save(mut lib: Library) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !supported_manifest(lib.manifest) { fail std.sys.io(.Invalid, "unsupported session manifest") }
     let json = std.json.encode(lib.manifest)
     if json.len() > MANIFEST_LIMIT { fail std.sys.io(.Invalid, "session limit") }
-    let output = std.sys.AtomicFile.create("${lib.state}/session.json", 0o600)?
-    output.write_all(json) catch {
+    replace_state(mut lib, "session.json", json)?
+}
+
+priv fn replace_state(mut lib: Library, name: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let output = std.sys.AtomicFile.create("${lib.state}/$name", 0o600)?
+    output.write_all(data) catch {
         e => {
             output.abort()
             fail e
@@ -159,18 +216,14 @@ priv fn read_manifest(state: str) -> Manifest needs { std.sys.Fs } fails { std.s
         std.sys.IoError { kind: .NotFound, .. } => return Manifest { version: 1, transfers: [] }
         err => fail err
     }
+    let shape = https_json_shape(data) catch { _ => fail std.sys.io(.Invalid, "damaged session manifest") }
+    if !shape { fail std.sys.io(.Invalid, "damaged session manifest") }
     let manifest = std.json.decode_bytes<Manifest>(data) catch {
         _ => fail std.sys.io(.Invalid, "damaged session manifest")
     }
     // Paired versions prevent a missing field from silently turning off a
-    // required interface or the session's bandwidth limits.
-    let supported = match manifest.version {
-        1 | 3 | 5 | 7 | 9 => manifest.interface.is_empty()
-        2 | 4 | 6 | 8 | 10 => manifest.interface == "lo"
-        _ => false
-    }
-    if !supported || (manifest.version >= 5) != manifest.limits.is_some() ||
-        manifest.transfers.len() > LIBRARY_LIMIT {
+    // required interface, HTTPS or the session's bandwidth limits.
+    if !supported_manifest(manifest) {
         fail std.sys.io(.Invalid, "unsupported session manifest")
     }
     if manifest.limits is .Some(l) && !l.valid() { fail std.sys.io(.Invalid, "invalid saved speed limits") }

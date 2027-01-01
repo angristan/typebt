@@ -17,7 +17,8 @@ priv fn save_labels(mut lib: Library, i: u64, move labels: Vec<str>, limits: ses
     let version = lib.manifest.version
     let before = lib.manifest.limits
     let previous = std.mem.replace(mut lib.manifest.transfers[i].labels, move labels)
-    if version < 7 { lib.manifest.version = if lib.manifest.interface.is_empty() { 7 } else { 8 } }
+    lib.manifest.version = feature_version(version, !lib.manifest.interface.is_empty(),
+        lib.manifest.https == .Some(true), 7)
     lib.manifest.limits = .Some(limits)
     save(mut lib) catch {
         err => {

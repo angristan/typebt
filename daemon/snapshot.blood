@@ -118,10 +118,10 @@ priv fn row(mut out: std.bytes.Bytes, lib: Library, e: session.Engine, i: u64, a
 }
 
 priv fn snapshot(mut history: SnapshotHistory, e: session.Engine, access: Access, since: str,
-    move cursor: str, observed_ms: u64, now: u64, lib: Library) -> Reply {
+    move cursor: str, observed_ms: u64, now: u64, lib: Library, scope: str = "") -> Reply {
     if lib.manifest.transfers.len() != e.jobs.len() { return problem(500, "Invalid session.") }
     let tick_ms = now / 1_000_000
-    let (base, elapsed) = begin_snapshot(mut history, e, access, since, tick_ms)
+    let (base, elapsed) = begin_snapshot(mut history, e, access, scope, since, tick_ms)
     if cursor == since || known_cursor(history, cursor) { return problem(503, "Cannot issue a snapshot cursor.") }
     let body = std.bytes.Bytes.with_capacity(if base == 0 { 256 + 1024 * e.jobs.len() } else { 512 })
     let batch = e.observations(now, true)
@@ -149,7 +149,7 @@ priv fn snapshot(mut history: SnapshotHistory, e: session.Engine, access: Access
     body.push_str("]}")
     if base == 0 { count_snapshot(mut history.full, rows, body.len()) }
     else { count_snapshot(mut history.delta, rows, body.len()) }
-    remember_cursor(mut history, access, move cursor, tick_ms)
+    remember_cursor(mut history, access, scope, move cursor, tick_ms)
     Reply { body: move body }
 }
 

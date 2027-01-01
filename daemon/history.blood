@@ -8,6 +8,7 @@ priv const CURSOR_LIMIT: u64 = 64
 priv struct Receipt {
     cursor: str
     access: Access
+    scope: str
     at: u64
     tick_ms: u64
 }
@@ -123,7 +124,7 @@ priv fn quiet_row(j: session.Job, a: session.Activity) -> Option<QuietRow> {
     })
 }
 
-priv fn begin_snapshot(mut h: SnapshotHistory, e: session.Engine, access: Access, since: str, tick_ms: u64) -> (u64, u64) {
+priv fn begin_snapshot(mut h: SnapshotHistory, e: session.Engine, access: Access, scope: str, since: str, tick_ms: u64) -> (u64, u64) {
     h.sequence += 1
     if h.membership != e.membership_revision() || h.held != e.network_held() || h.holds != e.interface_holds() {
         h.recent.clear()
@@ -134,7 +135,7 @@ priv fn begin_snapshot(mut h: SnapshotHistory, e: session.Engine, access: Access
     }
     if since.is_empty() { return (0, 0) }
     for entry in h.recent {
-        if entry.cursor == since && entry.access == access && entry.tick_ms <= tick_ms {
+        if entry.cursor == since && entry.access == access && entry.scope == scope && entry.tick_ms <= tick_ms {
             return (entry.at, tick_ms - entry.tick_ms)
         }
     }
@@ -158,8 +159,8 @@ priv fn include_row(mut h: SnapshotHistory, i: u64, j: session.Job, a: session.A
     h.rows[i].changed > base
 }
 
-priv fn remember_cursor(mut h: SnapshotHistory, access: Access, move cursor: str, tick_ms: u64) {
-    let receipt = Receipt { cursor: move cursor, access, at: h.sequence, tick_ms }
+priv fn remember_cursor(mut h: SnapshotHistory, access: Access, scope: str, move cursor: str, tick_ms: u64) {
+    let receipt = Receipt { cursor: move cursor, access, scope: scope.clone(), at: h.sequence, tick_ms }
     if h.recent.len() < CURSOR_LIMIT {
         h.recent.push(move receipt)
         h.replace = 0

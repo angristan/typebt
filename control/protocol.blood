@@ -28,6 +28,10 @@ pub struct LimitChange {
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Rotation { pub role: str }
+
+@derive(std.Json)
 pub struct ActionVersion {
     pub version: str
 }

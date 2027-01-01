@@ -241,6 +241,50 @@ assert the lifecycle events TypeBT sends.
   Interactive desktop behavior, macOS integration, packaging and remote
   operation remain unverified.
 
+### HTTPS control listener
+
+The optional `typebtd --https 127.0.0.1:0 --tls-cert CHAIN.pem --tls-key
+KEY.pem` listener is separate from HTTPS tracker and web-seed clients. It
+requires all three flags exactly once, forbids `--http`, and accepts only
+canonical numeric IPv4 or IPv6 loopback. The daemon prints and stores the
+actual `https://` authority. [The control guide](control.md#optional-https-control)
+has the complete disposable CA/leaf setup and a Python client example.
+
+The server requires TLS 1.2 or newer, a currently valid leaf with an exact IP
+SAN and a matching chain/key. It reads bounded regular files through
+no-follow descriptor walks, enforces key ownership, one link and mode 0400 or
+0600, rejects keys in the payload root outside protected state, and reserves
+state-owned filenames. The HTTPS app bundle must be outside private state
+and the payload root, separate from the key. Temporary tokens are issued and
+revoked through the owner-only Unix CLI. Management endpoints remain
+Unix-only. HTTPS refuses permanent credentials. One request is served per
+connection with bounded nonblocking I/O. Complete replies end with an
+authenticated close alert. Cancellation can close a partial reply immediately.
+
+[Loopback integration tests](../tests/test_control_https.py) cover real TLS
+responses, multi-record bodies, slow readers, authenticated close, IPv4 and
+IPv6, authentication and cancellation, identity/path refusal, and restart
+behavior. [Fault tests](../tests/test_control_faults.py) pause two encrypted
+replies during revocation and interrupt the first HTTPS manifest save
+before and after publication. [Native tests](../daemon/https_tests.blood) cover canonical
+addresses, strict manifest fields and version upgrades. Existing HTTP,
+temporary-session, tracker and mirror suites remain separate regression
+checks. These are loopback results, not a remote or public-internet claim.
+The bundled graphical clients have not been migrated to HTTPS here.
+
+| Session manifest | Compatibility rule |
+| --- | --- |
+| 1–10 | Existing encodings remain valid; any `https` field is rejected. |
+| 11 | Requires `https: true`, explicit saved limits and no interface pin. |
+| 12 | Requires `https: true`, explicit saved limits and `interface: "lo"`. |
+
+A validated HTTPS upgrade is saved only after the listeners are ready and
+before swarm work starts. Versions 11 and 12 cannot be opened without HTTPS
+or downgraded to HTTP. Interface, limit, label, selection, move-journal and
+recovery writes preserve the version and requirement. See
+[manifest compatibility](control.md#required-interface) for the full paired
+version table.
+
 ### HTTPS trackers
 
 Use `--announce` with `https://127.0.0.1:PORT/announce` or
@@ -269,7 +313,8 @@ and drops its peers. The next tracker must authorize the transfer again.
 during regular and completion announces. [Transport tests](../session/transport_tests.blood)
 and [short writes](../session/tlsio/stream_tests.blood) check which
 interrupted completions are eligible for retry. This coverage applies
-to tracker traffic only. The local control server still uses HTTP.
+to tracker traffic only and is independent of the optional HTTPS control
+listener above. The default local control listener remains HTTP.
 
 #### Sharing HTTPS tracker connections
 

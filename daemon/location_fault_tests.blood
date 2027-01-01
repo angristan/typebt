@@ -237,3 +237,71 @@ test "relink cannot change either payload and a failed session sync rolls back o
         }
     }
 }
+test "HTTPS move journals and recovery preserve the required version and limits" {
+    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live, storage.PublishPosix, tlsio.Tls } {
+        for pinned in [false, true] {
+            let base = if std.os.target() == .MacOs { "/private/tmp" } else { "/tmp" }
+            let tmp = std.r#test.TempDir.new_in(base, "https-move")?
+            defer tmp.close_quiet()
+            let root = tmp.path()
+            let state = "$root/state"
+            let lib = Library { state: state.clone(), allowed: root.clone(), trust: .FileGeneration }
+            lib.manifest.version = if pinned { 12 } else { 11 }
+            lib.manifest.interface = if pinned { "lo" } else { "" }
+            lib.manifest.https = .Some(true)
+            lib.manifest.limits = .Some(session.Limits.unlimited())
+            let e = session.Engine.open(std.sys.SocketAddr.localhost(0))?
+            defer { let _ = try e.close() }
+            prepare_location(mut lib, mut e, root, true)?
+            provide { LocationCut(1, 1) } {
+                assert (try advance(mut lib, mut e)).is_err()
+            }
+            assert lib.unconfirmed
+            let visible = read_manifest(state)?
+            assert visible.version == (if pinned { 12 } else { 11 })
+            assert visible.https == .Some(true) && visible.limits.is_some()
+            assert visible.pending_moves.len() == 1
+            let restarted = Library {
+                state: state.clone(), allowed: root.clone(), manifest: move visible, trust: .FileGeneration
+            }
+            let fresh = session.Engine.open(std.sys.SocketAddr.localhost(0))?
+            defer { let _ = try fresh.close() }
+            restore(mut restarted, mut fresh)?
+            recover_locations(mut restarted, mut fresh)?
+            let after = read_manifest(state)?
+            assert after.version == (if pinned { 12 } else { 11 })
+            assert after.interface == (if pinned { "lo" } else { "" })
+            assert after.https == .Some(true) && after.limits.is_some()
+            assert after.pending_moves.is_empty()
+        }
+    }
+}
+
+test "endpoint publication preserves prior files before rename and removes a visible partial commit" {
+    provide { std.sys.Host, std.os.Libc } {
+        for cut in 0..2 {
+            let tmp = std.r#test.TempDir.with_prefix("endpoint-cut")?
+            defer tmp.close_quiet()
+            let state = tmp.join("state")?
+            std.sys.Fs.make_dir_all(state)?
+            let path = "$state/endpoint"
+            std.sys.write_text(path, "prior\n")?
+            provide { LocationCut(cut, cut) } {
+                assert (try publish_endpoint(state, "https://127.0.0.1:9443")).is_err()
+            }
+            if cut == 0 {
+                assert std.sys.Fs.read_text(path)? == "prior\n"
+            } else {
+                assert !std.sys.Fs.exists(path)?
+            }
+        }
+        let tmp = std.r#test.TempDir.with_prefix("endpoint-ok")?
+        defer tmp.close_quiet()
+        let state = tmp.join("state")?
+        std.sys.Fs.make_dir_all(state)?
+        publish_endpoint(state, "127.0.0.1:9443")?
+        assert std.sys.Fs.read_text("$state/endpoint")? == "127.0.0.1:9443\n"
+        cleanup_endpoint(state)
+        assert !std.sys.Fs.exists("$state/endpoint")?
+    }
+}

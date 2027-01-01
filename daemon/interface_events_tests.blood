@@ -1,7 +1,8 @@
 namespace typebtd
 
-priv fn send_magnet(s: Server, root: str, dest: std.sys.SocketAddr) -> std.os.Fd
+priv fn send_magnet(s: Server, root: str, dest: std.sys.SocketAddr, credential: str = "") -> std.os.Fd
     needs { std.sys.Net } fails { std.sys.IoError } {
+    let token = if credential.is_empty() { s.keys.token.clone() } else { credential.clone() }
     let args = control.Import {
         metadata: "magnet:?xt=urn:btih:0000000000000000000000000000000000000000",
         root: root.clone(), mode: "download", connect: dest.text()
@@ -9,9 +10,28 @@ priv fn send_magnet(s: Server, root: str, dest: std.sys.SocketAddr) -> std.os.Fd
     let body = std.json.encode(args)
     let fd = std.sys.Net.connect(session.endpoint(s.authority, false)?, .None)?
     errdefer std.sys.Net.close_quiet(move fd)
-    std.sys.Net.send(fd, "POST /v1/transfers HTTP/1.1\r\nHost: ${s.authority}\r\nAuthorization: Bearer ${s.keys.token}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+    std.sys.Net.send(fd, "POST /v1/transfers HTTP/1.1\r\nHost: ${s.authority}\r\nAuthorization: Bearer ${token}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
     std.sys.Net.set_nonblocking(fd, true)?
     move fd
+}
+
+// The session can expire while an initially authorized peer advance
+// encounters backpressure. No byte of the first handshake leaves the host.
+priv layer ExpireMagnetWrite: std.sys.Net needs { std.sys.Net, std.sys.Clock.TestControl } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        if std.sys.Clock.Test.reading() == 0 {
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            fail std.sys.io(.WouldBlock, "magnet handshake")
+        }
+        std.sys.Net.send_from(fd, tx, from)?
+    }
+    ..
+}
+
+priv fn magnet_grant(mut s: Server, state: str, ttl: u64) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let issue = std.json.encode(control.Issue { role: "operator", ttl_seconds: ttl })
+    assert issue_session(mut s.keys, state, issue).status == 200
+    s.keys.grants[s.keys.grants.len() - 1].token.clone()
 }
 
 priv fn retryable(fd: std.os.Fd, expected: str) -> bool needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
@@ -19,6 +39,88 @@ priv fn retryable(fd: std.os.Fd, expected: str) -> bool needs { std.sys.Net } fa
     while data.len() < 4096 && std.sys.Net.recv_upto(fd, mut data, 4096)? != 0 {}
     let response = data.to_str()?
     response.starts_with("HTTP/1.1 503 ") && response.contains(expected)
+}
+
+test "temporary expiry before or during a peer advance cancels only matching magnets" {
+    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live, tlsio.Tls } {
+        provide { std.sys.Clock.Test } {
+            for during in [false, true] {
+                for mixed in [false, true] { magnet_expiry(mixed, during)? }
+            }
+        }
+    }
+}
+
+priv fn magnet_expiry(mixed: bool, during: bool)
+    needs { std.sys.Clock, std.sys.Clock.TestControl, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll,
+        std.sys.Random, std.os.Libc, swarmnet.Device, tlsio.Tls } fails { std.sys.IoError } {
+    std.sys.Clock.Test.reset()
+    let tmp = std.r#test.TempDir.with_prefix("expiry")?
+    defer tmp.close_quiet()
+    let lib = Library { state: tmp.join("state")?, allowed: tmp.join("data")? }
+    std.sys.Fs.make_dir_all(lib.state)?
+    std.sys.Fs.make_dir_all(lib.allowed)?
+    let addr = std.sys.SocketAddr.localhost(0)
+    let e = session.Engine.open(addr)?
+    defer { let _ = try e.close() }
+    let s = open_server(
+        mut e, lib.state, addr, read_keys(lib.state)?, std.bytes.Bytes.new(), false
+    )?
+    defer close_server(move s, mut e)
+
+    let short = magnet_grant(mut s, lib.state, 1)
+    let older = if mixed { magnet_grant(mut s, lib.state, 60) } else { short.clone() }
+    let l1 = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move l1)
+    let l2 = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move l2)
+    std.sys.Net.set_nonblocking(l1, true)?
+    std.sys.Net.set_nonblocking(l2, true)?
+    let c1 = send_magnet(s, lib.allowed, addr.with_port(std.sys.Net.local_port(l1)?), older)?
+    defer std.sys.Net.close_quiet(move c1)
+    let c2 = send_magnet(s, lib.allowed, addr.with_port(std.sys.Net.local_port(l2)?), short)?
+    defer std.sys.Net.close_quiet(move c2)
+
+    accept(mut s, mut e, std.sys.Clock.now(), false)?
+    for i in 0..s.clients.len() { e.notifications.push(s.clients[i].key) }
+    process(mut s, mut lib, mut e)?
+    assert s.magnets.len() == 2 && s.clients.len() == 2
+
+    let p1 = std.sys.Net.accept_nonblocking(l1)?
+    defer std.sys.Net.close_quiet(move p1)
+    let p2 = std.sys.Net.accept_nonblocking(l2)?
+    defer std.sys.Net.close_quiet(move p2)
+    std.sys.Net.set_nonblocking(p1, true)?
+    std.sys.Net.set_nonblocking(p2, true)?
+
+    e.notifications.clear()
+    for i in 0..s.magnets.len() { e.notifications.push(s.magnets[i].key) }
+    expire_sessions(mut s, mut e, std.sys.Clock.now())
+    assert s.magnets.len() == 2 && s.clients.len() == 2
+
+    if during {
+        provide { ExpireMagnetWrite } { progress_magnets(mut s, mut lib, mut e)? }
+        assert std.sys.Clock.Test.reading() == 1_000_000_000
+    } else {
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        progress_magnets(mut s, mut lib, mut e)?
+    }
+
+    let rx = std.bytes.Bytes.new()
+    // EOF on each canceled peer and control socket, with no preceding data.
+    assert std.sys.Net.recv_upto(p2, mut rx, 69)? == 0
+    assert std.sys.Net.recv_upto(c2, mut rx, 1)? == 0
+    if mixed {
+        assert std.sys.Net.recv_upto(p1, mut rx, 69)? == 68
+        assert rx.byte(0) == 19 && (rx.to_str_range(1, 20) ?? "") == "BitTorrent protocol"
+        assert s.clients.len() == 1 && s.magnets.len() == 1 && s.keys.grants.len() == 1
+        assert s.clients[0].login.id == s.keys.grants[0].login.id && s.magnets[0].client == s.clients[0].key
+    } else {
+        assert std.sys.Net.recv_upto(p1, mut rx, 69)? == 0
+        assert std.sys.Net.recv_upto(c1, mut rx, 1)? == 0
+        assert s.clients.is_empty() && s.magnets.is_empty() && s.keys.grants.is_empty()
+    }
+    assert s.queued == 0 && lib.manifest.transfers.is_empty()
 }
 
 test "a magnet device failure cancels both control requests before the first handshake" {

@@ -1,0 +1,138 @@
+namespace typebtd
+
+// Both replies are encrypted by Channel.respond. Deliver one complete TLS
+// 1.2 application record (the HTTP header) per reader, then keep the body
+// blocked until the Unix revocation has run. Leave handshakes untouched.
+priv fn application_end(buf: [u8], at: u64) -> u64 {
+    if at + 5 >= buf.len() || buf[at] != 23 || buf[at + 1] != 3 || buf[at + 2] != 3 { return 0 }
+    let size = std.bytes.load_u16_be(buf, at + 3).to_u64()
+    let end = at + 5 + size
+    if size == 0 || end > buf.len() { return 0 }
+    end
+}
+
+priv layer PausedReply: std.sys.Net needs { std.sys.Net, std.sys.Stdio } {
+    let first: std.sync.Atomic<i32> = std.sync.Atomic.new<i32>(-1)
+    let second: std.sync.Atomic<i32> = std.sync.Atomic.new<i32>(-1)
+
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let end = application_end(tx, 0)
+        if end == 0 { return std.sys.Net.send_from(fd, tx, from)? }
+        assert application_end(tx, end) > end
+        if from == 0 {
+            std.sys.Net.send(fd, tx.view_range(0, end))?
+            return end
+        }
+        assert from == end
+        let raw = fd.borrow().raw_fd()
+        if first.load(.Relaxed) != raw && second.load(.Relaxed) != raw {
+            if first.load(.Relaxed) < 0 { first.store(raw, .Relaxed) }
+            else { assert second.load(.Relaxed) < 0; second.store(raw, .Relaxed) }
+            std.sys.Stdio.write_out("blocked\n")?
+        }
+        fail std.sys.io(.WouldBlock, "test reply")
+    }
+    ..
+}
+
+priv fn checked_turn(mut s: Server, mut lib: Library, mut e: session.Engine)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, swarmnet.Device, tlsio.Tls }
+    fails { std.sys.IoError } {
+    e.tick(100_000_000)?
+    process(mut s, mut lib, mut e)?
+    let queued: u64 = 0
+    for i in 0..s.clients.len() { queued += s.clients[i].header.len() + s.clients[i].tx.len() }
+    assert s.queued == queued
+}
+
+// A bounded driver around the real control loop lets the test inspect
+// internal ownership and queued bytes without adding a diagnostic route.
+priv fn exercise_replies(config: Config)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.Stdio, swarmnet.Device, tlsio.Tls } fails { std.sys.IoError } {
+    ensure_directories(config.state, config.allowed)?
+    validate_control_paths(config)?
+    let lib = Library { state: config.state.clone(), allowed: config.allowed.clone() }
+    let e = session.Engine.open(config.listen)?
+    defer { let _ = try e.close() }
+    let chain = read_control_file(config.tls_cert, tlsio.CHAIN_LIMIT, false)?
+    let key = read_control_file(config.tls_key, tlsio.KEY_LIMIT, true)?
+    defer key.truncate_zeroize(0)
+    let s = open_https_server(mut e, lib.state, config.http, read_keys(lib.state)?, std.bytes.Bytes.new(), false, chain, key)?
+    defer close_server(move s, mut e)
+    defer { let _ = try std.sys.Fs.remove("${lib.state}/control.sock") }
+    std.sys.Stdio.write_out("${s.authority}\n")?
+    let until = std.sys.Clock.now() + 8_000_000_000
+    let both: u64 = 0
+    let survivor = ""
+    provide { PausedReply } {
+        while both == 0 || s.keys.grants.len() == 2 {
+            assert std.sys.Clock.now() < until
+            checked_turn(mut s, mut lib, mut e)?
+            if both == 0 && s.clients.len() == 2 && s.keys.grants.len() == 2 &&
+                s.clients[0].tls.enabled() && s.clients[1].tls.enabled() &&
+                s.clients[0].sent > 0 && s.clients[1].sent > 0 {
+                both = s.queued
+                survivor = s.keys.grants[1].login.id.clone()
+            }
+        }
+    }
+    assert s.clients.len() == 1 && s.keys.grants.len() == 1
+    assert s.clients[0].login.id == survivor && s.keys.grants[0].login.id == survivor
+    assert s.queued > 0 && s.queued < both
+    while !s.clients.is_empty() {
+        assert std.sys.Clock.now() < until
+        checked_turn(mut s, mut lib, mut e)?
+    }
+    assert s.queued == 0
+    std.sys.Stdio.write_out("drained\n")?
+}
+
+// The first HTTPS upgrade writes the endpoint, then session.json. Fail
+// only after observing the new endpoint on disk inside the real startup.
+priv layer StartupCut(state: str, visible: bool): std.sys.Fs needs { std.sys.Fs, std.sys.Stdio } {
+    let failed: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if !visible && std.sys.Fs.exists("$state/endpoint")? {
+            assert (std.sys.Fs.read_text("$state/endpoint") ?? "").starts_with("https://127.0.0.1:")
+            failed.store(true, .Relaxed)
+            std.sys.Stdio.write_out("file\n")?
+            fail std.sys.io(.Other { code: std.os.ENOSPC }, "test manifest")
+        }
+        std.sys.Fs.sync(fd, how)?
+    }
+
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        if failed.load(.Relaxed) {
+            assert !std.sys.Fs.exists("$state/endpoint")?
+            std.sys.Fs.sync_dir_os(dir)?
+            std.sys.Stdio.write_out("cleaned\n")?
+            return
+        }
+        if visible && std.sys.Fs.exists("$state/endpoint")? && read_manifest(state)?.https == .Some(true) {
+            assert (std.sys.Fs.read_text("$state/endpoint") ?? "").starts_with("https://127.0.0.1:")
+            failed.store(true, .Relaxed)
+            std.sys.Stdio.write_out("directory\n")?
+            fail std.sys.io(.Other { code: std.os.EIO }, "test manifest directory")
+        }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, storage.PublishPosix, swarmnet.Device.Live, tlsio.Tls } {
+        try {
+            let config = arguments(std.os.args())?
+            assert config.https
+            if std.sys.Env.var("TYPEBT_TEST_STARTUP_CUT") is .Some(phase) {
+                provide { StartupCut(config.state.clone(), phase == "directory") } { run(config)? }
+            } else { exercise_replies(config)? }
+            0
+        } catch {
+            Usage {} => 2
+            std.sys.IoError { .. } => 1
+        }
+    }
+}

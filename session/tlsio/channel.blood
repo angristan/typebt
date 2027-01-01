@@ -1,0 +1,112 @@
+namespace tlsio
+
+/// Accepted TLS connection. The daemon owns the nonblocking socket and
+/// drives at most one incoming flight or one bounded reply batch per turn.
+pub linear struct Channel {
+    priv session: Option<Session>
+    priv accepting: bool = true
+    priv closing: bool = false
+    priv wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv sent: u64 = 0
+    priv handshake_bytes: u64 = 0
+}
+
+pub fn Channel.off() -> Channel { Channel { session: .None } }
+pub fn Channel.enabled(c: Channel) -> bool { c.session.is_some() }
+
+pub fn Acceptor.open(a: Acceptor) -> Channel needs { Tls } fails { std.sys.IoError } {
+    let .Some(ctx) = a.context else { fail failed() }
+    Channel { session: .Some(new_session(ctx, .None)?) }
+}
+
+pub fn Channel.close(move c: Channel) needs { Tls } {
+    let Channel { session, .. } = move c
+    if move session is .Some(p) { OpenSsl.free(p.ssl) }
+}
+
+/// No surplus records or pending handshake work at a request boundary.
+pub fn Channel.quiet(c: Channel) -> bool needs { Tls } {
+    let .Some(p) = c.session else { return true }
+    !c.accepting && !c.closing && c.wire.is_empty() && OpenSsl.has_pending(p.ssl) == 0 &&
+        OpenSsl.pending(p.input).to_u64() == 0 && OpenSsl.pending(p.output).to_u64() == 0
+}
+
+pub fn Channel.receive(mut c: Channel, fd: std.os.Fd, mut rx: std.bytes.Bytes, room: u64)
+    -> Step needs { Tls, std.sys.Net } fails { std.sys.IoError } {
+    let .Some(p) = c.session else { fail failed() }
+    if c.closing || room == 0 || room > 4 * RECORD { fail failed() }
+    let start = rx.len()
+    let end = start + room
+    let at = start
+    defer rx.truncate(at)
+    let fed = false
+    loop {
+        let (ready, _) = drain(p.output, fd, mut c.wire, mut c.sent)?
+        if !ready { return .Write }
+        if at == end { return .Full }
+        OpenSsl.clear()
+        let count = std.ffi.CSize.from_u64(0)
+        let result = if c.accepting { OpenSsl.accept(p.ssl) }
+        else {
+            let stop = std.num.min(end, at + RECORD)
+            if rx.len() < stop { rx.resize(stop, 0) }
+            let tail = rx.slice_mut(at, stop)
+            OpenSsl.read(p.ssl, mut tail, mut count)
+        }
+        if result == 1 {
+            if c.accepting { c.accepting = false }
+            else {
+                if count.to_u64() == 0 || count.to_u64() > end - at { fail failed() }
+                at += count.to_u64()
+            }
+            continue
+        }
+        let error = OpenSsl.error(p.ssl, result)
+        if error == ZERO_RETURN { return .End }
+        if error != WANT_READ { fail failed() }
+        let (flushed, _) = drain(p.output, fd, mut c.wire, mut c.sent)?
+        if !flushed { return .Write }
+        if fed || at != start || !feed(p.input, fd, mut c.wire, c.accepting, mut c.handshake_bytes)? {
+            return .Read
+        }
+        fed = true
+    }
+}
+
+priv fn seal(ssl: Ssl, bytes: [u8]) needs { Tls } fails { std.sys.IoError } {
+    let count = std.ffi.CSize.from_u64(0)
+    OpenSsl.clear()
+    if OpenSsl.write(ssl, bytes, mut count) != 1 || count.to_u64() != bytes.len() { fail failed() }
+}
+
+/// Encrypt the header and at most two body records per turn. `consumed`
+/// tracks plaintext accepted by OpenSSL. A partial socket write keeps its
+/// ciphertext until the next turn. Finish with one outbound close_notify.
+pub fn Channel.respond(mut c: Channel, fd: std.os.Fd, header: [u8], body: [u8], mut consumed: u64)
+    -> bool needs { Tls, std.sys.Net } fails { std.sys.IoError } {
+    let .Some(p) = c.session else { fail failed() }
+    if c.accepting || header.is_empty() || header.len() > RECORD { fail failed() }
+    let (ready, _) = drain(p.output, fd, mut c.wire, mut c.sent)?
+    if !ready { return false }
+    if c.closing { return true }
+    if consumed == 0 {
+        seal(p.ssl, header)?
+        consumed = header.len()
+    }
+    if consumed < header.len() || consumed - header.len() > body.len() { fail failed() }
+    let start = consumed - header.len()
+    let end = std.num.min(body.len(), start + 2 * RECORD)
+    if start < end {
+        seal(p.ssl, body[start..end])?
+        consumed += end - start
+    }
+    if end == body.len() {
+        OpenSsl.clear()
+        // 0 means the local close alert is ready and the peer's is still
+        // outstanding. A completed HTTP response needs no further input.
+        if OpenSsl.shutdown(p.ssl) < 0 { fail failed() }
+        c.closing = true
+    }
+    let (flushed, _) = drain(p.output, fd, mut c.wire, mut c.sent)?
+    flushed && c.closing
+}

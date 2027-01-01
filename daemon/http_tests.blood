@@ -8,14 +8,14 @@ test "HTTP control requests require the exact listener authority, origin and rol
     let op = "\r\nAuthorization: Bearer ${auth.token}"
     let viewer = "\r\nAuthorization: Bearer ${auth.viewer}"
     assert (try parse_head(get, host, auth)).is_err()
-    assert parse_head("$get$viewer", host, auth)?.access == .Viewer
+    assert parse_head("$get$viewer", host, auth)?.login.role == .Viewer
     assert (try parse_head("$post$viewer", host, auth)).is_err()
-    assert parse_head("$post$op\r\nOrigin: http://$host", host, auth)?.access == .Operator
+    assert parse_head("$post$op\r\nOrigin: http://$host", host, auth)?.login.role == .Operator
     assert (try parse_head("$post$op\r\nOrigin: null", host, auth)).is_err()
     assert (try parse_head("$post$op$op", host, auth)).is_err()
     assert (try parse_head("$get$op\r\nHost: $host", host, auth)).is_err()
     assert (try parse_head("$get$op", "other", auth)).is_err()
-    assert parse_head("GET / HTTP/1.1\r\nHost: $host", host, auth)?.access == .None
+    assert parse_head("GET / HTTP/1.1\r\nHost: $host", host, auth)?.login.role == .None
 }
 
 test "control messages reject ambiguous body length and unsupported framing" {
@@ -42,4 +42,17 @@ test "full control backlog leaves room for pending admission replies" {
         queued += SMALL_REPLY
     }
     assert queued == BACKLOG_LIMIT
+}
+
+test "HTTPS default-port authorities are exact and numeric" {
+    let authority = "127.0.0.1:443"
+    assert authority_matches("127.0.0.1:443", authority, true, false)
+    assert authority_matches("127.0.0.1", authority, true, false)
+    assert authority_matches("https://127.0.0.1", authority, true, true)
+    assert authority_matches("https://127.0.0.1:443", authority, true, true)
+    assert !authority_matches("127.0.0.1", "127.0.0.1:8443", true, false)
+    assert !authority_matches("127.0.0.1", authority, false, false)
+    assert authority_matches("[::1]", "[::1]:443", true, false)
+    assert authority_matches("https://[::1]", "[::1]:443", true, true)
+
 }

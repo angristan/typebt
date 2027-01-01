@@ -1,0 +1,97 @@
+namespace typebt
+
+priv struct AccessOptions {
+    state: str = ""
+    json: bool = false
+    ttl: u64 = 0
+}
+
+priv fn access_options(args: [str]) -> AccessOptions fails { Usage } {
+    if args.len() < 4 { fail Usage {} }
+    let opts = AccessOptions {}
+    let i: u64 = match args[1] {
+        "list" => 2
+        "rotate" | "issue" if control.role(args[2]) => 3
+        "revoke" if control.hex(args[2], 16) => 3
+        _ => fail Usage {}
+    }
+    while i < args.len() {
+        match args[i] {
+            "--json" if !opts.json => opts.json = true
+            "--state" if opts.state.is_empty() && i + 1 < args.len() => {
+                i += 1
+                if args[i].is_empty() || args[i].starts_with("--") { fail Usage {} }
+                opts.state = args[i].clone()
+            }
+            "--ttl" if args[1] == "issue" && opts.ttl == 0 && i + 1 < args.len() => {
+                i += 1
+                let seconds = std.num.parse_u64(args[i]) catch { _ => fail Usage {} }
+                if seconds == 0 || seconds > control.MAX_TTL || args[i] != "$seconds" { fail Usage {} }
+                opts.ttl = seconds
+            }
+            _ => fail Usage {}
+        }
+        i += 1
+    }
+    if opts.state.is_empty() || (args[1] == "issue" && opts.ttl == 0) { fail Usage {} }
+    move opts
+}
+
+priv fn show_sessions(body: [u8], json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let invalid = "invalid session list"
+    let page = std.json.decode_bytes<control.SessionList>(body) catch {
+        _ => fail std.sys.io(.Invalid, invalid)
+    }
+    if page.sessions.len() > control.SESSION_LIMIT { fail std.sys.io(.Invalid, invalid) }
+    let ids = std.Set.new<str>()
+    for row in page.sessions {
+        if !control.hex(row.id, 16) || !control.role(row.role) || row.remaining_seconds == 0 ||
+            row.remaining_seconds > control.MAX_TTL || !ids.insert(row.id.clone()) {
+            fail std.sys.io(.Invalid, invalid)
+        }
+    }
+    if json { std.sys.Stdio.write_out("${std.json.encode(page)}\n")?; return }
+    if page.sessions.is_empty() { std.sys.Stdio.write_out("No temporary sessions.\n")? }
+    for row in page.sessions { std.sys.Stdio.write_out("${row.id}  ${row.role}  ${row.remaining_seconds}s left\n")? }
+}
+
+priv fn access(args: [str]) -> u8
+    needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+    fails { Usage, std.sys.IoError } {
+    let opts = access_options(args)?
+    let action = args[1]
+    let body = match action {
+        "rotate" => std.json.encode(control.Rotation { role: args[2].clone() })
+        "issue" => std.json.encode(control.Issue { role: args[2].clone(), ttl_seconds: opts.ttl })
+        "revoke" => std.json.encode(control.Revocation { id: args[2].clone() })
+        _ => ""
+    }
+    let path = if action == "list" { "/v1/access/sessions" } else { "/v1/access/$action" }
+    let op = if action == "list" { control.Operation.Read } else { control.Operation.Write }
+    let reply = control.request(opts.state, op, path, body)?
+    // Only print validated public fields. The bearer stays in its file.
+    if reply.status != 200 {
+        let message = match reply.status {
+            409 if action == "issue" => "session limit reached; revoke an unused session"
+            404 if action == "revoke" => "session missing or inactive"
+            _ => "access request unconfirmed; check daemon state"
+        }
+        fail std.sys.io(.Invalid, message)
+    }
+    if action == "list" { show_sessions(reply.body, opts.json)?; return 0 }
+    if !acknowledged(reply.body) { fail std.sys.io(.Invalid, "access change unconfirmed; check daemon state") }
+    if action == "issue" {
+        let invalid = "session creation unconfirmed; check the session list"
+        let granted = std.json.decode_bytes<control.Issued>(reply.body) catch {
+            _ => fail std.sys.io(.Invalid, invalid)
+        }
+        if !control.hex(granted.id, 16) || granted.role != args[2] || granted.ttl_seconds != opts.ttl {
+            fail std.sys.io(.Invalid, invalid)
+        }
+        if opts.json { std.sys.Stdio.write_out("${std.json.encode(granted)}\n")? }
+        else { std.sys.Stdio.write_out("Issued ${granted.role} session ${granted.id} for ${opts.ttl}s. Token: access-${granted.id}.token in the state directory.\n")? }
+    } else if opts.json { std.sys.Stdio.write_out("{\"ok\":true}\n")? }
+    else if action == "rotate" { std.sys.Stdio.write_out("Rotated the ${args[2]} credential.\n")? }
+    else { std.sys.Stdio.write_out("Revoked session ${args[2]}.\n")? }
+    0
+}

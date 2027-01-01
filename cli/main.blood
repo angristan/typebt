@@ -10,6 +10,10 @@ Usage: typebt inspect META [--json]
        typebt limits --state DIR [--viewer] [--json]
        typebt limits --state DIR RATE [RATE] [--version HEX] [--json]
        typebt status --state DIR [--viewer] [--json]
+       typebt access rotate viewer|operator --state DIR [--json]
+       typebt access issue viewer|operator --ttl SECONDS --state DIR [--json]
+       typebt access list --state DIR [--json]
+       typebt access revoke ID --state DIR [--json]
        typebt history ID --state DIR [--viewer] [--json]
        typebt labels ID --state DIR [--viewer] [--json]
        typebt labels ID --state DIR (--set "Label,Another label" | --clear) [--version HEX] [--json]
@@ -93,6 +97,7 @@ priv fn run(args: [str]) -> u8
         "status" | "history" | "labels" | "metrics" | "limits" | "add" | "files" | "priority" | "pause" | "resume" | "recheck" | "remove" => return remote(args)?
         "verify" => return verify(args)?
         "preview" => return preview(args)?
+        "access" => return access(args)?
         "location" | "move" | "relink" => return location(args)?
         "inspect" => {
             if args.len() != 2 && !(args.len() == 3 && args[2] == "--json") { fail Usage {} }

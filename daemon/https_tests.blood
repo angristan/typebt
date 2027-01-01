@@ -1,0 +1,54 @@
+namespace typebtd
+
+test "HTTPS control addresses are canonical numeric loopback endpoints" {
+    assert control_address("127.0.0.1:0")? == std.sys.SocketAddr.localhost(0)
+    assert control_address("[::1]:443")? == std.sys.SocketAddr.localhost_v6(443)
+    for value in ["localhost:0", "127.0.0.2:0", "0.0.0.0:0", "[::]:0",
+        "[0:0:0:0:0:0:0:1]:0", "127.0.0.1:00", "127.0.0.1", "::1:0"] {
+        assert (try control_address(value)).is_err()
+    }
+}
+
+test "manifest HTTPS flags and interface pairs are strict and never downgrade" {
+    let manifest = Manifest {
+        version: 11, https: .Some(true), limits: .Some(session.Limits.unlimited()), transfers: []
+    }
+    assert supported_manifest(manifest)
+    manifest.https = .None
+    assert !supported_manifest(manifest)
+    manifest.https = .Some(false)
+    assert !supported_manifest(manifest)
+    manifest.https = .Some(true)
+    manifest.limits = .None
+    assert !supported_manifest(manifest)
+    manifest.limits = .Some(session.Limits.unlimited())
+    manifest.version = 12
+    assert !supported_manifest(manifest)
+    manifest.interface = "lo"
+    assert supported_manifest(manifest)
+    manifest.version = 10
+    assert !supported_manifest(manifest)
+
+    let valid = "{\"version\":11,\"https\":true,\"limits\":{\"upload_kib_s\":0,\"download_kib_s\":0},\"transfers\":[]}"
+    assert https_json_shape(valid)?
+    assert !https_json_shape("{\"version\":1,\"https\":null,\"transfers\":[]}")?
+    assert !https_json_shape("{\"version\":1,\"https\":true,\"https\":false,\"transfers\":[]}")?
+    assert (try https_json_shape("{")).is_err()
+    assert feature_version(4, true, false, 5) == 6
+    assert feature_version(9, false, true, 9) == 11
+    assert feature_version(9, true, true, 9) == 12
+    assert feature_version(11, true, true, 5) == 12
+    assert feature_version(12, true, true, 5) == 12
+}
+
+test "startup upgrades save HTTPS and limits once without removing a pin" {
+    let lib = Library { state: "", allowed: "" }
+    assert prepare_startup_manifest(mut lib, false, true, session.Limits.unlimited())
+    assert lib.manifest.version == 11 && lib.manifest.https == .Some(true)
+    assert lib.manifest.limits == .Some(session.Limits.unlimited())
+    assert !prepare_startup_manifest(mut lib, false, true, session.Limits.unlimited())
+    assert prepare_startup_manifest(mut lib, true, true, session.Limits.unlimited())
+    assert lib.manifest.version == 12 && lib.manifest.interface == "lo"
+    assert !prepare_startup_manifest(mut lib, true, true, session.Limits.unlimited())
+    assert lib.manifest.version == 12 && lib.manifest.https == .Some(true)
+}

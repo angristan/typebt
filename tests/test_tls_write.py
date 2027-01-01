@@ -2,7 +2,6 @@
 
 import os
 import select
-import shutil
 import socket
 import ssl
 import subprocess
@@ -17,7 +16,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lab import check, listen
-from tls_lab import TLSListener, certificates
+from tls_lab import TLSListener, build_daemon, certificates
 
 # test_daemon consumes three paths on import. Supply the test daemon in setUp;
 # these tests never invoke the CLI or serve the web UI.
@@ -25,24 +24,6 @@ sys.argv[1:1] = [__file__] * 3
 import test_daemon as control
 import test_tracker_reuse as reuse
 import test_webseed_https as web
-
-
-def build(base):
-    src = base / "src"
-    for package in ("torrent", "storage", "swarmnet", "session", "control", "cli", "daemon"):
-        shutil.copytree(package, src / package)
-    for name in ("package.lock", "workspace.blood"):
-        shutil.copy(name, src)
-    main = src / "daemon/main.blood"
-    helpers, root, _ = main.read_text().partition("pub fn main()")
-    check(root, "missing daemon entry point")
-    main.write_text(helpers)
-    shutil.copy("tests/tls_write.blood", src / "daemon")
-    binary = base / "daemon"
-    for args in (["check", "daemon/tls_write.blood"], ["lint", "daemon/tls_write.blood"],
-                 ["build", "--dev", "typebtd.main", "-o", binary]):
-        subprocess.run(["blood", "--frozen", *args], cwd=src, check=True, timeout=180)
-    return binary
 
 
 class TLSWrite(control.DaemonHarness):
@@ -57,7 +38,7 @@ class TLSWrite(control.DaemonHarness):
     def setUpClass(cls):
         tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
-        cls.binary = build(Path(tmp.name))
+        cls.binary = build_daemon(Path(tmp.name), "tls_write")
         cls.ca, cls.valid, _ = certificates(Path(tmp.name))
         cls.valid.maximum_version = ssl.TLSVersion.TLSv1_2
 

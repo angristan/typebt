@@ -10,12 +10,14 @@ priv enum Access { Operator, Viewer, None }
 priv struct Credentials {
     token: str
     viewer: str
+    grants: Vec<Grant> = []
+    next_expiry: Expiry = Expiry {}
 }
 
 priv struct Request {
     post: bool
     route: str
-    access: Access
+    login: Login
     length: u64
     json: bool
 }
@@ -76,14 +78,6 @@ priv fn response_header(reply: Reply) -> std.bytes.Bytes {
     tx
 }
 
-priv fn authenticate(value: str, credentials: Credentials) -> Access {
-    if !value.starts_with("Bearer ") || value.len() != 71 { return .None }
-    let supplied = value[7..].clone()
-    let operator = std.crypto.ct_eq(supplied, credentials.token)
-    let viewer = std.crypto.ct_eq(supplied, credentials.viewer)
-    if operator { .Operator } else if viewer { .Viewer } else { .None }
-}
-
 priv fn field_name(value: str) -> bool {
     if value.is_empty() { return false }
     for i in 0..value.len() {
@@ -103,9 +97,23 @@ priv fn content_length(value: str) -> u64 fails { BadRequest } {
     n
 }
 
+// Host and Origin normally carry the explicit listener port. HTTPS also
+// accepts the standard omitted :443 spelling, without resolving a name or
+// weakening the exact numeric-loopback authority check.
+priv fn authority_matches(value: str, authority: str, https: bool, origin: bool) -> bool {
+    let scheme = if https { "https" } else { "http" }
+    let prefix = if origin { "$scheme://" } else { "" }
+    if value == "$prefix$authority" { return true }
+    if !https { return false }
+    let addr = session.endpoint(authority, false) catch { std.sys.IoError { .. } => return false }
+    if addr.port() != 443 { return false }
+    let host = if addr.is_v6() { "[${addr.ip().text()}]" } else { addr.ip().text() }
+    value == "$prefix$host"
+}
+
 // Deliberately small HTTP/1 subset. One request per connection. No proxy
 // targets, upgrades, encodings, pipelining, cookies, fallback hosts or CORS.
-priv fn parse_head(head: str, authority: str, credentials: Credentials) -> Request fails { BadRequest } {
+priv fn parse_head(head: str, authority: str, credentials: Credentials, https: bool = false) -> Request fails { BadRequest } {
     if head.len() > HEADER_LIMIT { fail BadRequest { status: 431 } }
     let lines = head.split("\r\n")
     if lines.len() < 2 || lines.len() > 80 { fail BadRequest {} }
@@ -119,7 +127,7 @@ priv fn parse_head(head: str, authority: str, credentials: Credentials) -> Reque
     let content_type = false
     let length: Option<u64> = .None
     let authorization = false
-    let access = Access.None
+    let login = Login {}
     for i in 1..lines.len() {
         let line = lines[i]
         let colon = line.find(":") catch { _ => fail BadRequest {} }
@@ -132,16 +140,18 @@ priv fn parse_head(head: str, authority: str, credentials: Credentials) -> Reque
         let value = line[colon + 1..].trim()
         match key {
             "host" => {
-                if host || value != authority { fail BadRequest { status: 403 } }
+                if host || !authority_matches(value, authority, https, false) { fail BadRequest { status: 403 } }
                 host = true
             }
             "origin" => {
-                if origin || value != "http://$authority" { fail BadRequest { status: 403 } }
+                if origin || !authority_matches(value, authority, https, true) { fail BadRequest { status: 403 } }
                 origin = true
             }
             "authorization" => {
                 if authorization { fail BadRequest {} }
-                access = authenticate(value, credentials)
+                if value.starts_with("Bearer ") && value.len() == 71 {
+                    login = authenticate(value[7..].clone(), credentials)
+                }
                 authorization = true
             }
             "content-length" => {
@@ -160,13 +170,16 @@ priv fn parse_head(head: str, authority: str, credentials: Credentials) -> Reque
             _ => {}
         }
     }
+    if https && authorization && (login.role == .None || login.id.is_empty()) {
+        fail BadRequest { status: 401 }
+    }
     if !host { fail BadRequest {} }
     let size = length ?? 0
     if !post && size != 0 { fail BadRequest {} }
     if post && size != 0 && !content_type { fail BadRequest { status: 415 } }
     if post || start[1] != "/" {
-        if access == .None { fail BadRequest { status: 401 } }
-        if post && access != .Operator { fail BadRequest { status: 403 } }
+        if login.role == .None || (https && login.id.is_empty()) { fail BadRequest { status: 401 } }
+        if post && login.role != .Operator { fail BadRequest { status: 403 } }
     }
-    Request { post, route: start[1].clone(), access, length: size, json: content_type }
+    Request { post, route: start[1].clone(), login: move login, length: size, json: content_type }
 }

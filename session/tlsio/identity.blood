@@ -1,0 +1,122 @@
+namespace tlsio
+
+priv const NO_TICKET: u64 = 1 << 14
+priv const EXTRA_CHAIN_CERT: i32 = 14
+priv const SET_SESS_CACHE_MODE: i32 = 44
+
+pub const CHAIN_LIMIT: u64 = 48 * 1024
+pub const KEY_LIMIT: u64 = 32 * 1024
+
+/// One identity, loaded before the listener serves any requests.
+pub linear struct Acceptor { priv context: Option<Context> }
+
+pub fn Acceptor.new() -> Acceptor { Acceptor { context: .None } }
+pub fn Acceptor.enabled(a: Acceptor) -> bool { a.context.is_some() }
+
+pub fn Acceptor.close(move a: Acceptor) needs { Tls } {
+    let Acceptor { context } = move a
+    if move context is .Some(ctx) { OpenSsl.free_context(ctx) }
+}
+
+priv fn spaces(bytes: [u8], mut offset: u64) {
+    while offset < bytes.len() && std.bytes.is_space(bytes[offset]) { offset += 1 }
+}
+
+// Only unencrypted PEM with a known envelope. Feed DER directly to
+// OpenSSL: no password callbacks, console prompts or filesystem access.
+priv fn block(bytes: [u8], mut offset: u64, label: str) -> std.bytes.Bytes fails { std.sys.IoError } {
+    let begin = "-----BEGIN $label-----"
+    let end = "-----END $label-----"
+    spaces(bytes, mut offset)
+    if !std.bytes.starts_with(bytes[offset..], begin) { fail failed() }
+    offset += begin.len()
+    let last = std.bytes.find(bytes, offset, bytes.len(), end)
+    if last == bytes.len() || last == offset || !std.bytes.is_space(bytes[offset]) ||
+        !std.bytes.is_space(bytes[last - 1]) { fail failed() }
+    let encoded = std.bytes.Bytes.with_capacity(last - offset)
+    defer encoded.truncate_zeroize(0)
+    for i in offset..last {
+        if !std.bytes.is_space(bytes[i]) { encoded.push_byte(bytes[i]) }
+    }
+    offset = last + end.len()
+    spaces(bytes, mut offset)
+    if encoded.is_empty() { fail failed() }
+    let decoded = std.bytes.Bytes.new()
+    decoded.resize(encoded.len(), 0)
+    errdefer decoded.truncate_zeroize(0)
+    let target = decoded.slice_mut(0, encoded.len())
+    let n = std.enc.base64_decode_into(encoded, .Standard, mut target) catch {
+        std.Malformed { .. } => fail failed()
+    }
+    if n == 0 { fail failed() }
+    decoded.truncate(n)
+    move decoded
+}
+
+priv fn private_key(ctx: Context, bytes: [u8]) needs { Tls } fails { std.sys.IoError } {
+    let start = std.bytes.trim_ascii_start(bytes)
+    let name = if std.bytes.starts_with(start, "-----BEGIN RSA PRIVATE KEY-----") { "RSA PRIVATE KEY" }
+        else if std.bytes.starts_with(start, "-----BEGIN EC PRIVATE KEY-----") { "EC PRIVATE KEY" }
+        else { "PRIVATE KEY" }
+    let offset: u64 = 0
+    let der = block(bytes, mut offset, name)?
+    defer der.truncate_zeroize(0)
+    if offset != bytes.len() { fail failed() }
+    // BIO_new_mem_buf only borrows der; release the BIO before erasing it.
+    let .Some(bio) = OpenSsl.source(der, der.len().to_i32()) else { fail failed() }
+    defer { let _ = OpenSsl.free_buffer(bio) }
+    let .Some(key) = OpenSsl.decode_key(bio, .None) else { fail failed() }
+    defer OpenSsl.free_key(key)
+    if OpenSsl.pending(bio).to_u64() != 0 || OpenSsl.use_key(ctx, key) != 1 ||
+        OpenSsl.check_key(ctx) != 1 { fail failed() }
+}
+
+priv fn certificate(ctx: Context, der: [u8], ip: std.sys.IpAddr, leaf: bool)
+    needs { Tls } fails { std.sys.IoError } {
+    let .Some(bio) = OpenSsl.source(der, der.len().to_i32()) else { fail failed() }
+    defer { let _ = OpenSsl.free_buffer(bio) }
+    let .Some(cert) = OpenSsl.decode_cert(bio, .None) else { fail failed() }
+    errdefer OpenSsl.free_cert(cert)
+    if OpenSsl.pending(bio).to_u64() != 0 { fail failed() }
+    if leaf {
+        let .Some(start) = OpenSsl.starts(cert) else { fail failed() }
+        let .Some(end) = OpenSsl.ends(cert) else { fail failed() }
+        if OpenSsl.compare_now(start) >= 0 || OpenSsl.compare_now(end) <= 0 { fail failed() }
+        provide { std.mem.Arena } {
+            let literal = std.ffi.CStr.from_str(ip.text()) catch { std.Malformed { .. } => fail failed() }
+            if OpenSsl.check_ip(cert, literal, 0) != 1 { fail failed() }
+        }
+        // use_certificate retains its own reference. The extra chain
+        // control instead takes ownership on success.
+        if OpenSsl.use_cert(ctx, cert) != 1 { fail failed() }
+        OpenSsl.free_cert(cert)
+    } else if OpenSsl.control(ctx, EXTRA_CHAIN_CERT, std.ffi.CLong.from_i64(0), .Some(cert)).to_i64() != 1 {
+        fail failed()
+    }
+}
+
+pub fn Acceptor.load(mut a: Acceptor, chain: [u8], key: [u8], ip: std.sys.IpAddr)
+    needs { Tls } fails { std.sys.IoError } {
+    if a.enabled() || chain.is_empty() || chain.len() > CHAIN_LIMIT || key.is_empty() || key.len() > KEY_LIMIT {
+        fail failed()
+    }
+    OpenSsl.clear()
+    let .Some(method) = OpenSsl.server_method() else { fail failed() }
+    let ctx = configured(method)?
+    errdefer OpenSsl.free_context(ctx)
+    // Keep no TLS resumption state. HTTP requests have distinct lifetimes
+    // and each connection authenticates exactly one request.
+    if (OpenSsl.options(ctx, NO_TICKET) & NO_TICKET) == 0 ||
+        OpenSsl.tickets(ctx, std.ffi.CSize.from_u64(0)) != 1 { fail failed() }
+    let _ = OpenSsl.control(ctx, SET_SESS_CACHE_MODE, std.ffi.CLong.from_i64(0), .None)
+    let offset: u64 = 0
+    let depth: u64 = 0
+    while offset < chain.len() {
+        if depth == 8 { fail failed() }
+        let der = block(chain, mut offset, "CERTIFICATE")?
+        certificate(ctx, der, ip, depth == 0)?
+        depth += 1
+    }
+    private_key(ctx, key)?
+    a.context = .Some(ctx)
+}

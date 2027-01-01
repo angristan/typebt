@@ -17,10 +17,14 @@ priv linear struct Client {
     fd: std.os.Fd
     key: u64
     local: bool
+    tls: tlsio.Channel = tlsio.Channel.off()
+    flushing: bool = false
     expires: u64
     rx: std.bytes.Bytes = std.bytes.Bytes.new()
     offset: u64 = 0
     request: Option<Request> = .None
+    // Keep the role through queued replies and deferred imports.
+    login: Login = Login {}
     resolving: bool = false
     header: std.bytes.Bytes = std.bytes.Bytes.new()
     tx: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -31,6 +35,7 @@ priv linear struct Server {
     listener: std.os.Fd
     local_listener: std.os.Fd
     authority: str
+    tls: tlsio.Acceptor = tlsio.Acceptor.new()
     keys: Credentials
     web: std.bytes.Bytes
     metrics: bool
@@ -43,32 +48,66 @@ priv linear struct Server {
 
 priv fn open_server(mut e: session.Engine, state: str, bind: std.sys.SocketAddr, move keys: Credentials,
     move web: std.bytes.Bytes, metrics: bool) -> Server
-    needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Fs, tlsio.Tls } fails { std.sys.IoError } {
+    open_server_with_tls(mut e, state, bind, move keys, move web, metrics, tlsio.Acceptor.new())?
+}
+
+priv fn open_https_server(mut e: session.Engine, state: str, bind: std.sys.SocketAddr, move keys: Credentials,
+    move web: std.bytes.Bytes, metrics: bool, chain: [u8], key: [u8]) -> Server
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Fs, tlsio.Tls } fails { std.sys.IoError } {
+    let tls = tlsio.Acceptor.new()
+    tls.load(chain, key, bind.ip()) catch {
+        err => {
+            tls.close()
+            fail err
+        }
+    }
+    open_server_with_tls(mut e, state, bind, move keys, move web, metrics, move tls)?
+}
+
+priv fn open_server_with_tls(mut e: session.Engine, state: str, bind: std.sys.SocketAddr, move keys: Credentials,
+    move web: std.bytes.Bytes, metrics: bool, move tls: tlsio.Acceptor) -> Server
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Fs, tlsio.Tls } fails { std.sys.IoError } {
+    errdefer tls.close()
     if !session.local(bind) { fail std.sys.io(.Denied, "control interface must be loopback") }
     let listener = std.sys.Net.listen(bind, std.sys.ListenOptions {})?
     errdefer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true)?
     let authority = bind.with_port(std.sys.Net.local_port(listener)?).text()
     let local = local_listener(state)?
-    errdefer std.sys.Net.close_quiet(move local)
+    errdefer {
+        std.sys.Net.close_quiet(move local)
+        let _ = try std.sys.Fs.remove("${state}/control.sock")
+    }
     e.watch(listener, 0)?
     e.watch(local, 1)?
     Server {
         listener: move listener, local_listener: move local, authority: move authority, keys: move keys, web: move web,
-        metrics, clients: Vec.new_linear<Client>(), magnets: Vec.new_linear<PendingMagnet>()
+        metrics, tls: move tls, clients: Vec.new_linear<Client>(), magnets: Vec.new_linear<PendingMagnet>()
     }
 }
 
-priv fn close_client(move c: Client, mut e: session.Engine) needs { std.sys.Net, std.sys.Poll } {
-    let Client { fd, .. } = move c
+priv fn control_endpoint(s: Server) -> str {
+    if s.tls.enabled() { "https://${s.authority}" } else { s.authority.clone() }
+}
+
+priv fn control_scheme(s: Server) -> str {
+    if s.tls.enabled() { "https" } else { "http" }
+}
+
+priv fn close_client(move c: Client, mut e: session.Engine) needs { std.sys.Net, std.sys.Poll, tlsio.Tls } {
+    let Client { fd, tls, .. } = move c
+    tls.close()
     e.unwatch(fd)
     std.sys.Net.close_quiet(move fd)
 }
 
-priv fn close_server(move s: Server, mut e: session.Engine) needs { std.sys.Net, std.sys.Poll } {
-    let Server { listener, local_listener, clients, magnets, .. } = move s
+priv fn close_server(move s: Server, mut e: session.Engine) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.os.Libc, tlsio.Tls } {
+    let Server { listener, local_listener, clients, magnets, keys, tls, .. } = move s
     for m in move magnets { close_magnet(move m, mut e) }
     for client in move clients { close_client(move client, mut e) }
+    tls.close()
+    for grant in keys.grants { remove_session_file(grant) }
     e.unwatch(local_listener)
     std.sys.Net.close_quiet(move local_listener)
     e.unwatch(listener)
@@ -76,7 +115,7 @@ priv fn close_server(move s: Server, mut e: session.Engine) needs { std.sys.Net,
 }
 
 priv fn accept(mut s: Server, mut e: session.Engine, now: u64, local: bool)
-    needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc, tlsio.Tls } fails { std.sys.IoError } {
     for _ in 0..8 {
         let fd = try {
             if local { std.sys.Net.accept_nonblocking(s.local_listener)? }
@@ -92,11 +131,22 @@ priv fn accept(mut s: Server, mut e: session.Engine, now: u64, local: bool)
         }
         let key = s.next
         s.next += 1
-        if s.clients.len() >= CLIENT_LIMIT || (try e.watch(fd, key)).is_err() {
+        // A full set of TCP readers must leave room for local revocation.
+        let limit = if local { CLIENT_LIMIT } else { CLIENT_LIMIT - 1 }
+        if s.clients.len() >= limit || (try e.watch(fd, key)).is_err() {
             std.sys.Net.close_quiet(move fd)
             continue
         }
-        s.clients.push_linear(Client { fd: move fd, key, local, expires: now + CLIENT_TIMEOUT })
+        let tls = if !local && s.tls.enabled() {
+            s.tls.open() catch {
+                std.sys.IoError {} => {
+                    e.unwatch(fd)
+                    std.sys.Net.close_quiet(move fd)
+                    continue
+                }
+            }
+        } else { tlsio.Channel.off() }
+        s.clients.push_linear(Client { fd: move fd, key, local, tls: move tls, expires: now + CLIENT_TIMEOUT })
     }
 }
 
@@ -128,13 +178,14 @@ priv fn route(mut s: Server, mut lib: Library, mut e: session.Engine,
             }
             let cursor = new_version() catch { std.sys.IoError {} => return problem(503, "Cannot issue a snapshot cursor.") }
             let observed = std.num.max(0, std.sys.Clock.wall().ns / 1_000_000).to_u64()
-            return snapshot(mut s.history, e, request.access, since, move cursor, observed, std.sys.Clock.now(), lib)
+            return snapshot(mut s.history, e, request.login.role, since, move cursor, observed,
+                std.sys.Clock.now(), lib, request.login.id)
         }
     }
     let parts = path.split("/")
     if parts.len() == 5 && parts[1] == "v1" && parts[2] == "transfers" && control.transfer_id(parts[3]) {
         if parts[4] == "location" {
-            if request.access != .Operator { return problem(403, "Location details require operator access.") }
+            if request.login.role != .Operator { return problem(403, "Location details require operator access.") }
             if request.post { return change_location(mut lib, mut e, parts[3], body) }
             return location_page(lib, e, parts[3])
         }
@@ -180,16 +231,27 @@ priv fn route(mut s: Server, mut lib: Library, mut e: session.Engine,
     problem(404, "Unknown endpoint.")
 }
 
-priv fn read_request(mut c: Client, s: Server) -> bool
-    needs { std.sys.Net } fails { std.sys.IoError, BadRequest } {
+priv fn read_request(mut c: Client, s: Server, mut e: session.Engine) -> bool
+    needs { std.sys.Net, std.sys.Poll, tlsio.Tls } fails { std.sys.IoError, BadRequest } {
     let previous = c.rx.len()
     let room = HEADER_LIMIT + 4 + BODY_LIMIT - previous
     if room == 0 { fail BadRequest { status: 413 } }
-    let n = std.sys.Net.recv_upto(c.fd, mut c.rx, std.num.min(16 * 1024, room)) catch {
-        std.sys.IoError { kind: .WouldBlock, .. } => return false
-        err => fail err
+    if c.tls.enabled() {
+        let step = c.tls.receive(c.fd, mut c.rx, room)?
+        if step == .End { fail std.sys.io(.UnexpectedEof, "control request") }
+        if c.flushing != (step == .Write) {
+            c.flushing = step == .Write
+            if c.flushing { e.writable(c.fd, c.key)? }
+            else { e.readable(c.fd, c.key)? }
+        }
+        if previous == c.rx.len() { return false }
+    } else {
+        let n = std.sys.Net.recv_upto(c.fd, mut c.rx, std.num.min(16 * 1024, room)) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return false
+            err => fail err
+        }
+        if n == 0 { fail std.sys.io(.UnexpectedEof, "control request") }
     }
-    if n == 0 { fail std.sys.io(.UnexpectedEof, "control request") }
     if c.request.is_none() {
         let from = if previous >= 3 { previous - 3 } else { 0 }
         let end = std.bytes.find(c.rx, from, c.rx.len(), "\r\n\r\n")
@@ -198,12 +260,14 @@ priv fn read_request(mut c: Client, s: Server) -> bool
             return false
         }
         let head = c.rx.to_str_range(0, end) catch { _ => fail BadRequest {} }
-        c.request = .Some(parse_head(head, if c.local { "typebt" } else { s.authority }, s.keys)?)
+        let request = parse_head(head, if c.local { "typebt" } else { s.authority }, s.keys, c.tls.enabled())?
+        c.login = request.login.clone()
+        c.request = .Some(move request)
         c.offset = end + 4
     }
     let .Some(request) = c.request else { fail BadRequest {} }
     let nbytes = c.rx.len() - c.offset
-    if nbytes > request.length { fail BadRequest {} }
+    if nbytes > request.length || (nbytes == request.length && !c.tls.quiet()) { fail BadRequest {} }
     nbytes == request.length
 }
 
@@ -211,6 +275,12 @@ priv fn handle_request(c: Client, mut s: Server, mut lib: Library, mut e: sessio
     request: Request) -> Option<Reply>
     needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, swarmnet.Device, tlsio.Tls } {
     let body = c.rx.view_range(c.offset, c.rx.len())
+    if request.route.starts_with("/v1/access/") {
+        if !c.local || request.login.role != .Operator || !request.login.id.is_empty() {
+            return .Some(problem(403, "Use the permanent operator credential on the local socket."))
+        }
+        return .Some(manage_access(mut s, mut lib, mut e, request, body))
+    }
     if control.import_route(request.route) && request.post && request.json {
         // A separate route lets clients fail closed against old daemons
         // that would ignore an unknown field on a normal import.
@@ -243,8 +313,12 @@ priv fn serve(mut c: Client, mut s: Server, mut lib: Library, mut e: session.Eng
     if c.resolving { return awaiting_reply(c.fd) }
     if c.header.is_empty() {
         let result = try {
-            if !read_request(mut c, s)? { return true }
+            if !read_request(mut c, s, mut e)? { return true }
             let .Some(request) = std.mem.replace(mut c.request, .None) else { return false }
+            if !authorized(mut s.keys, request.login) {
+                c.login = Login {}
+                fail BadRequest { status: 401 }
+            }
             handle_request(c, mut s, mut lib, mut e, request)
         } catch {
             BadRequest { status } => .Some(problem(status, status_text(status)))
@@ -258,6 +332,8 @@ priv fn serve(mut c: Client, mut s: Server, mut lib: Library, mut e: session.Eng
         }
         queue_reply(mut c, mut e, s.queued, move reply)?
     }
+    if !authorized(mut s.keys, c.login) || std.sys.Clock.now() >= c.expires { return false }
+    if c.tls.enabled() { return !c.tls.respond(c.fd, c.header, c.tx, mut c.sent)? }
     let n = try {
         if c.sent < c.header.len() {
             std.sys.Net.send_vectored2(c.fd, c.header.view_range(c.sent, c.header.len()), c.tx)?
@@ -276,6 +352,7 @@ priv fn process(mut s: Server, mut lib: Library, mut e: session.Engine)
     needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, swarmnet.Device, tlsio.Tls }
     fails { std.sys.IoError } {
     let now = std.sys.Clock.now()
+    expire_sessions(mut s, mut e, now)
     e.record_activity(now)
     for k in 0..e.notifications.len() {
         let key = e.notifications[k]

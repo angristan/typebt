@@ -125,6 +125,12 @@ pub fn Engine.writable(mut e: Engine, fd: std.os.Fd, key: u64)
     std.sys.Poll.modify_fd(mut e.poll, fd.borrow(), std.sys.Token { raw: CONTROL | key }, std.sys.Interest.of(.Writable))?
 }
 
+pub fn Engine.readable(mut e: Engine, fd: std.os.Fd, key: u64)
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    if key >= CONTROL { fail std.sys.io(.Invalid, "control token") }
+    std.sys.Poll.modify_fd(mut e.poll, fd.borrow(), std.sys.Token { raw: CONTROL | key }, interests(false))?
+}
+
 pub fn Engine.unwatch(mut e: Engine, fd: std.os.Fd) needs { std.sys.Poll } {
     if (try std.sys.Poll.deregister_fd(mut e.poll, fd.borrow())).is_err() { e.dropped += 1 }
 }

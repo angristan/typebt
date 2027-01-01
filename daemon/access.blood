@@ -1,0 +1,76 @@
+namespace typebtd
+
+priv fn new_secret() -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    let bytes = std.sys.Random.bytes(32) catch { _ => fail std.sys.io(.Other { code: 0 }, "randomness") }
+    if bytes.len() != 32 { fail std.sys.io(.Invalid, "randomness") }
+    std.enc.hex_str(bytes)
+}
+
+// A live state directory has one writer. Refuse an unexpected replacement,
+// missing credential, symlink or change in file permissions.
+priv fn rotate_key(mut keys: Credentials, mut lib: Library, role: Access)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let name = match role {
+        .Operator => "token"
+        .Viewer => "viewer-token"
+        .None => fail std.sys.io(.Invalid, "control role")
+    }
+    let current = control.read_token("${lib.state}/$name")?
+    let expected = if role == .Operator { keys.token } else { keys.viewer }
+    if !std.crypto.ct_eq(current, expected) { fail std.sys.io(.Denied, "credential changed") }
+    let next = new_secret()?
+    if authenticate(next, keys).role != .None {
+        fail std.sys.io(.Invalid, "duplicate control credentials")
+    }
+    replace_state(mut lib, name, "$next\n")?
+    if role == .Operator { keys.token = move next } else { keys.viewer = move next }
+}
+
+// The caller currently processing the rotation is outside s.clients. Drop
+// all other authenticated work for this role before acknowledging the change.
+// Incomplete headers will authenticate against the replacement credential.
+priv fn revoke_work(mut s: Server, mut e: session.Engine, role: Access, scope: str = "")
+    needs { std.sys.Net, std.sys.Poll, tlsio.Tls } {
+    for receipt in mut s.history.recent {
+        if receipt.access == role && (scope.is_empty() || receipt.scope == scope) { receipt.access = .None }
+    }
+    let i = s.clients.len()
+    while i > 0 {
+        i -= 1
+        if s.clients[i].login.role != role || (!scope.is_empty() && s.clients[i].login.id != scope) { continue }
+        let c = s.clients.swap_remove(i) catch { std.NotFound {} => continue }
+        s.queued -= c.header.len() + c.tx.len()
+        close_client(move c, mut e)
+    }
+    if role == .Operator {
+        let n = s.magnets.len()
+        while n > 0 {
+            n -= 1
+            if pending_client(s, s.magnets[n].client).is_some() { continue }
+            let m = s.magnets.swap_remove(n) catch { std.NotFound {} => continue }
+            close_magnet(move m, mut e)
+        }
+    }
+}
+
+priv fn rotate_access(mut s: Server, mut lib: Library, mut e: session.Engine, body: [u8]) -> Reply
+    needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, tlsio.Tls } {
+    let change = std.json.decode_bytes<control.Rotation>(body) catch {
+        std.json.Bad {} => return problem(400, "Supply one credential role.")
+    }
+    let role = match change.role {
+        "operator" => Access.Operator
+        "viewer" => Access.Viewer
+        _ => return problem(400, "Use viewer or operator.")
+    }
+    rotate_key(mut s.keys, mut lib, role) catch {
+        std.sys.IoError {} => return problem(503, "Could not confirm credential rotation.")
+    }
+    revoke_work(mut s, mut e, role)
+    let i = s.keys.grants.len()
+    while i > 0 {
+        i -= 1
+        if s.keys.grants[i].login.role == role { forget_grant(mut s.keys, i) }
+    }
+    ack()
+}

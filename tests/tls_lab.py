@@ -1,6 +1,26 @@
 """Ephemeral OpenSSL loopback certificates for offline integration tests."""
+import shutil
 import ssl
 import subprocess
+
+
+def build_daemon(base, entry):
+    src = base / "src"
+    for package in ("torrent", "storage", "swarmnet", "session", "control", "cli", "daemon"):
+        shutil.copytree(package, src / package)
+    for name in ("package.lock", "workspace.blood"):
+        shutil.copy(name, src)
+    main = src / "daemon/main.blood"
+    helpers, root, _ = main.read_text().partition("pub fn main()")
+    if not root:
+        raise RuntimeError("missing daemon entry point")
+    main.write_text(helpers)
+    shutil.copy(f"tests/{entry}.blood", src / "daemon")
+    binary = base / "daemon"
+    for args in (["check", f"daemon/{entry}.blood"], ["lint", f"daemon/{entry}.blood"],
+                 ["build", "--dev", "typebtd.main", "-o", binary]):
+        subprocess.run(["blood", "--frozen", *args], cwd=src, check=True, timeout=180)
+    return binary
 
 
 def certificates(root):

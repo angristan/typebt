@@ -52,7 +52,7 @@ For outgoing seeding, start a listening downloader and specify its address with 
 
 For a public download, `--web-seed` enables the torrent's [HTTP and HTTPS mirrors](docs/compatibility.md#web-seeds). Check the counts with `typebt inspect FILE`. TypeBT checks each piece before sharing it, including data received over HTTPS.
 
-[HTTPS trackers](docs/compatibility.md#https-trackers) and mirrors need a certificate trusted by OpenSSL with the loopback IP in its subject alternative names. For a test CA, set `SSL_CERT_FILE` to the CA certificate in the environment of the daemon or standalone transfer. Restart that process after changing the trust store. The local browser endpoint still uses HTTP.
+[HTTPS trackers](docs/compatibility.md#https-trackers) and mirrors need a certificate trusted by OpenSSL with the loopback IP in its subject alternative names. For a test CA, set `SSL_CERT_FILE` to the CA certificate in the environment of the daemon or standalone transfer. Restart that process after changing the trust store. The default local browser endpoint still uses HTTP; the optional HTTPS control listener has a separate certificate and temporary-token policy described below.
 
 For large libraries with a common public tracker, `typebtd --reuse-https-trackers` lets queued seeds share a verified HTTPS connection. **The tracker can link those seeds to the same daemon.** The option is off by default and excludes private torrents, downloads, stops and completions. See [connection reuse](docs/compatibility.md#sharing-https-tracker-connections).
 
@@ -98,9 +98,50 @@ build/typebtd --state "$PWD/lab/state" --allow-root "$PWD/lab/data" \
   --web "$PWD/build/index.html" --metrics
 ```
 
-The daemon prints the control URL and the peer listener separately. Open the **control** URL on the same host and enter the contents of `lab/state/viewer-token` for read-only access or `lab/state/token` for operator access. The browser uses tab session storage. Never put a token in a URL or command argument. The CLI and desktop use the owner-checked Unix socket by default.
+The daemon prints the control URL and the peer listener separately. For the default HTTP listener, open the **control** URL on the same host and enter the contents of `lab/state/viewer-token` for read-only access or `lab/state/token` for operator access. The browser uses tab session storage. Never put a token in a URL or command argument. The CLI and desktop use the owner-checked Unix socket by default.
 
 Both graphical clients [refresh changed rows](docs/control.md#refresh-a-library) once a second. If a refresh fails, the last good view stays visible offline, writes are disabled and the next request fetches the complete library.
+
+To revoke a browser token without interrupting transfers, run `typebt access rotate viewer --state lab/state` or replace `viewer` with `operator`. The [local command](docs/control.md#rotate-a-credential) replaces that role’s token file. Browsers using the old token must reconnect.
+
+For a single client, [issue a temporary token](docs/control.md#temporary-client-access) with `build/typebt access issue viewer --ttl 900 --state lab/state`. It expires in 15 minutes. Use `build/typebt access list --state lab/state` to find its ID, then `build/typebt access revoke ID --state lab/state` to end it early.
+
+### Optional HTTPS control
+
+The default command above keeps the legacy HTTP behavior. For an HTTPS
+listener, first generate an ephemeral loopback CA and leaf certificate as in
+[the exact setup](docs/control.md#optional-https-control), then start the
+daemon with all three TLS flags (and without `--http`):
+
+```sh
+build/typebtd --state "$PWD/lab/state" --allow-root "$PWD/lab/data" \
+  --https 127.0.0.1:0 --tls-cert "$PWD/lab/loopback.pem" \
+  --tls-key "$PWD/lab/loopback.key" --web "$PWD/build/index.html" --metrics
+```
+
+The first line is `control https://127.0.0.1:PORT` with the assigned port;
+`STATE/endpoint` contains that complete URL. Issue a temporary viewer or
+operator token through the owner-checked Unix CLI before making an API
+request. Permanent `token` and `viewer-token` credentials are refused on
+TLS. Account management remains owner-only on the Unix socket.
+
+HTTPS requires TLS 1.2 or newer, a valid leaf date, an exact loopback IP SAN,
+and a matching chain and unencrypted key. Paths must be canonical and absolute
+with no symlink in any ancestor or the final file. The key must be owned by
+the current account, single-linked and mode 0400 or 0600. It cannot be under
+the allowed data root except inside the protected state directory, and
+state-owned names are reserved against accidental replacement. Keep the
+trusted `--web` bundle separate from the key and outside both directories.
+
+The first validated HTTPS startup saves manifest version 11, or 12 with
+`--interface lo`, including `https: true` and the current speed limits.
+Once saved, starting without HTTPS fails rather than downgrading the session.
+See [HTTPS control](docs/control.md#optional-https-control) for the client
+example, Host/Origin rules, cleanup and caveats, and
+[manifest compatibility](docs/control.md#required-interface) for versions
+1–12. This remains a loopback lab feature: the bundled graphical clients have
+not been migrated to HTTPS in this change, and no remote or public-internet
+deployment is claimed.
 
 ```sh
 build/typebt status --state "$PWD/lab/state" --viewer

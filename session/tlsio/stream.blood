@@ -52,9 +52,17 @@ pub struct CertificateError {}
 // bytes have gone to the socket just because a handshake has progressed.
 priv fn flush(output: Bio, fd: std.os.Fd, mut wire: std.bytes.Bytes, mut sent: u64,
     phase: Phase, mut announced: bool) -> bool needs { Tls, std.sys.Net } fails { std.sys.IoError } {
+    let (done, wrote) = drain(output, fd, mut wire, mut sent)?
+    if phase == .Response && wrote { announced = true }
+    done
+}
+
+// Return both "flight drained" and "made a positive socket write".
+priv fn drain(output: Bio, fd: std.os.Fd, mut wire: std.bytes.Bytes, mut sent: u64)
+    -> (bool, bool) needs { Tls, std.sys.Net } fails { std.sys.IoError } {
     if wire.is_empty() {
         let size = OpenSsl.pending(output).to_u64()
-        if size == 0 { return true }
+        if size == 0 { return (true, false) }
         if size > 4 * RECORD { fail failed() }
         wire.resize(size, 0)
         let count = std.ffi.CSize.from_u64(0)
@@ -62,19 +70,18 @@ priv fn flush(output: Bio, fd: std.os.Fd, mut wire: std.bytes.Bytes, mut sent: u
         if OpenSsl.take(output, mut tail, mut count) != 1 || count.to_u64() != size { fail failed() }
     }
     let n = std.sys.Net.send_from(fd, wire, sent) catch {
-        std.sys.IoError { kind: .WouldBlock, .. } => return false
+        std.sys.IoError { kind: .WouldBlock, .. } => return (false, false)
         err => fail err
     }
     if n == 0 { fail failed() }
-    if phase == .Response { announced = true }
     sent += n
-    if sent != wire.len() { return false }
+    if sent != wire.len() { return (false, true) }
     wire.clear()
     sent = 0
-    true
+    (true, true)
 }
 
-priv fn feed(input: Bio, fd: std.os.Fd, mut wire: std.bytes.Bytes, phase: Phase,
+priv fn feed(input: Bio, fd: std.os.Fd, mut wire: std.bytes.Bytes, negotiating: bool,
     mut handshake: u64) -> bool needs { Tls, std.sys.Net } fails { std.sys.IoError } {
     let n = std.sys.Net.recv_upto(fd, mut wire, RECORD) catch {
         std.sys.IoError { kind: .WouldBlock, .. } => return false
@@ -82,7 +89,7 @@ priv fn feed(input: Bio, fd: std.os.Fd, mut wire: std.bytes.Bytes, phase: Phase,
     }
     // Bare TCP EOF cannot complete a TLS close-delimited response.
     if n == 0 || OpenSsl.pending(input).to_u64() > RECORD { fail failed() }
-    if phase == .Handshake {
+    if negotiating {
         handshake += n
         if handshake > 16 * RECORD { fail failed() }
     }
@@ -145,7 +152,7 @@ pub fn Stream.advance(mut s: Stream, fd: std.os.Fd, request: [u8], mut rx: std.b
             fail failed()
         }
         if !flush(p.output, fd, mut s.wire, mut s.sent, s.phase, mut s.announced)? { return .Write }
-        if fed || at != start || !feed(p.input, fd, mut s.wire, s.phase, mut s.handshake_bytes)? {
+        if fed || at != start || !feed(p.input, fd, mut s.wire, s.phase == .Handshake, mut s.handshake_bytes)? {
             return .Read
         }
         fed = true

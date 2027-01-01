@@ -1,0 +1,168 @@
+namespace typebtd
+
+priv layer AccessClock(tick: u64, wall_ns: i64): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { tick }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: wall_ns } }
+    ..
+}
+
+priv fn remaining(mut keys: Credentials) -> Vec<control.Session> needs { std.sys.Clock } fails { std.json.Bad } {
+    let list = std.json.decode_bytes<control.SessionList>(session_list(mut keys).body)?
+    move list.sessions
+}
+
+test "temporary sessions expire by elapsed time or the wall deadline, whichever comes first" {
+    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live, tlsio.Tls } {
+        let tmp = std.r#test.TempDir.with_prefix("access")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let addr = std.sys.SocketAddr.localhost(0)
+        let e = session.Engine.open(addr)?
+        defer { let _ = try e.close() }
+        let s = open_server(mut e, root, addr, read_keys(root)?, std.bytes.Bytes.new(), false)?
+        defer close_server(move s, mut e)
+        provide { AccessClock(0, 0) } {
+            for seconds in 1..4 {
+                let body = std.json.encode(control.Issue { role: "viewer", ttl_seconds: seconds })
+                assert issue_session(mut s.keys, root, body).status == 200
+            }
+            assert remaining(mut s.keys)?.len() == 3
+        }
+        let first = s.keys.grants[0].login.clone()
+        let second = s.keys.grants[1].login.clone()
+        provide { AccessClock(999_999_999, -5_000_000_000) } {
+            assert authorized(mut s.keys, first)
+            assert remaining(mut s.keys)?[0].remaining_seconds == 1
+        }
+        provide { AccessClock(1_000_000_000, -5_000_000_000) } {
+            assert !authorized(mut s.keys, first) && authorized(mut s.keys, second)
+            expire_sessions(mut s, mut e, std.sys.Clock.now())
+            assert s.keys.grants.len() == 2 && s.keys.next_expiry.tick == 2_000_000_000
+        }
+        provide { AccessClock(1_000_000_000, 2_000_000_000) } {
+            assert !authorized(mut s.keys, second)
+        }
+        provide { AccessClock(1_000_000_000, 0) } {
+            assert !authorized(mut s.keys, second)
+            assert remaining(mut s.keys)?.len() == 1
+            expire_sessions(mut s, mut e, std.sys.Clock.now())
+            let listed = remaining(mut s.keys)?
+            assert listed.len() == 1 && listed[0].remaining_seconds == 2
+            assert s.keys.grants.len() == 1 && s.keys.next_expiry.wall == 3_000_000_000
+        }
+        provide { AccessClock(1_000_000_000, 3_000_000_000) } {
+            expire_sessions(mut s, mut e, std.sys.Clock.now())
+            assert s.keys.grants.is_empty() && s.keys.next_expiry.tick == std.u64.MAX
+        }
+        assert std.sys.Fs.list(root)?.len() == 3
+    }
+}
+
+test "session files cannot be overwritten and a failed sync grants no access" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("access")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let keys = read_keys(root)?
+        let body = std.json.encode(control.Issue { role: "operator", ttl_seconds: 900 })
+        provide { LocationCut(0, 0) } {
+            assert issue_session(mut keys, root, body).status == 503
+        }
+        assert keys.grants.is_empty() && std.sys.Fs.list(root)?.len() == 2
+        let reserved = "$root/access-0000000000000000.token"
+        std.sys.write_text(reserved, "existing")?
+        provide { RepeatedSecret } { assert issue_session(mut keys, root, body).status == 503 }
+        assert keys.grants.is_empty() && std.sys.Fs.read_text(reserved)? == "existing"
+        assert issue_session(mut keys, root, body).status == 200
+        let token = keys.grants[0].token.clone()
+        let path = keys.grants[0].path.clone()
+        std.sys.Fs.rename(path, "$path.old")?
+        std.sys.write_text(path, "replacement")?
+        forget_grant(mut keys, 0)
+        assert authenticate(token, keys).role == .None && std.sys.Fs.read_text(path)? == "replacement"
+    }
+}
+
+test "temporary access cannot be promoted to a permanent credential by a random collision" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("access")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let lib = Library { state: root.clone(), allowed: "" }
+        let keys = read_keys(root)?
+        let body = std.json.encode(control.Issue { role: "viewer", ttl_seconds: 120 })
+        provide { RepeatedSecret } {
+            assert issue_session(mut keys, root, body).status == 200
+            assert issue_session(mut keys, root, body).status == 503
+            assert (try rotate_key(mut keys, mut lib, .Operator)).is_err()
+        }
+        assert keys.grants.len() == 1 && authenticate(keys.grants[0].token, keys).role == .Viewer
+        let disk = read_keys(root)?
+        assert std.crypto.ct_eq(keys.token, disk.token)
+    }
+}
+
+priv layer ReplaceDuringSync(path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.rename(path, "$path.old")?
+        std.sys.write_text(path, "replacement")?
+        fail std.sys.io(.Other { code: std.os.EIO }, "test failed sync")
+    }
+    ..
+}
+
+test "failing session file creation preserves a replacement at the same path" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("access")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let keys = read_keys(root)?
+        let path = "$root/access-0000000000000000.token"
+        let body = std.json.encode(control.Issue { role: "viewer", ttl_seconds: 900 })
+        provide { RepeatedSecret, ReplaceDuringSync(path.clone()) } {
+            assert issue_session(mut keys, root, body).status == 503
+        }
+        assert keys.grants.is_empty() && std.sys.Fs.read_text(path)? == "replacement"
+    }
+}
+
+test "ending a session releases only its own partially sent replies" {
+    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live, tlsio.Tls } {
+        let tmp = std.r#test.TempDir.with_prefix("access")?
+        defer tmp.close_quiet()
+        let lib = Library { state: tmp.path().clone(), allowed: "" }
+        let addr = std.sys.SocketAddr.localhost(0)
+        let e = session.Engine.open(addr)?
+        defer { let _ = try e.close() }
+        let s = open_server(mut e, lib.state, addr, read_keys(lib.state)?, std.bytes.Bytes.new(), false)?
+        defer close_server(move s, mut e)
+        let clients = Vec.new_linear<std.os.Fd>()
+        defer { for fd in move clients { std.sys.Net.close_quiet(move fd) } }
+        let body = std.json.encode(control.Issue { role: "viewer", ttl_seconds: 600 })
+        for i in 0..2 {
+            assert issue_session(mut s.keys, lib.state, body).status == 200
+            clients.push_linear(std.os.unix_connect_nonblocking("${lib.state}/control.sock")?)
+            std.sys.Net.send(clients[i],
+                "GET /v1/snapshot HTTP/1.1\r\nHost: typebt\r\nAuthorization: Bearer ${s.keys.grants[i].token}\r\n\r\n")?
+        }
+        accept(mut s, mut e, std.sys.Clock.now(), true)?
+        assert s.clients.len() == 2
+        for i in 0..2 { e.notifications.push(s.clients[i].key) }
+        provide { Backlog } { process(mut s, mut lib, mut e)? }
+        assert s.clients.len() == 2 && s.clients[0].sent == 1 && s.clients[1].sent == 1
+        let expected = s.keys.grants[1].login.id.clone()
+        let before = s.queued
+        end_session(mut s, mut e, 0)
+        assert s.clients.len() == 1 && s.clients[0].login.id == expected
+        assert s.queued == s.clients[0].header.len() + s.clients[0].tx.len() && s.queued < before
+        let rx = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(clients[0], mut rx, 2)? == 1 && rx.byte(0) == 'H'
+        assert std.sys.Net.recv_upto(clients[0], mut rx, 2)? == 0
+        let remaining_bytes = s.queued
+        process(mut s, mut lib, mut e)?
+        assert s.clients.is_empty() && s.queued == 0
+        rx.clear()
+        while std.sys.Net.recv_upto(clients[1], mut rx, 4096)? != 0 {}
+        assert rx.len() == remaining_bytes && rx.to_str()?.starts_with("HTTP/1.1 200")
+    }
+}

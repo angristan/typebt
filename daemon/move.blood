@@ -40,7 +40,8 @@ priv fn save_intent(mut lib: Library, id: str, move intent: MoveIntent, limits: 
     }
     let version = lib.manifest.version
     let old = lib.manifest.limits
-    lib.manifest.version = if lib.manifest.interface.is_empty() { 9 } else { 10 }
+    lib.manifest.version = feature_version(version, !lib.manifest.interface.is_empty(),
+        lib.manifest.https == .Some(true), 9)
     lib.manifest.limits = .Some(limits)
     lib.manifest.pending_moves.insert(id.clone(), move intent)
     save(mut lib) catch {

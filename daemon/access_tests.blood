@@ -1,0 +1,136 @@
+namespace typebtd
+
+test "a credential sync failure leaves the old file or stops the state writer after publication" {
+    provide { std.sys.Host, std.os.Libc } {
+        for cut in 0..3 {
+            let tmp = std.r#test.TempDir.with_prefix("rotate")?
+            defer tmp.close_quiet()
+            let lib = Library { state: tmp.path().clone(), allowed: "" }
+            let keys = read_keys(lib.state)?
+            let old = keys.clone()
+            provide { LocationCut(cut, cut) } {
+                let result = try rotate_key(mut keys, mut lib, .Viewer)
+                assert result.is_err() == (cut < 2)
+            }
+            let disk = read_keys(lib.state)?
+            assert lib.unconfirmed == (cut == 1)
+            assert std.crypto.ct_eq(keys.token, old.token) && std.crypto.ct_eq(disk.token, old.token)
+            assert std.crypto.ct_eq(keys.viewer, old.viewer) == (cut < 2)
+            assert std.crypto.ct_eq(disk.viewer, old.viewer) == (cut == 0)
+            assert std.crypto.ct_eq(keys.viewer, disk.viewer) == !lib.unconfirmed
+            assert std.sys.Fs.list(lib.state)?.len() == 2
+        }
+    }
+}
+
+priv layer RepeatedSecret: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { Vec.filled<u8>(n, 0) }
+}
+
+test "credential rotation rejects reuse of either role's secret" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("rotate")?
+        defer tmp.close_quiet()
+        let lib = Library { state: tmp.path().clone(), allowed: "" }
+        provide { RepeatedSecret } { let _ = secret("${lib.state}/viewer-token")? }
+        let keys = read_keys(lib.state)?
+        let old = keys.clone()
+        provide { RepeatedSecret } {
+            assert (try rotate_key(mut keys, mut lib, .Viewer)).is_err()
+            assert (try rotate_key(mut keys, mut lib, .Operator)).is_err()
+        }
+        let disk = read_keys(lib.state)?
+        assert std.crypto.ct_eq(disk.token, old.token) && std.crypto.ct_eq(disk.viewer, old.viewer)
+        assert std.crypto.ct_eq(keys.token, old.token) && std.crypto.ct_eq(keys.viewer, old.viewer)
+        assert !lib.unconfirmed
+    }
+}
+
+priv layer Backlog: std.sys.Net needs { std.sys.Net } {
+    fn send_vectored2(fd: std.os.Fd, head: [u8], _body: [u8]) -> u64 fails { std.sys.IoError } {
+        if head[0] == 'H' {
+            std.sys.Net.send(fd, head[..1])?
+            return 1
+        }
+        fail std.sys.io(.WouldBlock, "test slow reader")
+    }
+    ..
+}
+
+test "revoking a role releases its queued control replies and preserves other readers" {
+    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live, tlsio.Tls } {
+        let tmp = std.r#test.TempDir.with_prefix("rotate")?
+        defer tmp.close_quiet()
+        let lib = Library { state: tmp.path().clone(), allowed: "" }
+        let addr = std.sys.SocketAddr.localhost(0)
+        let e = session.Engine.open(addr)?
+        defer { let _ = try e.close() }
+        let s = open_server(mut e, lib.state, addr, read_keys(lib.state)?, std.bytes.Bytes.new(), false)?
+        defer close_server(move s, mut e)
+        let dest = session.endpoint(s.authority, false)?
+        let clients = Vec.new_linear<std.os.Fd>()
+        defer { for fd in move clients { std.sys.Net.close_quiet(move fd) } }
+        for i in 0..CLIENT_LIMIT {
+            let key = if i % 2 == 0 { s.keys.viewer } else { s.keys.token }
+            let fd = std.sys.Net.connect(dest, .None)?
+            std.sys.Net.send(fd, "GET /v1/snapshot HTTP/1.1\r\nHost: ${s.authority}\r\nAuthorization: Bearer $key\r\n\r\n") catch {
+                err => { std.sys.Net.close_quiet(move fd); fail err }
+            }
+            clients.push_linear(move fd)
+        }
+        provide { Backlog } {
+            for _ in 0..4 {
+                e.tick(1_000_000)?
+                process(mut s, mut lib, mut e)?
+            }
+        }
+        assert s.clients.len() == CLIENT_LIMIT - 1
+        let remaining: u64 = 0
+        for i in 0..s.clients.len() {
+            assert s.clients[i].sent == 1 && !s.clients[i].tx.is_empty()
+            if s.clients[i].login.role == .Operator { remaining += s.clients[i].tx.len() + s.clients[i].header.len() }
+        }
+        assert remaining > 0 && s.queued > remaining
+        assert rotate_access(mut s, mut lib, mut e, "{\"role\":\"viewer\"}").status == 200
+        assert s.clients.len() == 7 && s.queued == remaining
+        for i in 0..s.clients.len() { assert s.clients[i].login.role == .Operator }
+        assert rotate_access(mut s, mut lib, mut e, "{\"role\":\"operator\"}").status == 200
+        assert s.clients.is_empty() && s.queued == 0
+        for i in 0..CLIENT_LIMIT - 1 {
+            let rx = std.bytes.Bytes.new()
+            assert std.sys.Net.recv_upto(clients[i], mut rx, 2)? == 1 && rx.byte(0) == 'H'
+            assert std.sys.Net.recv_upto(clients[i], mut rx, 2)? == 0
+        }
+    }
+}
+
+test "a visible but unconfirmed rotation stops the same control turn before the next request" {
+    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live, tlsio.Tls } {
+        let tmp = std.r#test.TempDir.with_prefix("rotate")?
+        defer tmp.close_quiet()
+        let lib = Library { state: tmp.path().clone(), allowed: "" }
+        let addr = std.sys.SocketAddr.localhost(0)
+        let e = session.Engine.open(addr)?
+        defer { let _ = try e.close() }
+        let s = open_server(mut e, lib.state, addr, read_keys(lib.state)?, std.bytes.Bytes.new(), false)?
+        defer close_server(move s, mut e)
+        let clients = Vec.new_linear<std.os.Fd>()
+        defer { for fd in move clients { std.sys.Net.close_quiet(move fd) } }
+        for role in ["viewer", "operator"] {
+            let body = std.json.encode(control.Rotation { role: role.clone() })
+            clients.push_linear(std.os.unix_connect_nonblocking("${lib.state}/control.sock")?)
+            std.sys.Net.send(clients[clients.len() - 1],
+                "POST /v1/access/rotate HTTP/1.1\r\nHost: typebt\r\nAuthorization: Bearer ${s.keys.token}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+        }
+        accept(mut s, mut e, std.sys.Clock.now(), true)?
+        assert s.clients.len() == 2
+        for i in 0..2 { e.notifications.push(s.clients[i].key) }
+        provide { LocationCut(1, 1) } {
+            assert (try process(mut s, mut lib, mut e)).is_err()
+        }
+        assert lib.unconfirmed && s.clients.len() == 1 && s.clients[0].rx.is_empty()
+        let disk = read_keys(lib.state)?
+        assert !std.crypto.ct_eq(disk.viewer, s.keys.viewer)
+        assert std.crypto.ct_eq(disk.token, s.keys.token)
+    }
+}

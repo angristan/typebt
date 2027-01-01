@@ -2,8 +2,9 @@
 
 `typebtd` owns the session. A client can disconnect without interrupting
 transfers. The CLI and native desktop use HTTP over `STATE/control.sock`;
-the web app uses the loopback HTTP address printed after `control`. The
-peer listener printed after `listening` speaks BitTorrent.
+the web app uses the loopback HTTP address printed after `control` by
+default. Optional HTTPS control is described below. The peer listener
+printed after `listening` speaks BitTorrent.
 
 ## Access
 
@@ -12,25 +13,263 @@ as shown in the [quick start](../README.md#control-a-library). The HTTP
 listener defaults to `127.0.0.1:0`, where the OS picks a port. Use
 `--http 127.0.0.1:49161` to keep the port stable between runs. Read the
 actual `host:port` from `STATE/endpoint` while the daemon is running.
+The optional HTTPS listener instead stores a complete `https://` URL there;
+see [Optional HTTPS control](#optional-https-control).
 
 - The bundled clients verify the daemon's Unix peer account before sending
   credentials on the local socket. Use `Host: typebt` on that socket.
-- Over TCP, use the exact numeric host and port in `Host`. An `Origin`
-  header, if present, must equal `http://` followed by that authority.
-  Keep plaintext control inside the isolated lab.
+- Over default HTTP TCP, use the exact numeric host and port in `Host`. An
+  `Origin` header, if present, must equal `http://` followed by that
+  authority. Keep plaintext control inside the isolated lab. HTTPS uses
+  the corresponding `https://` origin and the default-port rule below.
 - Every API or metrics request needs `Authorization: Bearer <token>`.
-  The operator token is in `STATE/token`; the viewer token is in
-  `STATE/viewer-token`. Both are generated on first use and survive restart.
-  The viewer can see file names and peer addresses. Only the operator can
-  change the session.
-- `GET /` returns the bundled app without a token when `--web` is supplied.
-  The app stores the selected credential in session storage for this origin.
+  On default HTTP, the operator token is in `STATE/token` and the viewer
+  token is in `STATE/viewer-token`. Both are generated on first use and
+  survive restart. HTTPS refuses these permanent files and accepts only
+  temporary sessions. The viewer can see file names and peer addresses.
+  Only the operator can change the session.
+- `GET /` returns the bundled app without a token when `--web` is supplied,
+  including on the optional HTTPS listener. API and metrics routes still
+  require authentication. The app stores the selected credential in session
+  storage for this origin.
   Choose **Forget token** when finished. Keep tokens out of URLs,
   command arguments, logs and screenshots.
 
 Use `typebt status --state DIR --viewer --json` for a complete snapshot.
 `typebt metrics --state DIR --viewer` reads the metrics endpoint. Both
 commands load credentials from files.
+
+### Temporary client access
+
+Use a separate session for each client that may need to lose access
+independently. Run these commands on the daemon host:
+
+```sh
+typebt access issue viewer --ttl 900 --state lab/state
+typebt access list --state lab/state
+typebt access revoke ID --state lab/state
+```
+
+Replace `ID` with the 16-digit hexadecimal ID from the first or second
+command. The ID is public. The bearer is in `STATE/access-ID.token`
+(0600). Keep the file private. The commands never print the bearer.
+Use `operator` to permit transfer changes. Both roles can read file names
+and peer addresses. Neither temporary role can manage credentials.
+
+Choose a lifetime of 1–86,400 whole seconds. The daemon accepts up to
+32 temporary sessions. A session expires when either the elapsed time
+or the wall clock reaches its deadline. Requests do not extend it.
+Revocation and expiry cancel that session's pending requests and queued
+replies, including unresolved magnet imports. Other sessions keep working.
+A command already accepted can finish. Bytes already sent can still arrive.
+
+The daemon keeps the active list in memory. All temporary credentials
+expire on restart. The daemon tries to remove its token files at expiry,
+revocation and clean shutdown. Removing a file yourself does not revoke
+access. A crash or cleanup failure can leave an inactive file behind;
+the daemon never reads it back to restore access.
+
+All three endpoints require the permanent operator credential and the
+owner-checked Unix socket. `--json` emits the same success fields:
+
+| Request | Reply |
+| --- | --- |
+| `POST /v1/access/issue` with `{"role":"viewer","ttl_seconds":900}` | `{"ok":true,"id":"0123456789abcdef","role":"viewer","ttl_seconds":900}` |
+| `GET /v1/access/sessions` | `{"sessions":[{"id":"0123456789abcdef","role":"viewer","remaining_seconds":863}]}` |
+| `POST /v1/access/revoke` with `{"id":"0123456789abcdef"}` | `{"ok":true}` |
+
+Issuing a session at capacity returns 409. Revoking an absent or expired
+ID returns 404. After a lost reply, check the list before issuing another
+session. Use the same credential for all pages and snapshot cursors.
+
+### Rotate a credential
+
+```sh
+typebt access rotate viewer --state lab/state
+typebt access rotate operator --state lab/state
+```
+
+Run the command for the affected role on the daemon host. It creates a new
+random credential, replaces that role's private token file and syncs the
+directory before confirming success. Neither command prints a credential.
+`--json` returns `{"ok":true}`. The CLI and local desktop read the current
+file on each request. Reconnect any browsers or other clients using the old
+token and refresh their snapshots.
+
+Rotation revokes every temporary session for that role. It also closes
+that role's queued replies, invalidates its snapshot cursors
+and cancels incomplete requests, including pending operator magnet lookups.
+Bytes already sent can still arrive. Accepted changes and ongoing transfers
+continue. The other role keeps its access.
+
+Only the owner-checked Unix socket accepts `POST /v1/access/rotate` with
+the current operator token and `{"role":"viewer"}` or `{"role":"operator"}`.
+TCP callers cannot rotate credentials. Keep the state directory private
+and let the daemon manage both files. After a lost reply, check the daemon
+and reload the file before retrying. If the replacement became visible but
+the directory sync failed, the daemon stops; restart it to load the visible
+credentials and rotate the affected role again to confirm durability.
+
+## Optional HTTPS control
+
+Use `--https IP:PORT --tls-cert CHAIN.pem --tls-key KEY.pem` together, each
+exactly once, instead of `--http`. The address must be canonical numeric
+`127.0.0.1:PORT` or `[::1]:PORT`; port zero asks the OS for a free port.
+Names, other loopback addresses, wildcards and external listeners are
+rejected. The first output line is `control https://AUTHORITY` with the
+actual port, the second remains the BitTorrent `listening` line, and
+`STATE/endpoint` contains the complete `https://AUTHORITY` URL. The legacy
+HTTP output and `host:port` endpoint encoding are unchanged.
+
+### Generate a disposable identity and start
+
+Run these commands from the checkout in a disposable lab. They create a new
+CA and a leaf valid for one day; they do not contact a network service.
+
+```sh
+umask 077
+mkdir -p "$PWD/lab/state" "$PWD/lab/data"
+chmod 700 "$PWD/lab/state"
+openssl req -new -x509 -days 1 -newkey ec \
+  -pkeyopt ec_paramgen_curve:prime256v1 -noenc \
+  -keyout "$PWD/lab/ca.key" -out "$PWD/lab/ca.pem" \
+  -subj "/CN=TypeBT loopback CA" \
+  -addext "basicConstraints=critical,CA:TRUE" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign"
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc \
+  -keyout "$PWD/lab/loopback.key" -out "$PWD/lab/loopback.csr" \
+  -subj "/CN=127.0.0.1"
+printf '%s\n' 'basicConstraints=critical,CA:FALSE' \
+  'keyUsage=critical,digitalSignature' 'extendedKeyUsage=serverAuth' \
+  'subjectAltName=IP:127.0.0.1,IP:::1' > "$PWD/lab/loopback.ext"
+openssl x509 -req -days 1 -in "$PWD/lab/loopback.csr" \
+  -CA "$PWD/lab/ca.pem" -CAkey "$PWD/lab/ca.key" -CAcreateserial \
+  -out "$PWD/lab/loopback.pem" -extfile "$PWD/lab/loopback.ext"
+chmod 600 "$PWD/lab/ca.key" "$PWD/lab/loopback.key"
+
+build/typebtd --state "$PWD/lab/state" --allow-root "$PWD/lab/data" \
+  --https 127.0.0.1:0 --tls-cert "$PWD/lab/loopback.pem" \
+  --tls-key "$PWD/lab/loopback.key" \
+  --web "$PWD/build/index.html" --metrics
+```
+
+The certificate file contains the leaf first, followed by any required
+intermediates. At most eight certificates and 48 KiB of chain data are
+accepted. The unencrypted PKCS#8, RSA or EC key is at most 32 KiB. Encrypted
+keys are refused rather than prompting. Startup checks TLS 1.2 or newer, the
+leaf's current validity interval, an exact IP subject alternative name for
+the listener, and the chain/key match before serving work. There is no DNS
+lookup, password callback or plaintext fallback.
+
+Every identity and HTTPS web path must be canonical and absolute. Every
+ancestor and the final file are opened descriptor-relative with no-follow;
+the file is bounded, checked as regular and read from that same checked
+descriptor. Symlinks are rejected. The key must be owned by the current
+account, have one link and mode 0400 or 0600. It cannot be below
+`--allow-root`, except below the separately verified owner-only 0700 state
+directory. Direct state children named for the manifest, permanent or
+temporary credentials, endpoint, socket, saved metadata or checkpoints are
+reserved so routine state writes cannot replace an identity.
+
+For HTTPS, keep the trusted `--web` bundle outside both `STATE` and
+`--allow-root`, separate from the private key. This keeps downloaded HTML
+and private state files off the control origin. The daemon erases the key
+input buffer after use, including on errors. It logs no credentials or keys.
+Identity files are read at startup, not reloaded on each connection; replace
+them only while the daemon is stopped and restart to validate the new pair.
+
+### Issue a token and make a request
+
+While the daemon is running, use the owner-checked Unix socket to issue a
+short-lived credential. This example uses a viewer; substitute `operator`
+for transfer changes. The command prints only the public session ID.
+
+```sh
+build/typebt access issue viewer --ttl 900 --state "$PWD/lab/state"
+```
+
+Replace the example ID below with that issued ID. The Python process reads
+the bearer from its 0600 file; the bearer is not an argument and is not
+printed. The CA file is the generated `ca.pem`, not the private CA key.
+
+```sh
+ACCESS_ID=0123456789abcdef
+python3 -I -B - "$PWD/lab/state" "$ACCESS_ID" "$PWD/lab/ca.pem" <<'PY'
+import http.client
+import ssl
+import sys
+from pathlib import Path
+from urllib.parse import urlsplit
+
+state, session_id, ca = sys.argv[1:]
+url = (Path(state) / "endpoint").read_text().strip()
+parts = urlsplit(url)
+assert parts.scheme == "https" and parts.hostname in {"127.0.0.1", "::1"}
+assert parts.username is None and parts.password is None and parts.port
+token = (Path(state) / f"access-{session_id}.token").read_text().strip()
+context = ssl.create_default_context(cafile=ca)
+context.minimum_version = ssl.TLSVersion.TLSv1_2
+connection = http.client.HTTPSConnection(parts.hostname, parts.port,
+                                         context=context, timeout=4)
+connection.request("GET", "/v1/snapshot", headers={
+    "Authorization": f"Bearer {token}", "Origin": url,
+})
+with connection.getresponse() as response:
+    response.read()
+    assert response.status == 200
+    print(response.status)
+connection.close()
+PY
+```
+
+Permanent `STATE/token` and `STATE/viewer-token` credentials are refused on
+HTTPS, even though they continue to work on legacy HTTP and the Unix socket.
+Temporary viewers are read-only and temporary operators can use the ordinary
+transfer API. Issuing, listing, revoking and rotating credentials always
+requires the permanent operator on the owner-checked Unix socket; HTTPS
+cannot manage credentials. Expiry, revocation and role rotation cancel that
+session's pending TLS requests and replies.
+
+Host and Origin must match the numeric listener authority and `https`
+scheme. When the actual port is 443, the standard omitted-port forms are also
+accepted: `Host: 127.0.0.1` or `Host: [::1]`, and `Origin: https://127.0.0.1`
+or `Origin: https://[::1]`. Other ports require the explicit port. Names,
+userinfo, a different scheme and a trailing slash on Origin are rejected.
+There are no redirects, CORS grants or proxy targets.
+
+Each connection carries one request. A complete reply ends with a TLS
+`close_notify`. Cancellation can close the socket immediately, even after
+the response headers. Reject an incomplete reply and check the current
+state before repeating a change. Handshakes, headers, bodies and queued replies
+are bounded, and socket operation is nonblocking so stalled handshakes and
+slow readers do not stop other clients or the owner socket. Plain HTTP to the
+TLS port is not answered. `GET /` remains a public loopback app route when
+`--web` is set; API and metrics routes require a temporary bearer.
+
+### Persistence and scope
+
+After saved entries and all listeners validate, the first HTTPS startup
+upgrades the manifest before the first poll turn or swarm handshake. Version
+11 is unpinned; version 12 requires `interface: "lo"`. Both require
+`https: true` and an explicit limits object, including when both rates are
+zero. Limit, label, selection, move-journal and recovery writes preserve
+those requirements. Once version 11 or 12 is saved, starting without HTTPS,
+or with `--http`, fails; there is no downgrade. Versions 1–10 keep their old
+encodings and reject any `https` field. See
+[Required interface](#required-interface) for the complete version table.
+
+Wait for the daemon's startup lines before connecting. It publishes the
+endpoint before saving the upgraded manifest. If startup fails, it closes
+the listeners, removes its new endpoint and tries to sync the directory.
+A failed sync can leave a visible HTTPS requirement. Restart with HTTPS
+and check the saved state. After a crash, an endpoint file alone cannot
+tell you whether the daemon is running.
+
+This option does not make a remote deployment safe. It binds only numeric
+loopback, and the bundled graphical clients have not been migrated to HTTPS
+in this change; they retain their existing HTTP/Unix behavior. The CLI still
+uses the owner-checked Unix socket. Tests use generated identities and
+loopback fixtures only, with no remote or public-internet availability claim.
 
 ## Requests
 
@@ -527,8 +766,8 @@ A later unchoke lets the peer compete again.
 ### Required interface
 
 On Linux, start `typebtd` with `--interface lo` to require device binding.
-This lab accepts only `lo`, `127.0.0.1` and `::1`. The control HTTP listener
-and Unix socket keep their separate access rules.
+This lab accepts only `lo`, `127.0.0.1` and `::1`. The control HTTP or
+HTTPS listener and Unix socket keep their separate access rules.
 
 The daemon records `interface: "lo"` before servicing peers or starting
 discovery. It restores the requirement even if the next invocation omits
@@ -542,22 +781,28 @@ separate state directory for an unpinned experiment.
 | Supports file selection and requires saved speed limits | 5 | 6 |
 | Also supports transfer labels | 7 | 8 |
 | Also supports interrupted file moves | 9 | 10 |
+| Also requires HTTPS control and explicit saved limits | 11 | 12 |
 
 The first import that allows selection upgrades 1 to 3 or 2 to 4.
 The first speed limit change upgrades versions 1–4 to 5 or 6.
 The first effective label edit upgrades versions 1–6 to 7 or 8 and
 saves both current rates. The first durable move intent upgrades older
 versions to 9 or 10, even if the rename later fails. Relinking alone
-keeps the existing version. Adding a pin upgrades an odd version to the
+keeps the existing version. The first validated HTTPS startup upgrades
+older versions to 11 or 12 after all listeners are ready and before any
+poll turn or swarm handshake. Adding a pin upgrades an odd version to the
 next even version. A missing or unrecognized interface in an even
-version stops startup. Versions 5–10 require both saved rates, including
-when both are zero. Versions 1–4 default to unlimited. Versions 1–6
-reject nonempty labels. An omitted label list means no labels. Versions
-1–8 reject pending moves. The optional `pending_moves` object in 9–10
+version stops startup. Versions 5–12 require both saved rates, including
+when both are zero. Versions 1–4 default to unlimited. Versions 11–12
+also require `https: true` and refuse startup without the HTTPS listener;
+versions 1–10 reject any `https` field, including false or null. Versions
+1–6 reject nonempty labels. An omitted label list means no labels. Versions
+1–8 reject pending moves. The optional `pending_moves` object in 9–12
 maps at most 32 paused seed IDs to independent recovery records.
 
-**Older binaries reject unsupported versions.** Clearing labels, removing
-transfers or returning both rates to zero keeps the upgraded version.
+**Older binaries reject unsupported versions, including 11 and 12.**
+Clearing labels, removing transfers or returning both rates to zero keeps
+the upgraded version, its interface pin and its HTTPS requirement.
 Legacy paused transfers remain locked. Published subsets use the internal
 manifest mode `selected`; only `seed` and `download` are valid imports.
 
@@ -572,7 +817,7 @@ between checks. If a check fails, the daemon closes swarm sockets, drops
 pending peer requests and cancels magnet imports. A canceled magnet
 returns 503; submit it again after recovery. Verified pieces and local
 verification work survive. Control sockets remain separate. The Unix
-socket is the local control path if loopback HTTP itself is unavailable.
+socket is the local control path if the loopback control listener is unavailable.
 
 The daemon retries once a second. It resolves the device index again and
 requires the original address and port for TCP and, with `--utp`, UDP.
@@ -882,7 +1127,8 @@ rehash the required pieces and never trust a seed checkpoint.
 
 The server bounds request headers to 16 KiB, bodies to 32 KiB, snapshots
 to 32 MiB and queued replies to 48 MiB. It accepts up to 16 concurrent
-control clients. The usual deadline is five seconds. A pending magnet
+control clients, reserving one slot for local socket access. The usual
+deadline is five seconds. A pending magnet
 lookup has a fifteen-second control deadline, followed by five seconds
 to deliver its reply. Slow or excess clients can be disconnected.
 

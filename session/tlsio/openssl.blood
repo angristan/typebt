@@ -20,6 +20,12 @@ priv struct VerifyParam { priv raw: u64 }
 priv struct Certificate { priv raw: u64 }
 @repr(transparent)
 @derive(Copy)
+priv struct Key { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+priv struct AsnTime { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
 priv struct BioMethod { priv raw: u64 }
 @repr(transparent)
 @derive(Copy)
@@ -27,9 +33,23 @@ priv struct Bio { priv raw: u64 }
 
 priv extern service OpenSsl {
     fn client_method() -> Option<Method> = "TLS_client_method";
+    fn server_method() -> Option<Method> = "TLS_server_method";
     fn create(method: Method) -> Option<Context> = "SSL_CTX_new";
     fn free_context(ctx: Context) = "SSL_CTX_free";
-    fn control(ctx: Context, option: i32, arg: std.ffi.CLong, ptr: Option<std.ffi.Ptr<u8>>) -> std.ffi.CLong = "SSL_CTX_ctrl";
+    fn control(ctx: Context, option: i32, arg: std.ffi.CLong, ptr: Option<Certificate>) -> std.ffi.CLong = "SSL_CTX_ctrl";
+    fn tickets(ctx: Context, count: std.ffi.CSize) -> i32 = "SSL_CTX_set_num_tickets";
+    fn source(@ptr data: [u8], length: i32) -> Option<Bio> = "BIO_new_mem_buf";
+    fn decode_key(bio: Bio, out: Option<std.ffi.Ptr<u8>>) -> Option<Key> = "d2i_PrivateKey_bio";
+    fn decode_cert(bio: Bio, out: Option<std.ffi.Ptr<u8>>) -> Option<Certificate> = "d2i_X509_bio";
+    fn free_key(key: Key) = "EVP_PKEY_free";
+    fn free_cert(cert: Certificate) = "X509_free";
+    fn check_ip(cert: Certificate, ip: std.ffi.CStr, flags: u32) -> i32 = "X509_check_ip_asc";
+    fn starts(cert: Certificate) -> Option<AsnTime> = "X509_get0_notBefore";
+    fn ends(cert: Certificate) -> Option<AsnTime> = "X509_get0_notAfter";
+    fn compare_now(date: AsnTime) -> i32 = "X509_cmp_current_time";
+    fn use_key(ctx: Context, key: Key) -> i32 = "SSL_CTX_use_PrivateKey";
+    fn use_cert(ctx: Context, cert: Certificate) -> i32 = "SSL_CTX_use_certificate";
+    fn check_key(ctx: Context) -> i32 = "SSL_CTX_check_private_key";
     fn options(ctx: Context, flags: u64) -> u64 = "SSL_CTX_set_options";
     fn load_roots(ctx: Context) -> i32 = "SSL_CTX_set_default_verify_paths";
     fn verify(ctx: Context, mode: i32, callback: Option<std.ffi.Ptr<u8>>) = "SSL_CTX_set_verify";
@@ -49,6 +69,8 @@ priv extern service OpenSsl {
     fn take(bio: Bio, mut bytes: [u8], mut n: std.ffi.CSize) -> i32 = "BIO_read_ex";
     fn clear() = "ERR_clear_error";
     fn connect(ssl: Ssl) -> i32 = "SSL_connect";
+    fn accept(ssl: Ssl) -> i32 = "SSL_accept";
+    fn shutdown(ssl: Ssl) -> i32 = "SSL_shutdown";
     fn error(ssl: Ssl, result: i32) -> i32 = "SSL_get_error";
     fn read(ssl: Ssl, mut bytes: [u8], mut n: std.ffi.CSize) -> i32 = "SSL_read_ex";
     fn write(ssl: Ssl, bytes: [u8], mut n: std.ffi.CSize) -> i32 = "SSL_write_ex";
@@ -68,9 +90,7 @@ priv const ZERO_RETURN: i32 = 6
 
 priv fn failed() -> std.sys.IoError { std.sys.io(.Invalid, "TLS exchange") }
 
-priv fn new_context() -> Context needs { Tls } fails { std.sys.IoError } {
-    OpenSsl.clear()
-    let .Some(method) = OpenSsl.client_method() else { fail failed() }
+priv fn configured(method: Method) -> Context needs { Tls } fails { std.sys.IoError } {
     let .Some(ctx) = OpenSsl.create(method) else { fail failed() }
     errdefer OpenSsl.free_context(ctx)
     if OpenSsl.control(ctx, SET_MIN_PROTO_VERSION, std.ffi.CLong.from_i64(TLS_1_2), .None).to_i64() != 1 {
@@ -81,6 +101,14 @@ priv fn new_context() -> Context needs { Tls } fails { std.sys.IoError } {
     let _ = OpenSsl.control(ctx, SET_MAX_CERT_LIST, std.ffi.CLong.from_i64(MAX_CERT_LIST), .None)
     let options = NO_COMPRESSION | NO_RENEGOTIATION
     if (OpenSsl.options(ctx, options) & options) != options { fail failed() }
+    move ctx
+}
+
+priv fn new_context() -> Context needs { Tls } fails { std.sys.IoError } {
+    OpenSsl.clear()
+    let .Some(method) = OpenSsl.client_method() else { fail failed() }
+    let ctx = configured(method)?
+    errdefer OpenSsl.free_context(ctx)
     OpenSsl.verify(ctx, VERIFY_PEER, .None)
     if OpenSsl.load_roots(ctx) != 1 { fail failed() }
     move ctx
@@ -103,15 +131,17 @@ priv struct Session {
     output: Bio
 }
 
-priv fn new_session(ctx: Context, ip: std.sys.IpAddr) -> Session needs { Tls } fails { std.sys.IoError } {
+priv fn new_session(ctx: Context, peer: Option<std.sys.IpAddr>) -> Session needs { Tls } fails { std.sys.IoError } {
     let .Some(ssl) = OpenSsl.stream(ctx) else { fail failed() }
     errdefer OpenSsl.free(ssl)
-    let .Some(param) = OpenSsl.parameters(ssl) else { fail failed() }
-    // IP literals need an iPAddress SAN. Neither a DNS SAN nor the subject
-    // common name can substitute for it. Never send an IP as SNI.
-    provide { std.mem.Arena } {
-        let literal = std.ffi.CStr.from_str(ip.text()) catch { std.Malformed { .. } => fail failed() }
-        if OpenSsl.set_ip(param, literal) != 1 { fail failed() }
+    if peer is .Some(ip) {
+        let .Some(param) = OpenSsl.parameters(ssl) else { fail failed() }
+        // IP literals need an iPAddress SAN. Neither a DNS SAN nor the subject
+        // common name can substitute for it. Never send an IP as SNI.
+        provide { std.mem.Arena } {
+            let literal = std.ffi.CStr.from_str(ip.text()) catch { std.Malformed { .. } => fail failed() }
+            if OpenSsl.set_ip(param, literal) != 1 { fail failed() }
+        }
     }
     let .Some(method) = OpenSsl.memory() else { fail failed() }
     let .Some(input) = OpenSsl.buffer(method) else { fail failed() }
@@ -127,7 +157,7 @@ priv fn new_session(ctx: Context, ip: std.sys.IpAddr) -> Session needs { Tls } f
 pub fn Client.open(mut c: Client, ip: std.sys.IpAddr) -> Stream needs { Tls } fails { std.sys.IoError } {
     if c.context.is_none() { c.context = .Some(new_context()?) }
     let .Some(ctx) = c.context else { fail failed() }
-    Stream { session: .Some(new_session(ctx, ip)?) }
+    Stream { session: .Some(new_session(ctx, .Some(ip))?) }
 }
 
 /// Closing must be local even on an interface hold. SSL_shutdown could

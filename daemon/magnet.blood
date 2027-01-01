@@ -82,8 +82,11 @@ priv fn awaiting_reply(fd: std.os.Fd) -> bool needs { std.sys.Net } {
 }
 
 priv fn resolve_magnet(mut m: PendingMagnet, mut lib: Library, mut e: session.Engine,
-    fd: std.os.Fd) -> Option<Reply>
+    c: Client, mut keys: Credentials) -> Option<Reply>
     needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, swarmnet.Device, tlsio.Tls } {
+    // The grant can expire after the turn's first expiry pass. Check it
+    // immediately before any peer advance, not only before the import.
+    if !authorized(mut keys, c.login) { return .Some(problem(401, "Magnet import canceled.")) }
     if m.fetch.expired(std.sys.Clock.now()) { return .Some(problem(503, "Magnet peer timed out.")) }
     let result = m.fetch.advance(mut e) catch {
         std.sys.IoError {} if e.network_held() => return .Some(problem(503, MAGNET_LOST))
@@ -91,19 +94,42 @@ priv fn resolve_magnet(mut m: PendingMagnet, mut lib: Library, mut e: session.En
         std.sys.IoError { kind: .TimedOut, .. } => return .Some(problem(503, "Magnet peer timed out."))
         std.sys.IoError {} | torrent.Error {} => return .Some(problem(400, "The peer did not supply valid public metadata for this magnet link."))
     }
+    // Also fence a clock crossing during the advance itself. Keep the
+    // pre-import authorization and disconnect checks below unchanged.
+    if !authorized(mut keys, c.login) { return .Some(problem(401, "Magnet import canceled.")) }
     let .Some(bytes) = move result else { return .None }
-    if !awaiting_reply(fd) { return .Some(problem(400, "Magnet import canceled.")) }
+    if !awaiting_reply(c.fd) || !authorized(mut keys, c.login) { return .Some(problem(400, "Magnet import canceled.")) }
     // The destination or library may have changed while awaiting metadata.
     .Some(import_bytes(mut lib, mut e, m.args.clone(), bytes, m.paused))
+}
+
+priv fn cancel_magnet_client(mut s: Server, mut e: session.Engine, pos: u64)
+    needs { std.sys.Net, std.sys.Poll, tlsio.Tls } {
+    let c = s.clients.swap_remove(pos) catch { std.NotFound {} => return }
+    s.queued -= c.header.len() + c.tx.len()
+    close_client(move c, mut e)
 }
 
 priv fn progress_magnets(mut s: Server, mut lib: Library, mut e: session.Engine)
     needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, swarmnet.Device, tlsio.Tls }
     fails { std.sys.IoError } {
+    // authorized marks expiry irreversibly. Close each affected pair here,
+    // then sweep grants once: revoke_work can remove other pending magnets
+    // and invalidate this cursor, even when the current pair is gone.
+    let sweep = false
     let i = s.magnets.len()
     while i > 0 {
         i -= 1
         let .Some(pos) = pending_client(s, s.magnets[i].client) else {
+            let item = s.magnets.swap_remove(i) catch { std.NotFound {} => continue }
+            close_magnet(move item, mut e)
+            continue
+        }
+        // Expiry may have crossed while earlier clients were served. Drop
+        // both sides and their accounting before another peer advance.
+        if !authorized(mut s.keys, s.clients[pos].login) {
+            sweep = true
+            cancel_magnet_client(mut s, mut e, pos)
             let item = s.magnets.swap_remove(i) catch { std.NotFound {} => continue }
             close_magnet(move item, mut e)
             continue
@@ -113,7 +139,7 @@ priv fn progress_magnets(mut s: Server, mut lib: Library, mut e: session.Engine)
         }
         let held = e.network_held()
         let result: Option<Reply> = if held { .Some(problem(503, MAGNET_LOST)) }
-            else { resolve_magnet(mut s.magnets[i], mut lib, mut e, s.clients[pos].fd) }
+            else { resolve_magnet(mut s.magnets[i], mut lib, mut e, s.clients[pos], mut s.keys) }
         let .Some(reply) = move result else { continue }
         let item = s.magnets.swap_remove(i) catch { std.NotFound {} => continue }
         close_magnet(move item, mut e)
@@ -121,6 +147,12 @@ priv fn progress_magnets(mut s: Server, mut lib: Library, mut e: session.Engine)
         // without a readiness event. Cancel that fetch on this same turn.
         if !held && e.network_held() { i = s.magnets.len() }
         if lib.unconfirmed { fail std.sys.io(.Invalid, "cannot confirm state directory sync; reload required") }
+        // Do not queue a reply if the grant ended while the import finished.
+        if !authorized(mut s.keys, s.clients[pos].login) {
+            sweep = true
+            cancel_magnet_client(mut s, mut e, pos)
+            continue
+        }
         s.clients[pos].resolving = false
         s.clients[pos].expires = std.sys.Clock.now() + CLIENT_TIMEOUT
         queue_reply(mut s.clients[pos], mut e, s.queued, move reply) catch {
@@ -132,4 +164,5 @@ priv fn progress_magnets(mut s: Server, mut lib: Library, mut e: session.Engine)
         }
         s.queued += s.clients[pos].header.len() + s.clients[pos].tx.len()
     }
+    if sweep { expire_sessions(mut s, mut e, std.sys.Clock.now()) }
 }
