@@ -125,3 +125,40 @@ test "HTTP tracker minimum intervals apply even when interval is smaller" {
     assert b.interval == 200
     assert invalid_announce("d8:intervali10e12:min intervali-1e5:peers0:e", false)
 }
+
+test "BEP 41 preserves escaped targets and the legacy BEP 15 request" {
+    let a = sample_announce(.Started)
+    let base = udp_announce(1, 2, 3, a)?
+    assert base.len() == 98
+    assert std.bytes.eq(base, udp_announce(1, 2, 3, a, "/announce")?)
+    let data = udp_announce(1, 2, 3, a, "/dir?a=b&c=d")?
+    assert std.bytes.eq(data[..98], base)
+    assert data[98] == 2 && data[99] == 12 && std.bytes.eq(data[100..], "/dir?a=b&c=d")
+    let path = "/a%2fb:@!$&'()*+,;=-._~?key=%FF+%23/?"
+    let escaped = udp_announce(1, 2, 3, a, path)?
+    assert std.bytes.eq(escaped[100..], path)
+}
+
+test "BEP 41 includes every option header in the datagram budget" {
+    let a = sample_announce(.Regular)
+    let sizes: Vec<u64> = [255, 256, 510, 511, 1124]
+    for size in sizes {
+        let path = "/${std.text.repeat("x", size - 1)}"
+        let data = udp_announce(1, 2, 3, a, path)?
+        let i: u64 = 98
+        let pos: u64 = 0
+        while pos < size {
+            let n = std.num.min(255, size - pos)
+            assert data[i] == 2 && data[i + 1] == n.to_u8()
+            assert std.bytes.eq(data[i + 2..i + 2 + n], path[pos..pos + n])
+            i += 2 + n
+            pos += n
+        }
+        assert data.len() == i && i <= 1232
+    }
+    let bad: Vec<str> = [
+        "", "relative", "//host", "/a b", "/a#b", "/a\\b", "/a\r\n", "/é", "/a[b]", "/a|b",
+        "/%", "/%f", "/%0g", "/?x=%z0", "/${std.text.repeat("x", 1124)}"
+    ]
+    for target in bad { assert (try udp_announce(1, 2, 3, a, target)).is_err() }
+}

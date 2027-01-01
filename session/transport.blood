@@ -22,13 +22,16 @@ priv fn parse_tracker(url: str) -> Tracker fails { std.sys.IoError } {
         else if url.starts_with("udp://") { Transport.Udp }
         else { fail std.sys.io(.Denied, "tracker scheme") }
     let from = if protocol == .Http { 7 } else { 6 }
-    let slash = url.find_from("/", from) ?? url.len()
-    let authority = url[from..slash].clone()
+    let start = url.find_from("/", from) ?? url.len()
+    // BEP 41 transmits the concatenated path and query verbatim. A UDP
+    // URL can have a query even when its path is empty.
+    if protocol == .Udp { start = std.num.min(start, url.find_from("?", from) ?? url.len()) }
+    let authority = url[from..start].clone()
     let address = endpoint(authority, false)?
     if authority != address.text() { fail std.sys.io(.Invalid, "noncanonical tracker address") }
-    let path = if slash == url.len() { "/" } else { url[slash..].clone() }
-    if protocol == .Udp && path != "/" && path != "/announce" {
-        fail std.sys.io(.Denied, "UDP tracker path extensions unsupported")
+    let path = if start == url.len() { "/" } else { url[start..].clone() }
+    if protocol == .Udp && !torrent.valid_udp_target(path) {
+        fail std.sys.io(.Invalid, "invalid UDP tracker target")
     }
     Tracker { protocol, address, path: move path }
 }
@@ -54,6 +57,7 @@ priv linear struct Exchange {
     refused: bool = false
     transaction: u32 = 0
     next_transaction: u32 = 0
+    udp_path: str = "/"
     key: u32 = 0
 }
 
@@ -83,7 +87,7 @@ priv fn open_exchange(policy: swarmnet.Policy, t: Tracker, move announce: torren
     if std.sys.Net.send_to(fd, address, first)? != first.len() { fail tracker_error() }
     Exchange {
         fd: move fd, phase: .UdpConnect, generation, slot, token, deadline, address, announce: move announce,
-        transaction, next_transaction: std.bytes.load_u32_be(random, 4), key: std.bytes.load_u32_be(random, 8)
+        udp_path: t.path.clone(), transaction, next_transaction: std.bytes.load_u32_be(random, 4), key: std.bytes.load_u32_be(random, 8)
     }
 }
 
@@ -141,7 +145,7 @@ priv fn receive_udp(mut x: Exchange) -> Option<torrent.TrackerReply> needs { std
             _ => ?
         }
         x.transaction = x.next_transaction
-        let request = torrent.udp_announce(connection, x.transaction, x.key, x.announce) catch { _ => fail tracker_error() }
+        let request = torrent.udp_announce(connection, x.transaction, x.key, x.announce, x.udp_path) catch { _ => fail tracker_error() }
         if std.sys.Net.send_to(x.fd, x.address, request)? != request.len() { fail tracker_error() }
         x.phase = .UdpAnnounce
         return .None

@@ -152,9 +152,32 @@ pub fn udp_connect_reply(src: [u8], txid: u32) -> u64 fails { Error, TrackerRefu
     std.bytes.load_u64_be(src, 8)
 }
 
-pub fn udp_announce(connection: u64, txid: u32, key: u32, a: Announce) -> Vec<u8> fails { Error } {
+// Reserve IPv6 and UDP headers within the minimum IPv6 MTU. Count both
+// the BEP 15 request and the two-byte header of every BEP 41 option.
+priv const UDP_ANNOUNCE_LIMIT: u64 = 1280 - 40 - 8
+
+priv fn udp_size(n: u64) -> u64 { 98 + n + 2 * ((n + 254) / 255) }
+
+pub fn valid_udp_target(path: str) -> bool {
+    if path.len() > UDP_ANNOUNCE_LIMIT || udp_size(path.len()) > UDP_ANNOUNCE_LIMIT { return false }
+    if (!path.starts_with("/") && !path.starts_with("?")) || path.starts_with("//") { return false }
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '%' {
+            if i + 2 >= path.len() || !std.text.is_ascii_hexdigit(path.byte(i + 1)) ||
+                !std.text.is_ascii_hexdigit(path.byte(i + 2)) { return false }
+        } else if !std.text.is_ascii_alnum(c) && std.bytes.find_byte_opt("-._~!$&'()*+,;=:@/?", c).is_none() {
+            return false
+        }
+    }
+    true
+}
+
+pub fn udp_announce(connection: u64, txid: u32, key: u32, a: Announce, path: str = "/") -> Vec<u8> fails { Error } {
     if a.port == 0 { fail invalid(0, "invalid announce port") }
-    let out = Vec.with_capacity<u8>(98)
+    if !valid_udp_target(path) { fail invalid(0, "invalid UDP tracker target") }
+    let size = if path == "/" || path == "/announce" { 0 } else { path.len() }
+    let out = Vec.with_capacity<u8>(udp_size(size))
     out.push_u64_be(connection)
     out.push_u32_be(1)
     out.push_u32_be(txid)
@@ -173,6 +196,15 @@ pub fn udp_announce(connection: u64, txid: u32, key: u32, a: Announce) -> Vec<u8
     out.push_u32_be(key)
     out.push_u32_be(50)
     out.push_u16_be(a.port)
+    // URLData concatenates raw bytes, even across a percent escape.
+    let start: u64 = 0
+    while start < size {
+        let end = std.num.min(start + 255, size)
+        out.push(2)
+        out.push((end - start).to_u8())
+        out.push_bytes(path[start..end])
+        start = end
+    }
     out
 }
 

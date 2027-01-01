@@ -18,7 +18,7 @@ whenever the harness establishes the TCP legs or forwards datagrams.
 | Uploads during download | Two unfinished peers exchange v1 pieces over [TCP](../tests/reference_swarm.py) and [µTP](../tests/reference_swarm_utp.py). On each transport qBittorrent receives 65,536 bytes spanning files A and B and sends 32,775 bytes from C. [TCP](../tests/reference_swarm_v2.py) and [UDP](../tests/reference_swarm_v2_utp.py) relays verify both directions on one pure v2 or upgraded hybrid connection (65,536 bytes out of TypeBT, 16,391 back). | Only verified, synced pieces become available. The v2 and hybrid cases exchange two unpadded pieces. [Scripted peers](../tests/test_swarm.py) also request padding and proofs. |
 | [Fast Extension](https://www.bittorrent.org/beps/bep_0006.html) | [Scripted peers](../tests/test_network.py) exercise bilateral negotiation, initial availability, chokes, requests, cancellation, rejection and Allowed Fast. [Daemon tests](../tests/test_daemon.py) exercise endgame races. | Local Allowed Fast generation covers complete seeds over IPv4. |
 | [Metadata exchange](https://www.bittorrent.org/beps/bep_0009.html) and [extension negotiation](https://www.bittorrent.org/beps/bep_0010.html) | [v1](../tests/reference_magnet.py) and [v2/hybrid](../tests/reference_magnet_v2.py) magnet tests fetch from and serve to qBittorrent. A two-socket Python observer relays the v2/hybrid comparisons. [Scripted messages](../tests/test_magnet.py) cover remapping, out-of-order replies and missing layers. | [Daemon imports](../tests/test_daemon_magnet.py) and standalone resolution require an explicit TCP peer. Private metadata serving and implicit tracker or DHT discovery from magnets are disabled. |
-| [Trackers](https://www.bittorrent.org/beps/bep_0015.html) | Local [HTTP and UDP exchanges](../tests/test_network.py) check sender, transaction and lifecycle events. [Tracker tiers](../tests/test_trackers.py) cover failover, minimum intervals and pause. [HTTP tests](../tests/test_tracker_http.py) cover chunked bodies, interim responses and private refusals. | HTTP bodies up to 256 KiB with Content-Length, connection close or HTTP/1.1 chunked framing. No HTTPS, DNS, redirects, compression or UDP URL extensions. |
+| [Trackers](https://www.bittorrent.org/beps/bep_0015.html) | Local [HTTP and UDP exchanges](../tests/test_network.py) check sender, transaction and lifecycle events. [Tracker tiers](../tests/test_trackers.py) cover failover, minimum intervals and pause. [HTTP tests](../tests/test_tracker_http.py) cover chunked bodies, interim responses and private refusals. [UDP tests](../tests/test_tracker_udp.py) check escaped paths and queries over IPv4 and IPv6. | HTTP bodies up to 256 KiB with Content-Length, connection close or HTTP/1.1 chunked framing. No HTTPS, DNS, redirects or compression. |
 | [Private torrents](https://www.bittorrent.org/beps/bep_0027.html) | Import, restoration, tracker authorization and refusal tests in [the daemon suite](../tests/test_daemon.py). Private transfers require tracker opt-in. Tracker switches drop peers. | Manual peers, DHT, PEX and HTTP web seeds are prohibited. No live private tracker has been contacted. |
 | [Peer exchange](https://www.bittorrent.org/beps/bep_0011.html) | [Observed bootstrap connection](../tests/reference_pex.py) in both directions with qBittorrent, independent payload check and fresh disk recheck. | Public transfers, explicit opt-in, bounded contacts, existing peer required. A hybrid offers the v2 upgrade using its v1 identity. |
 | [DHT](https://www.bittorrent.org/beps/bep_0005.html) | [Scripted IPv4 and IPv6 nodes](../tests/test_dht.py) and [a real libtorrent node](../tests/reference_dht.py) test lookup, token exchange, announcement and direct peer connections. Hybrid lookups separate the two swarm hashes. | [Read-only mode](https://www.bittorrent.org/beps/bep_0043.html): TypeBT sends queries and announces to other nodes. It does not answer queries or maintain a public routing table. One explicit same-family bootstrap per job. |
@@ -92,6 +92,12 @@ assert the lifecycle events TypeBT sends.
   interval with `min interval`. An explicit empty `announce-list`
   suppresses `announce`. An older session entry that depended on this
   fallback can be removed without contacting the legacy tracker.
+  UDP trackers with no target, `/` or `/announce` use the 98-byte BEP 15
+  request. Other targets use [BEP 41 URLData](https://www.bittorrent.org/beps/bep_0041.html).
+  TypeBT preserves the escaped path and query, including a query with
+  no path, in chunks of up to 255 bytes. Targets over 1,124 bytes,
+  fragments and malformed escapes fail before the first datagram.
+  The complete request fits in a 1,232-byte UDP payload.
 - **Discovery:** all discovery options default to off. A session admits
   16 active DHT lookups. Each queries at most 16 nodes, with three probes
   in flight, up to eight announcement targets and four peer dials per
@@ -115,8 +121,13 @@ assert the lifecycle events TypeBT sends.
   A captured one-byte mask acknowledged all packets through 12 and packet
   14. Discarding it caused repeated retransmission of 9 while 13 was lost.
   A zero-window probe before the first DATA packet depends on peer
-  behavior. Testing a cap with a UDP relay cannot establish actual VPN
-  path-MTU recovery.
+  behavior. A [changing path test](../tests/reference_utp_path.py) lowers
+  the UDP payload cap from 1,452 to 1,232 bytes and restores it during
+  one TypeBT upload. A second run drops a DATA packet at the transition.
+  qBittorrent receives and rechecks the 524,325-byte file in both cases.
+  TypeBT's datagrams already fit the lower limit. This tests loss recovery
+  while the cap changes. Recovery after an oversized send or an actual VPN
+  path change remains unverified.
 - **Interfaces:** the web app runs against the daemon in Chromium.
   The native Blood client has [Linux headless checks](../desktop/README.md).
   Interactive desktop behavior, macOS integration, packaging and remote

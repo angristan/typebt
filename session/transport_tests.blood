@@ -14,10 +14,16 @@ test "announce destinations are canonical loopback literals only" {
     assert local_http.path == "/announce?token=abc"
     let udp = parse_tracker("udp://[::1]:4000/announce")?
     assert udp.address == std.sys.SocketAddr.localhost_v6(4000)
+    assert parse_tracker("udp://127.0.0.1:42")?.path == "/"
+    assert parse_tracker("udp://[::1]:44?x=y/z")?.path == "?x=y/z"
+    assert parse_tracker("udp://[::1]:44/announce?key=%2f")?.path == "/announce?key=%2f"
     let bad: Vec<str> = [
         "https://127.0.0.1:80/", "http://127.0.0.1@192.0.2.1:8888/",
         "http://127.1:9000/", "http://0.0.0.0:9000/", "http://localhost:9000/",
-        "udp://[::1]:44/announce?secret=1", "http://127.0.0.1:0/"
+        "udp://[::1]:44/announce?key=%", "http://127.0.0.1:0/",
+        "udp://[::1]:44?x=y#z", "udp://127.0.0.1:42//host", "udp://localhost:42/a",
+        "udp://127.0.0.1:42@127.0.0.1:42/a", "udp://192.0.2.1:42/a", "udp://[::2]:44/a",
+        "udp://127.0.0.1:42/${std.text.repeat("x", 1124)}"
     ]
     for url in bad { assert (try parse_tracker(url)).is_err() }
 }
