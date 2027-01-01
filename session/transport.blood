@@ -57,15 +57,16 @@ priv linear struct Exchange {
     key: u32 = 0
 }
 
-priv fn open_exchange(t: Tracker, move announce: torrent.Announce, generation: u64, slot: u64, token: u64, now: u64)
-    -> Exchange needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError } {
+priv fn open_exchange(policy: swarmnet.Policy, t: Tracker, move announce: torrent.Announce,
+    generation: u64, slot: u64, token: u64, now: u64)
+    -> Exchange needs { std.sys.Net, std.sys.Random, swarmnet.Device } fails { std.sys.IoError } {
     let deadline = now + TRACKER_TIMEOUT
     let address = t.address
     if t.protocol == .Http {
         let path = torrent.announce_path(t.path, announce) catch { _ => fail tracker_error() }
         let tx = std.bytes.Bytes.new()
         tx.push_str("GET $path HTTP/1.1\r\nHost: ${address.text()}\r\nUser-Agent: TypeBT/0.1\r\nConnection: close\r\n\r\n")
-        let start = std.sys.Net.connect_start(address)?
+        let start = policy.connect(address)?
         let (fd, phase) = match move start {
             .Connected { fd } => (move fd, PhaseTracker.Sending)
             .InProgress { fd } => (move fd, PhaseTracker.Connecting)
@@ -76,10 +77,8 @@ priv fn open_exchange(t: Tracker, move announce: torrent.Announce, generation: u
     }
     let random = std.sys.Random.bytes(12) catch { _ => fail std.sys.io(.Invalid, "tracker randomness") }
     let transaction = std.bytes.load_u32_be(random, 0)
-    let fd = std.sys.Net.socket(address.family(), .Datagram)?
+    let fd = policy.datagram(address.with_port(0))?
     errdefer std.sys.Net.close_quiet(move fd)
-    std.sys.Net.bind(fd, address.with_port(0))?
-    std.sys.Net.set_nonblocking(fd, true)?
     let first = torrent.udp_connect(transaction)
     if std.sys.Net.send_to(fd, address, first)? != first.len() { fail tracker_error() }
     Exchange {

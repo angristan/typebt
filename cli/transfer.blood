@@ -7,10 +7,11 @@ priv struct Options {
     web_seed: bool = false
     dht: str = ""
     protocol: session.PeerProtocol = .Tcp
+    policy: swarmnet.Policy = swarmnet.Policy.local()
     target: Option<std.sys.SocketAddr> = .None
 }
 
-priv fn net_options(args: [str]) -> Options fails { Usage, std.sys.IoError } {
+priv fn net_options(args: [str]) -> Options needs { std.sys.Net, swarmnet.Device } fails { Usage, std.sys.IoError } {
     let opts = Options {}
     let i: u64 = 3
     while i < args.len() {
@@ -24,6 +25,10 @@ priv fn net_options(args: [str]) -> Options fails { Usage, std.sys.IoError } {
                 opts.dht = args[i].clone()
             }
             "--utp" => opts.protocol = .Utp
+            "--interface" if i + 1 < args.len() && !opts.policy.pinned() => {
+                i += 1
+                opts.policy = swarmnet.Policy.require(args[i])?
+            }
             "--listen" if i + 1 < args.len() => {
                 i += 1
                 opts.listen_addr = session.endpoint(args[i], true)?
@@ -43,7 +48,7 @@ priv fn net_options(args: [str]) -> Options fails { Usage, std.sys.IoError } {
 }
 
 priv fn transfer(args: [str]) -> u8
-    needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Signals, storage.PublishPosix }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Signals, storage.PublishPosix, swarmnet.Device }
     fails { Usage, std.sys.IoError, torrent.Error } {
     if args.len() < 3 { fail Usage {} }
     let opts = net_options(args)?
@@ -75,7 +80,7 @@ priv fn transfer(args: [str]) -> u8
         std.sys.Stdio.write_out("downloaded 0 bytes; verified ${job.verified_bytes} bytes\n")?
         return 0
     }
-    let engine = session.Engine.listen(opts.listen_addr, opts.protocol)?
+    let engine = session.Engine.listen(opts.listen_addr, opts.protocol, opts.policy)?
     defer {
         engine.close() catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("typebt: poll cleanup failed") }
     }

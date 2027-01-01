@@ -129,6 +129,9 @@ priv fn status(body: [u8]) needs { std.sys.Stdio } fails { std.json.Bad, std.sys
     let observed = root.field("observed_ms")?.as_u64()?
     let transfers = root.field("transfers")?
     std.sys.Stdio.write_out("Observed $observed ms since epoch\n")?
+    if root.opt_str("interface")? is .Some(name) {
+        std.sys.Stdio.write_out("Swarm interface: ${std.json.encode(name)} (required)\n")?
+    }
     let count: u64 = 0
     while transfers.next_elem()? is .Some(row) {
         let id = row.field("id")?.as_str()?

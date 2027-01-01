@@ -127,7 +127,7 @@ test "a mirror completes all tiers without borrowing an active piece" {
 }
 
 test "a plan edit invalidates only this job's stalled admissions and maintains its budget" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, NoDevice } {
         let e = Engine.open(std.sys.SocketAddr.localhost(0))?
         defer { let _ = try e.close() }
         let job = priority_job()?
@@ -171,7 +171,7 @@ test "a plan edit invalidates only this job's stalled admissions and maintains i
 }
 
 test "a full legacy library admits default downloads and refuses only net growth" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, NoDevice } {
         let e = Engine.open(std.sys.SocketAddr.localhost(0))?
         defer { let _ = try e.close() }
         let job = priority_job()?
@@ -208,7 +208,7 @@ priv fn competing_peer(mut e: Engine, token: u64, offered: u8, job: u64)
 }
 
 test "an unrelated release and moved cursor do not cost a waiting peer its turn" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, NoDevice } {
         let e = Engine.open(std.sys.SocketAddr.localhost(0))?
         defer { let _ = try e.close() }
         e.add(priority_job()?)?
@@ -238,7 +238,7 @@ test "an unrelated release and moved cursor do not cost a waiting peer its turn"
 }
 
 test "a waiting mirror that changes tiers scans only one budget per engine tick" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, NoDevice } {
         let e = Engine.open(std.sys.SocketAddr.localhost(0))?
         defer { let _ = try e.close() }
         e.add(priority_job()?)?
@@ -264,7 +264,7 @@ test "a waiting mirror that changes tiers scans only one budget per engine tick"
 }
 
 test "repeated HAVEs cannot keep a freed slot away from a waiting mirror" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, NoDevice } {
         let e = Engine.open(std.sys.SocketAddr.localhost(0))?
         defer { let _ = try e.close() }
         e.add(priority_job()?)?

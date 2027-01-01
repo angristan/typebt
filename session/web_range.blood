@@ -45,12 +45,13 @@ priv fn close_range(mut p: WebPipe, mut poll: std.sys.Poller, mut dropped: u64) 
     p.phase = .Idle
 }
 
-priv fn start_range(mut p: WebPipe, mut poll: std.sys.Poller, j: Job, span: torrent.Span, token: u64, now: u64)
-    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+priv fn start_range(mut p: WebPipe, mut poll: std.sys.Poller, policy: swarmnet.Policy,
+    j: Job, span: torrent.Span, token: u64, now: u64)
+    needs { std.sys.Net, std.sys.Poll, swarmnet.Device } fails { std.sys.IoError } {
     let seed = j.meta.web_seeds[j.web.mirror]
     if !allowed_peer(seed.address) || j.meta.private_torrent { fail web_error() }
     p.tx = torrent.webseed_request(seed, j.meta, span.file, span.offset, span.length) catch { _ => fail web_error() }
-    let start = std.sys.Net.connect_start(seed.address)?
+    let start = policy.connect(seed.address)?
     let (fd, phase) = match move start {
         .Connected { fd } => (move fd, RangePhase.Sending)
         .InProgress { fd } => (move fd, RangePhase.Connecting)

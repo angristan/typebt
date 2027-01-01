@@ -76,7 +76,7 @@ test "magnet negotiation queues a bounded window without extending the total dea
 }
 
 test "magnet control readiness sends only the handshake and silence expires" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, NoDevice } {
         let engine = Engine.open(std.sys.SocketAddr.localhost(0))?
         defer { let _ = try engine.close() }
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
@@ -97,7 +97,7 @@ test "magnet control readiness sends only the handshake and silence expires" {
 
 
 test "a private import before the first writable event cancels the unsent magnet handshake" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, NoDevice } {
         let engine = Engine.open(std.sys.SocketAddr.localhost(0))?
         defer { let _ = try engine.close() }
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?

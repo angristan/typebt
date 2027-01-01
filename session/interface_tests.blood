@@ -1,0 +1,14 @@
+namespace session
+
+// Ordinary loopback tests never request a device. Reject unexpected
+// attempts rather than implicitly granting OS interface access.
+priv layer NoDevice: swarmnet.Device {
+    fn index(_fd: std.os.Fd) -> i32 fails { std.sys.IoError } { fail std.sys.io(.Denied, "device") }
+    fn pin(_fd: std.os.Fd, _index: i32) fails { std.sys.IoError } { fail std.sys.io(.Denied, "device") }
+    fn bound(_fd: std.os.Fd) -> i32 fails { std.sys.IoError } { fail std.sys.io(.Denied, "device") }
+    fn reuse_addr(_fd: std.os.Fd) fails { std.sys.IoError } { fail std.sys.io(.Denied, "device") }
+    fn listen(_fd: std.os.Fd) fails { std.sys.IoError } { fail std.sys.io(.Denied, "device") }
+    fn connect(_fd: std.os.Fd, _addr: std.sys.SocketAddr) -> bool fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, "device")
+    }
+}

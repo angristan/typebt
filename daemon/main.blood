@@ -1,6 +1,6 @@
 namespace typebtd
 
-priv const USAGE: str = "Usage: typebtd --state DIR --allow-root DIR [--http IP:PORT] [--listen IP:PORT] [--web INDEX.HTML] [--metrics] [--utp] [--trust-stat]\n"
+priv const USAGE: str = "Usage: typebtd --state DIR --allow-root DIR [--http IP:PORT] [--listen IP:PORT] [--interface lo] [--web INDEX.HTML] [--metrics] [--utp] [--trust-stat]\n"
 
 priv struct Config {
     state: str = ""
@@ -11,12 +11,13 @@ priv struct Config {
     metrics: bool = false
     trust: storage.Trust = .Rehash
     protocol: session.PeerProtocol = .Tcp
+    policy: swarmnet.Policy = swarmnet.Policy.local()
 }
 
 @derive(Copy)
 priv struct Usage {}
 
-priv fn arguments(args: [str]) -> Config fails { Usage, std.sys.IoError } {
+priv fn arguments(args: [str]) -> Config needs { std.sys.Net, swarmnet.Device } fails { Usage, std.sys.IoError } {
     let config = Config {}
     let i: u64 = 0
     while i < args.len() {
@@ -42,6 +43,7 @@ priv fn arguments(args: [str]) -> Config fails { Usage, std.sys.IoError } {
             "--web" => config.web = args[i + 1].clone()
             "--http" => config.http = session.endpoint(args[i + 1], true)?
             "--listen" => config.listen = session.endpoint(args[i + 1], true)?
+            "--interface" if !config.policy.pinned() => config.policy = swarmnet.Policy.require(args[i + 1])?
             _ => fail Usage {}
         }
         i += 2
@@ -51,12 +53,18 @@ priv fn arguments(args: [str]) -> Config fails { Usage, std.sys.IoError } {
 }
 
 priv fn run(config: Config)
-    needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Signals, storage.PublishPosix }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Signals, storage.PublishPosix, swarmnet.Device }
     fails { std.sys.IoError } {
     ensure_directories(config.state, config.allowed)?
     let lock = std.sys.Fs.try_lock_path("${config.state}/session.json")?
     let .Some(held) = move lock else { fail std.sys.io(.WouldBlock, "session in use") }
     defer held.release()
+    let lib = Library {
+        state: config.state.clone(), allowed: config.allowed.clone(), trust: config.trust,
+        manifest: read_manifest(config.state)?
+    }
+    let policy = if lib.manifest.interface.is_empty() { config.policy }
+        else { swarmnet.Policy.require(lib.manifest.interface)? }
     let keys = read_keys(config.state)?
     let web = if config.web.is_empty() { std.bytes.Bytes.new() }
         else { std.sys.Fs.read_regular_bounded_nofollow(config.web, 2 * 1024 * 1024)? }
@@ -64,12 +72,18 @@ priv fn run(config: Config)
     defer {
         signals.close() catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("typebtd: signal cleanup failed") }
     }
-    let engine = session.Engine.listen(config.listen, config.protocol)?
+    let engine = session.Engine.listen(config.listen, config.protocol, policy)?
     defer {
         engine.close() catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("typebtd: poll cleanup failed") }
     }
-    let lib = Library { state: config.state.clone(), allowed: config.allowed.clone(), trust: config.trust }
     restore(mut lib, mut engine)?
+    // Only migrate a readable session once the kernel accepted the pin.
+    // No requests, announces or peer handshakes run before the durable save.
+    if policy.pinned() && lib.manifest.interface.is_empty() {
+        lib.manifest.version = 2
+        lib.manifest.interface = "lo"
+        save(mut lib)?
+    }
     let server = open_server(mut engine, config.state, config.http, move keys, move web, config.metrics)?
     defer {
         std.sys.Fs.remove("${config.state}/control.sock") catch {
@@ -84,7 +98,7 @@ priv fn run(config: Config)
 
 priv fn run_control(state: str, mut lib: Library, mut engine: session.Engine,
     signals: std.sys.SignalWatcher, move server: Server)
-    needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Signals, storage.PublishPosix }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Signals, storage.PublishPosix, swarmnet.Device }
     fails { std.sys.IoError } {
     defer close_server(move server, mut engine)
     durable("$state/endpoint", "${server.authority}\n")?
@@ -102,7 +116,7 @@ priv fn run_control(state: str, mut lib: Library, mut engine: session.Engine,
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, storage.PublishPosix } {
+    provide { std.sys.Host, std.os.Libc, storage.PublishPosix, swarmnet.Device.Live } {
         let args = std.os.args()
         if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
             std.sys.Stdio.eprintln(USAGE)

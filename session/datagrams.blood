@@ -27,11 +27,10 @@ priv struct DatagramState {
     timed_out: u64 = 0
 }
 
-priv fn open_udp(mut poll: std.sys.Poller, addr: std.sys.SocketAddr) -> std.os.Fd
-    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
-    let fd = std.sys.bind_udp(addr)?
+priv fn open_udp(mut poll: std.sys.Poller, addr: std.sys.SocketAddr, policy: swarmnet.Policy) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Poll, swarmnet.Device } fails { std.sys.IoError } {
+    let fd = policy.datagram(addr)?
     errdefer std.sys.Net.close_quiet(move fd)
-    std.sys.Net.set_nonblocking(fd, true)?
     std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: UDP_TOKEN }, interests(false))?
     move fd
 }

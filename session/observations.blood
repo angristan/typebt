@@ -196,6 +196,8 @@ priv fn metric(mut out: std.bytes.Bytes, name: str, kind: str, help: str, value:
 
 pub fn Engine.metrics(e: Engine, now: u64) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
+    metric(mut out, "interface_bound", "gauge", "Swarm sockets require a verified interface binding.",
+        if e.interface_bound() { 1 } else { 0 })
     let totals = e.removed.clone()
     let checking: u64 = 0
     let seeding: u64 = 0

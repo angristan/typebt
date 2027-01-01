@@ -1,0 +1,6 @@
+namespace swarmnet
+
+test "a named device must be running, up and loopback" {
+    assert usable(0x49) && usable(0x149)
+    assert !usable(0x48) && !usable(0x41) && !usable(0x09) && !usable(0)
+}

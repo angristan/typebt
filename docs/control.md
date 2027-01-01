@@ -191,6 +191,27 @@ An edit preserves active pieces, HTTP ranges, writes and verified data.
 All pieces still count toward completion. TypeBT publishes the entire
 torrent together and discards the order when it becomes a seed.
 
+### Required interface
+
+On Linux, start `typebtd` with `--interface lo` to require device binding.
+This lab accepts only `lo`, `127.0.0.1` and `::1`. The control HTTP listener
+and Unix socket keep their separate access rules.
+
+The daemon records `interface: "lo"` in a version 2 session manifest
+before servicing peers or starting discovery. It restores the requirement
+even if the next invocation omits `--interface`. Older binaries reject
+that version. A missing or unrecognized interface in version 2 prevents
+startup. The daemon leaves an unpinned version 1 library in that format
+until an operator requests a pin. There is no command to remove the
+requirement. Use a separate state directory for an unpinned experiment.
+
+The session snapshot includes `"interface":"lo"` when pinned and omits
+the field by default. `typebt status` shows the requirement. The
+`typebt_interface_bound` gauge is 1 for a pinned listener and 0 by default.
+The daemon periodically verifies the device and listener bindings. If
+verification fails the process exits. Restore the device and restart with
+the same state directory. Each launch resolves the current device index.
+
 ### Restarting with a different listener
 
 A saved peer can become incompatible when switching from TCP to µTP.

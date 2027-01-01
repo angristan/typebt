@@ -1,0 +1,149 @@
+namespace typebtd
+
+// Verify the option on the actual kernel descriptors, including TCP
+// inheritance. The control socket is intentionally outside this policy.
+priv fn loopback_options(addr: std.sys.SocketAddr)
+    needs { std.sys.Net, swarmnet.Device, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let policy = swarmnet.Policy.require("lo")?
+    assert policy.pinned()
+    let listener = policy.listen(addr)?
+    defer std.sys.Net.close_quiet(move listener)
+    let index = swarmnet.Device.index(listener)?
+    assert index > 0
+    let udp = policy.datagram(addr)?
+    defer std.sys.Net.close_quiet(move udp)
+    assert std.os.get_option(listener, std.os.SOL_SOCKET, 62)? == index
+    assert std.os.get_option(udp, std.os.SOL_SOCKET, 62)? == index
+    let port = std.sys.Net.local_port(listener)?
+    let connection = policy.connect(addr.with_port(port))?
+    let (fd, pending) = match move connection {
+        .Connected { fd } => (move fd, false)
+        .InProgress { fd } => (move fd, true)
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let accepted = std.sys.Net.accept_nonblocking(listener)?
+    defer std.sys.Net.close_quiet(move accepted)
+    if pending { std.sys.Net.connect_finish(fd)? }
+    assert std.os.get_option(fd, std.os.SOL_SOCKET, 62)? == index
+    assert std.os.get_option(accepted, std.os.SOL_SOCKET, 62)? == index
+    policy.confirm(accepted)?
+    let control = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move control)
+    assert std.os.get_option(control, std.os.SOL_SOCKET, 62)? == 0
+    assert (try policy.confirm(control)).is_err()
+    swarmnet.Policy.local().confirm(control)?
+}
+
+test "Linux bound sockets retain the loopback interface independently of the control plane" {
+    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live } {
+        if std.os.linux() {
+            loopback_options(std.sys.SocketAddr.localhost(0))?
+            loopback_options(std.sys.SocketAddr.localhost_v6(0))?
+        } else {
+            assert (try swarmnet.Policy.require("lo")).is_err()
+        }
+        for value in ["", "Lo", "lo0", "lo\x00", "1", "eth0", "lo "] {
+            assert (try swarmnet.Policy.require(value)).is_err()
+        }
+    }
+}
+
+// Simulate successful setsockopt followed by a missing interface, a
+// different generation of the same name, or a zero/mismatched readback.
+priv layer Changed(found: i32, actual: i32): swarmnet.Device needs { swarmnet.Device } {
+    fn index(_fd: std.os.Fd) -> i32 { found }
+    fn bound(_fd: std.os.Fd) -> i32 { actual }
+    fn connect(_fd: std.os.Fd, _addr: std.sys.SocketAddr) -> bool {
+        assert false
+        false
+    }
+    fn listen(_fd: std.os.Fd) { assert false }
+    ..
+}
+
+priv fn rejected(p: swarmnet.Policy, addr: std.sys.SocketAddr) -> bool needs { std.sys.Net, swarmnet.Device } {
+    let udp = try p.datagram(addr.with_port(0))
+    if move udp is .Ok(fd) { std.sys.Net.close_quiet(move fd); return false }
+    let tcp = try p.listen(addr.with_port(0))
+    if move tcp is .Ok(fd) { std.sys.Net.close_quiet(move fd); return false }
+    let dial = try p.connect(addr)
+    if move dial is .Ok(start) {
+        let fd = match move start {
+            .Connected { fd } => move fd
+            .InProgress { fd } => move fd
+        }
+        std.sys.Net.close_quiet(move fd)
+        return false
+    }
+    true
+}
+
+test "a missing or replaced interface cannot fall through to bind, connect or listen" {
+    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live } {
+        assert rejected(swarmnet.Policy.local(), std.sys.SocketAddr.unspecified(9))
+        assert rejected(swarmnet.Policy.local(), std.sys.SocketAddr.unspecified_v6(9))
+        if std.os.linux() {
+            let p = swarmnet.Policy.require("lo")?
+            let addr = std.sys.SocketAddr.localhost(9)
+            let probe = std.sys.Net.socket(.V4, .Datagram)?
+            defer std.sys.Net.close_quiet(move probe)
+            let index = swarmnet.Device.index(probe)?
+            let mismatches: [i32; 2] = [0, index + 1]
+            for bad in mismatches {
+                provide { Changed(bad, index) } { assert rejected(p, addr) }
+                provide { Changed(index, bad) } { assert rejected(p, addr) }
+            }
+            assert rejected(p, std.sys.SocketAddr.unspecified(9))
+            assert rejected(p, std.sys.SocketAddr.unspecified_v6(9))
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Failure { Resolve, Pin, Readback }
+
+priv layer FailDevice(point: Failure): swarmnet.Device needs { swarmnet.Device } {
+    fn index(fd: std.os.Fd) -> i32 fails { std.sys.IoError } {
+        if point == .Resolve { fail std.sys.io(.Denied, "interface disappeared") }
+        swarmnet.Device.index(fd)?
+    }
+    fn pin(fd: std.os.Fd, index: i32) fails { std.sys.IoError } {
+        if point == .Pin { fail std.sys.io(.Denied, "cannot pin") }
+        swarmnet.Device.pin(fd, index)?
+    }
+    fn bound(fd: std.os.Fd) -> i32 fails { std.sys.IoError } {
+        if point == .Readback { fail std.sys.io(.Denied, "cannot confirm") }
+        swarmnet.Device.bound(fd)?
+    }
+    fn connect(_fd: std.os.Fd, _addr: std.sys.SocketAddr) -> bool {
+        assert false
+        false
+    }
+    fn listen(_fd: std.os.Fd) { assert false }
+    ..
+}
+
+test "socket option failures stop setup and established sessions fail closed on loss" {
+    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live } {
+        let addr = std.sys.SocketAddr.localhost(9)
+        assert !swarmnet.Policy.local().pinned()
+        if std.os.linux() {
+            let p = swarmnet.Policy.require("lo")?
+            for point in [Failure.Resolve, Failure.Pin, Failure.Readback] {
+                provide { FailDevice(point) } { assert rejected(p, addr) }
+            }
+            for protocol in [session.PeerProtocol.Tcp, session.PeerProtocol.Utp] {
+                let engine = session.Engine.listen(addr.with_port(0), protocol, p)?
+                defer { let _ = try engine.close() }
+                assert engine.interface_bound()
+                provide { FailDevice(.Resolve) } {
+                    assert (try engine.tick(0)).is_err()
+                }
+                provide { FailDevice(.Readback) } {
+                    assert (try engine.tick(0)).is_err()
+                }
+                engine.tick(0)?
+            }
+        }
+    }
+}

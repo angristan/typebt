@@ -1,0 +1,90 @@
+namespace swarmnet
+
+// Linux uapi/asm-generic/socket.h. Unlike SO_BINDTODEVICE,
+// SO_BINDTOIFINDEX takes a native integer and can be read back unchanged.
+priv const SO_BINDTOIFINDEX: i32 = 62
+
+// linux/sockios.h and linux/if.h. Both getters use struct ifreq:
+// IFNAMSIZ bytes of name then a union containing an int index or short
+// flags. Blood's supported Linux targets are little-endian x86-64/arm64.
+priv const SIOCGIFINDEX: u64 = 0x8933
+priv const SIOCGIFFLAGS: u64 = 0x8913
+priv const IFF_UP: u32 = 1
+priv const IFF_LOOPBACK: u32 = 8
+priv const IFF_RUNNING: u32 = 64
+
+priv fn usable(flags: u32) -> bool {
+    let required = IFF_UP | IFF_LOOPBACK | IFF_RUNNING
+    (flags & required) == required
+}
+
+priv fn query(fd: std.os.Fd, request: u64) -> u32 needs { std.os.Libc } fails { std.sys.IoError } {
+    let value = std.os.SockValue { bytes: [0; 128] }
+    value.bytes[0] = 'l'
+    value.bytes[1] = 'o'
+    let _ = std.os.Libc.ioctl(fd.borrow().raw_fd(), request, mut value) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "inspect required loopback interface")
+    }
+    value.load_u32_le(16)
+}
+
+priv fn unavailable() -> std.sys.IoError { std.sys.io(.Denied, "required loopback interface unavailable") }
+
+// Explicit operations on an existing socket. Net's connect_start and
+// listen each create their own descriptor with no hook before first use.
+pub service Device {
+    fn index(fd: std.os.Fd) -> i32 fails { std.sys.IoError };
+    fn pin(fd: std.os.Fd, index: i32) fails { std.sys.IoError };
+    fn bound(fd: std.os.Fd) -> i32 fails { std.sys.IoError };
+    fn reuse_addr(fd: std.os.Fd) fails { std.sys.IoError };
+    fn listen(fd: std.os.Fd) fails { std.sys.IoError };
+    fn connect(fd: std.os.Fd, addr: std.sys.SocketAddr) -> bool fails { std.sys.IoError };
+}
+
+pub layer Device.Live: Device needs { std.os.Libc } {
+    fn index(fd: std.os.Fd) -> i32 fails { std.sys.IoError } {
+        if !std.os.linux() { fail std.sys.io_of(std.os.ENOTSUP, "Linux interface binding required") }
+        let id = query(fd, SIOCGIFINDEX)?
+        if id == 0 || id > 2147483647 || !usable(query(fd, SIOCGIFFLAGS)?) { fail unavailable() }
+        id.to_i32()
+    }
+    fn pin(fd: std.os.Fd, index: i32) fails { std.sys.IoError } {
+        if !std.os.linux() || index <= 0 { fail unavailable() }
+        std.os.set_option(fd, std.os.SOL_SOCKET, SO_BINDTOIFINDEX, index) catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, "bind required interface")
+        }
+    }
+    fn bound(fd: std.os.Fd) -> i32 fails { std.sys.IoError } {
+        std.os.get_option(fd, std.os.SOL_SOCKET, SO_BINDTOIFINDEX) catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, "verify required interface")
+        }
+    }
+    fn reuse_addr(fd: std.os.Fd) fails { std.sys.IoError } {
+        std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, 1) catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, "listener options")
+        }
+    }
+    fn listen(fd: std.os.Fd) fails { std.sys.IoError } {
+        let options = std.sys.ListenOptions {}
+        loop {
+            let _ = std.os.Libc.listen(fd.borrow().raw_fd(), options.backlog) catch {
+                std.os.Errno { code } if code == std.os.EINTR => continue
+                std.os.Errno { code } => fail std.sys.io_of(code, "listen on required interface")
+            }
+            return
+        }
+    }
+    fn connect(fd: std.os.Fd, addr: std.sys.SocketAddr) -> bool fails { std.sys.IoError } {
+        // Match std.os.tcp_connect_start on a pre-bound nonblocking fd.
+        // std.os.connect_fd can wait for completion after EINTR.
+        let (sin, len) = std.os.sockaddr_encode(addr)
+        let _ = std.os.Libc.connect(fd.borrow().raw_fd(), sin, len) catch {
+            std.os.Errno { code } if code == std.os.EINPROGRESS || code == std.os.EINTR => return false
+            std.os.Errno { code } => fail std.sys.io_of(code, "connect on required interface")
+        }
+        std.os.stream_options(fd) catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, "peer stream options")
+        }
+        true
+    }
+}

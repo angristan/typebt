@@ -7,16 +7,27 @@ priv fn magnet_input() -> str needs { std.sys.Stdio } fails { std.sys.IoError } 
 }
 
 priv fn magnet(args: [str]) -> u8
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, swarmnet.Device }
     fails { Usage, std.sys.IoError, torrent.Error } {
-    if args.len() != 4 || args[2] != "--connect" { fail Usage {} }
-    let address = session.endpoint(args[3], false)?
+    let peer: Option<std.sys.SocketAddr> = .None
+    let policy = swarmnet.Policy.local()
+    let i: u64 = 2
+    while i + 1 < args.len() {
+        match args[i] {
+            "--connect" if peer.is_none() => peer = .Some(session.endpoint(args[i + 1], false)?)
+            "--interface" if !policy.pinned() => policy = swarmnet.Policy.require(args[i + 1])?
+            _ => fail Usage {}
+        }
+        i += 2
+    }
+    if i != args.len() { fail Usage {} }
+    let .Some(address) = peer else { fail Usage {} }
     let link = if args[1] == "-" {
         torrent.parse_magnet(magnet_input()?)?
     } else {
         torrent.parse_magnet(args[1])?
     }
-    let source = session.fetch_magnet(move link, address)?
+    let source = session.fetch_magnet(move link, address, policy)?
     std.sys.Stdio.write_out(source)?
     0
 }

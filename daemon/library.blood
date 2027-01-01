@@ -74,7 +74,7 @@ priv fn import_bytes(mut lib: Library, mut e: session.Engine, move args: control
 }
 
 priv fn change(mut lib: Library, mut e: session.Engine, id: str, action: str) -> Reply
-    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, swarmnet.Device } {
     let .Some(index) = e.find(id) else { return problem(404, "Transfer no longer exists.") }
     if !control.action(action) { return problem(404, "Unknown transfer action.") }
     let prior = lib.manifest.transfers[index].paused

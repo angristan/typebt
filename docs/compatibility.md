@@ -41,6 +41,15 @@ assert the lifecycle events TypeBT sends.
 
 ## Scope of the implementation
 
+- **Linux interface binding:** `--interface lo` checks `IFF_UP`,
+  `IFF_RUNNING` and `IFF_LOOPBACK` and sets `SO_BINDTOIFINDEX` before use.
+  [Native tests](../daemon/interface_tests.blood) read the option back on
+  TCP, accepted streams and UDP for both address families. They inject
+  device loss and option failures. [Loopback tests](../tests/test_interface.py)
+  cover peers, µTP, hybrid magnet reconnects, HTTP and UDP trackers, web
+  seeds, DHT and [persistent policy](control.md#required-interface).
+  Device removal, independent egress filtering, VPNs and macOS binding
+  still need separate tests.
 - **Metainfo:** 32 MiB maximum, bounded canonical bencode, at most 65,536
   files and 64 MiB per piece. Symlink records and conflicting paths are
   rejected. [Padding](https://www.bittorrent.org/beps/bep_0047.html) is

@@ -29,6 +29,7 @@ python3 -I -B tests/test_reference_magnet_v2.py
 python3 -I -B tests/interop.py build/typebt
 python3 -I -B tests/test_daemon.py build/typebtd build/typebt build/index.html
 python3 -I -B tests/test_priority.py build/typebtd build/typebt build/index.html
+python3 -I -B tests/test_interface.py build/typebtd build/typebt build/index.html
 python3 -I -B tests/test_swarm.py build/typebtd build/typebt build/index.html
 python3 -I -B tests/test_swarm_utp.py build/typebtd build/typebt build/index.html
 python3 -I -B tests/test_webseed.py build/typebtd build/typebt build/index.html

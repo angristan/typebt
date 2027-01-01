@@ -125,7 +125,7 @@ priv fn dispatch_web(mut e: Engine, event: std.sys.PollEvent, now: u64) needs { 
     }
 }
 
-priv fn service_web(mut e: Engine, now: u64, maximum: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn service_web(mut e: Engine, now: u64, maximum: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, swarmnet.Device } {
     web_admit(mut e, now)
     let wait = maximum
     if e.web.window <= now {
@@ -176,7 +176,7 @@ priv fn service_web(mut e: Engine, now: u64, maximum: u64) -> u64 needs { std.sy
         e.jobs[i].web.requests += 1
         let token = WEB_BASE | e.next_token
         e.next_token += 1
-        if (try start_range(mut e.ranges[pos], mut e.poll, e.jobs[i], span, token, now)).is_err() {
+        if (try start_range(mut e.ranges[pos], mut e.poll, e.policy, e.jobs[i], span, token, now)).is_err() {
             web_abort(mut e, pos, true, now)
         }
     }

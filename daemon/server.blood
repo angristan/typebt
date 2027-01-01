@@ -102,7 +102,7 @@ priv fn accept(mut s: Server, mut e: session.Engine, now: u64, local: bool)
 
 priv fn route(mut s: Server, mut lib: Library, mut e: session.Engine,
     request: Request, body: [u8]) -> Reply
-    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, swarmnet.Device } {
     let path = request.route
     if !request.post {
         if path == "/" && !s.web.is_empty() {
@@ -174,7 +174,7 @@ priv fn read_request(mut c: Client, s: Server) -> bool
 
 priv fn handle_request(c: Client, mut s: Server, mut lib: Library, mut e: session.Engine,
     request: Request) -> Option<Reply>
-    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, swarmnet.Device } {
     let body = c.rx.view_range(c.offset, c.rx.len())
     if control.import_route(request.route) && request.post && request.json {
         // A separate route lets clients fail closed against old daemons
@@ -203,7 +203,7 @@ priv fn queue_reply(mut c: Client, mut e: session.Engine, queued: u64, move repl
 }
 
 priv fn serve(mut c: Client, mut s: Server, mut lib: Library, mut e: session.Engine) -> bool
-    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, swarmnet.Device }
     fails { std.sys.IoError } {
     if c.resolving { return awaiting_reply(c.fd) }
     if c.header.is_empty() {
@@ -238,7 +238,7 @@ priv fn serve(mut c: Client, mut s: Server, mut lib: Library, mut e: session.Eng
 }
 
 priv fn process(mut s: Server, mut lib: Library, mut e: session.Engine)
-    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, swarmnet.Device }
     fails { std.sys.IoError } {
     let now = std.sys.Clock.now()
     for k in 0..e.notifications.len() {

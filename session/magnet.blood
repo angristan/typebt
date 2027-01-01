@@ -283,6 +283,7 @@ priv fn magnet_received(mut p: MagnetProtocol, data: [u8], now: u64)
 /// cancellation or timeout, before closing the engine that owns its poller.
 pub linear struct MagnetFetch {
     priv address: std.sys.SocketAddr
+    priv policy: swarmnet.Policy
     priv token: std.sys.Token
     priv fd: Option<std.os.Fd> = .None
     priv pending: bool = false
@@ -298,7 +299,7 @@ priv fn close_magnet(move current: Option<std.os.Fd>, mut poll: std.sys.Poller, 
 }
 
 priv fn MagnetFetch.connect(mut f: MagnetFetch, mut poll: std.sys.Poller)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, swarmnet.Device } fails { std.sys.IoError } {
     f.protocol.deadline = std.sys.Clock.now() + MAGNET_IO
     f.protocol.id = random_id()?
     f.protocol.read = .Handshake
@@ -308,7 +309,7 @@ priv fn MagnetFetch.connect(mut f: MagnetFetch, mut poll: std.sys.Poller)
         let reserved = f.protocol.tx.slice_mut(25, 26)
         reserved[0] = 16
     }
-    let start = std.sys.Net.connect_start(f.address)?
+    let start = f.policy.connect(f.address)?
     let (fd, pending) = match move start {
         .Connected { fd } => (move fd, false)
         .InProgress { fd } => (move fd, true)
@@ -320,15 +321,16 @@ priv fn MagnetFetch.connect(mut f: MagnetFetch, mut poll: std.sys.Poller)
     f.pending = pending
 }
 
-priv fn start_magnet(mut poll: std.sys.Poller, token: std.sys.Token, move link: torrent.Magnet, address: std.sys.SocketAddr)
-    -> MagnetFetch needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+priv fn start_magnet(mut poll: std.sys.Poller, token: std.sys.Token, move link: torrent.Magnet,
+    address: std.sys.SocketAddr, policy: swarmnet.Policy)
+    -> MagnetFetch needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, swarmnet.Device } fails { std.sys.IoError } {
     if !allowed_peer(address) { fail std.sys.io(.Denied, "loopback magnet peer required") }
     let now = std.sys.Clock.now()
     let protocol = MagnetProtocol {
         swarm: link.info_hash, window: MagnetWindow { v2: link.uses_v2_key() }, phase: .Negotiating(move link),
         budget: MagnetBudget { until: now + MAGNET_TOTAL, bytes: 2 * torrent.META_LIMIT }, deadline: now + MAGNET_IO
     }
-    let f = MagnetFetch { token, address, protocol: move protocol }
+    let f = MagnetFetch { token, address, policy, protocol: move protocol }
     errdefer {
         let dropped: u64 = 0
         f.dispose(mut poll, mut dropped)
@@ -338,9 +340,9 @@ priv fn start_magnet(mut poll: std.sys.Poller, token: std.sys.Token, move link: 
 }
 
 pub fn MagnetFetch.open(mut e: Engine, key: u64, move link: torrent.Magnet, address: std.sys.SocketAddr)
-    -> MagnetFetch needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    -> MagnetFetch needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, swarmnet.Device } fails { std.sys.IoError } {
     if key >= CONTROL { fail std.sys.io(.Invalid, "control token") }
-    start_magnet(mut e.poll, std.sys.Token { raw: CONTROL | key }, move link, address)?
+    start_magnet(mut e.poll, std.sys.Token { raw: CONTROL | key }, move link, address, e.policy)?
 }
 
 pub fn MagnetFetch.expired(f: MagnetFetch, now: u64) -> bool { now >= magnet_until(f.protocol) }
@@ -393,7 +395,7 @@ priv fn MagnetProtocol.io(mut p: MagnetProtocol, fd: std.os.Fd, mut poll: std.sy
 }
 
 priv fn MagnetFetch.drive(mut f: MagnetFetch, mut poll: std.sys.Poller, mut dropped: u64)
-    -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, torrent.Error } {
+    -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, swarmnet.Device } fails { std.sys.IoError, torrent.Error } {
     let _ = magnet_remaining(magnet_until(f.protocol))?
     let .Some(fd) = f.fd else { fail magnet_error("closed magnet peer") }
     if f.pending {
@@ -419,7 +421,7 @@ priv fn MagnetFetch.drive(mut f: MagnetFetch, mut poll: std.sys.Poller, mut drop
 
 /// Call only on a readiness notification for this fetch's control key.
 pub fn MagnetFetch.advance(mut f: MagnetFetch, mut e: Engine)
-    -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, torrent.Error } {
+    -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, swarmnet.Device } fails { std.sys.IoError, torrent.Error } {
     // Another control request can add a private torrent between connect and
     // the first writable event. Recheck before every handshake write, including
     // a partial send or a second connection for an authenticated hybrid.
@@ -434,13 +436,13 @@ pub fn MagnetFetch.advance(mut f: MagnetFetch, mut e: Engine)
 /// One numeric endpoint, one overall deadline and one traffic budget. A BTIH
 /// alone may authenticate hybrid metadata. In that case the same endpoint
 /// must supply its hashes in the v2 swarm. Tracker hints never grant access.
-pub fn fetch_magnet(move link: torrent.Magnet, address: std.sys.SocketAddr) -> Vec<u8>
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random }
+pub fn fetch_magnet(move link: torrent.Magnet, address: std.sys.SocketAddr, policy: swarmnet.Policy) -> Vec<u8>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device }
     fails { std.sys.IoError, torrent.Error } {
     let poll = std.sys.Poll.open()?
     defer { let _ = try std.sys.Poll.close(mut poll) }
     let dropped: u64 = 0
-    let f = start_magnet(mut poll, std.sys.Token { raw: 1 }, move link, address)?
+    let f = start_magnet(mut poll, std.sys.Token { raw: 1 }, move link, address, policy)?
     defer f.dispose(mut poll, mut dropped)
     loop {
         magnet_wait(mut poll, magnet_until(f.protocol))?

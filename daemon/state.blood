@@ -23,6 +23,8 @@ priv struct Entry {
 @derive(std.Json)
 priv struct Manifest {
     version: u64
+    @std.Json(omit_empty)
+    interface: str = ""
     transfers: Vec<Entry>
 }
 
@@ -146,7 +148,14 @@ priv fn read_manifest(state: str) -> Manifest needs { std.sys.Fs } fails { std.s
     let manifest = std.json.decode_bytes<Manifest>(data) catch {
         _ => fail std.sys.io(.Invalid, "damaged session manifest")
     }
-    if manifest.version != 1 || manifest.transfers.len() > LIBRARY_LIMIT {
+    // Older builds must refuse a pinned session instead of silently
+    // ignoring its policy. A missing name in a v2 manifest is corruption.
+    let supported = match manifest.version {
+        1 => manifest.interface.is_empty()
+        2 => manifest.interface == "lo"
+        _ => false
+    }
+    if !supported || manifest.transfers.len() > LIBRARY_LIMIT {
         fail std.sys.io(.Invalid, "unsupported session manifest")
     }
     manifest
@@ -172,7 +181,6 @@ priv fn source_ok(lib: Library, root: str, meta: torrent.Meta) -> bool {
 
 priv fn restore(mut lib: Library, mut e: session.Engine)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
-    lib.manifest = read_manifest(lib.state)?
     for i in 0..lib.manifest.transfers.len() {
         let entry = lib.manifest.transfers[i]
         let invalid = "invalid saved transfer $i"

@@ -50,6 +50,10 @@ For outgoing seeding, start a listening downloader and specify its address with 
 
 `typebt magnet - --connect IP:PORT` reads a magnet URI from standard input and writes binary metainfo to standard output. Redirect it to a fresh file and check the exit code before importing it. Tracker hints never become part of this output.
 
+### Require the Linux loopback device
+
+Add `--interface lo` to `typebt seed`, `typebt download`, `typebt magnet` or `typebtd` to bind swarm traffic to the loopback device as well as a numeric loopback address. TypeBT checks the kernel's binding before it connects, listens or sends. If the device or socket option is unavailable the operation fails. The daemon [remembers this requirement](docs/control.md#required-interface) for the entire state directory, including after a crash. Older builds cannot open a pinned session. The standalone CLI applies the option to one invocation.
+
 ## Control a library
 
 Reuse `lab/data` from [the example](#try-a-transfer). If starting here, first run `umask 077; mkdir lab && python3 -I -B tests/fixtures/check-vector.py --write lab/data` in a fresh checkout. The state directory must be private to the current account (0700). Keep it separate from the allowed data root, which already contains the metainfo and payload. Use absolute, physical paths without symlinks, including every ancestor.

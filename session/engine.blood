@@ -2,6 +2,7 @@ namespace session
 
 pub linear struct Engine {
     pub bind: std.sys.SocketAddr
+    priv policy: swarmnet.Policy
     pub jobs: Vec<Job>
     priv by_id: std.SecureMap<str, u64>
     priv work: Work = Work {}
@@ -33,30 +34,34 @@ pub linear struct Engine {
 }
 
 pub fn Engine.open(bind: std.sys.SocketAddr) -> Engine
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } fails { std.sys.IoError } {
     Engine.listen(bind, .Tcp)?
 }
 
 @derive(Copy, Eq)
 pub enum PeerProtocol { Tcp, Utp }
 
+pub fn Engine.interface_bound(e: Engine) -> bool { e.policy.pinned() }
+
 /// The selected protocol is used for outgoing peers. A µTP listener shares
 /// its advertised port with TCP, including when the caller requests port 0.
-pub fn Engine.listen(bind: std.sys.SocketAddr, protocol: PeerProtocol) -> Engine
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+pub fn Engine.listen(bind: std.sys.SocketAddr, protocol: PeerProtocol,
+    policy: swarmnet.Policy = swarmnet.Policy.local()) -> Engine
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } fails { std.sys.IoError } {
     if !local(bind) { fail std.sys.io(.Denied, "peer listener requires loopback") }
     let by_id = std.SecureMap.new<str, u64>()?
     let dht = discovery()?
-    let listener = std.sys.Net.listen(bind, std.sys.ListenOptions {})?
+    let listener = policy.listen(bind)?
     errdefer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true)?
     let port = std.sys.Net.local_port(listener)?
     let poll = std.sys.Poll.open()?
     errdefer { let _ = try std.sys.Poll.close(mut poll) }
     std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 0 }, interests(false))?
-    let udp: Option<std.os.Fd> = if protocol == .Utp { .Some(open_udp(mut poll, bind.with_port(port))?) } else { .None }
+    let udp: Option<std.os.Fd> = if protocol == .Utp { .Some(open_udp(mut poll, bind.with_port(port), policy)?) } else { .None }
     Engine {
-        bind: bind.with_port(port), protocol, discovery: move dht, udp: move udp, jobs: [], by_id: move by_id, listener: move listener, poll: move poll,
+        bind: bind.with_port(port), protocol, policy, discovery: move dht, udp: move udp,
+        jobs: [], by_id: move by_id, listener: move listener, poll: move poll,
         peers: Vec.new_linear<Peer>(), exchanges: Vec.new_linear<Exchange>(), ranges: Vec.new_linear<WebPipe>()
     }
 }
@@ -186,13 +191,21 @@ priv fn disconnect(mut e: Engine, i: u64) needs { std.sys.Net, std.sys.Poll } {
     close_peer(move peer)
 }
 
-priv fn accept(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc }
+priv fn accept(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc, swarmnet.Device }
     fails { std.sys.IoError } {
     for _ in 0..8 {
         let fd = std.sys.Net.accept_nonblocking(e.listener) catch {
             std.sys.IoError { kind: .WouldBlock, .. } => return
             std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ECONNABORTED => continue
             err => fail err
+        }
+        // Confirm that the kernel inherited the listener's binding before
+        // registering this stream or accepting a protocol handshake.
+        e.policy.confirm(fd) catch {
+            err => {
+                std.sys.Net.close_quiet(move fd)
+                fail err
+            }
         }
         let addr = remote_addr(fd) catch {
             std.os.Errno { .. } => {
@@ -205,7 +218,7 @@ priv fn accept(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll, std.o
 }
 
 priv fn dial(mut e: Engine, target: Dial, addr: std.sys.SocketAddr, now: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } fails { std.sys.IoError } {
     if !allowed_peer(addr) || addr == e.bind { fail std.sys.io(.Denied, "peer address") }
     if e.peers.len() >= PEER_LIMIT { return }
     for peer in e.peers {
@@ -215,7 +228,7 @@ priv fn dial(mut e: Engine, target: Dial, addr: std.sys.SocketAddr, now: u64)
         dial_utp(mut e, target, addr, now)?
         return
     }
-    let start = std.sys.Net.connect_start(addr)?
+    let start = e.policy.connect(addr)?
     match move start {
         .Connected { fd } => attach(mut e, move fd, addr, .Some(target), .Handshake, now)?
         .InProgress { fd } => attach(mut e, move fd, addr, .Some(target), .Connecting, now)?
@@ -236,7 +249,7 @@ priv fn update_interest(mut poll: std.sys.Poller, mut peer: Peer) needs { std.sy
     peer.read_paused = paused
 }
 
-priv fn maintain(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn maintain(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } {
     e.next_sample = now + SECOND
     let i = e.peers.len()
     while i > 0 {
@@ -297,7 +310,7 @@ priv fn maintain(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll, std
 }
 
 priv fn dispatch(mut e: Engine, event: std.sys.PollEvent, now: u64)
-    needs { std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock, swarmnet.Device } fails { std.sys.IoError } {
     if event.token.raw >= CONTROL {
         e.notifications.push(event.token.raw - CONTROL)
         return
@@ -336,9 +349,13 @@ priv fn dispatch(mut e: Engine, event: std.sys.PollEvent, now: u64)
 }
 
 pub fn Engine.tick(mut e: Engine, timeout_ns: u64)
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Fs, std.sys.Random, swarmnet.Device } fails { std.sys.IoError } {
     let now = std.sys.Clock.now()
     e.event_time = now
+    if now >= e.next_sample && e.policy.pinned() {
+        e.policy.confirm(e.listener)?
+        if e.udp is .Some(fd) { e.policy.confirm(fd)? }
+    }
     schedule_trackers(mut e, now)
     if now >= e.next_sample {
         if e.shutting_down { e.next_sample = now + SECOND } else { maintain(mut e, now) }

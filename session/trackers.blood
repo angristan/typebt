@@ -62,12 +62,12 @@ priv fn tracker_ready(j: Job, now: u64) -> bool {
 }
 
 priv fn launch(mut e: Engine, index: u64, slot: u64, event: torrent.Event, now: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } fails { std.sys.IoError } {
     let tracker = tracker_at(e.jobs[index].meta, slot)?
     let request = counters(e.jobs[index], e.bind.port(), event)
     let token = TRACKER_BASE | e.next_token
     e.next_token += 1
-    let x = open_exchange(tracker, move request, e.jobs[index].generation, slot, token, now)?
+    let x = open_exchange(e.policy, tracker, move request, e.jobs[index].generation, slot, token, now)?
     errdefer close_exchange(move x)
     let interest = if tracker.protocol == .Http { std.sys.Interest.of(.Writable) } else { interests(false) }
     std.sys.Poll.register_fd(mut e.poll, x.fd.borrow(), std.sys.Token { raw: token }, interest)?
@@ -113,7 +113,7 @@ priv fn tracker_failed(mut e: Engine, i: u64, slot: u64, event: torrent.Event, n
 }
 
 priv fn tracker_result(mut e: Engine, pos: u64, move result: Option<torrent.TrackerReply>, now: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } {
     let x = e.exchanges.swap_remove(pos) catch { std.NotFound {} => return }
     e.unwatch(x.fd)
     defer close_exchange(move x)
@@ -148,7 +148,7 @@ priv fn tracker_result(mut e: Engine, pos: u64, move result: Option<torrent.Trac
 }
 
 priv fn dispatch_tracker(mut e: Engine, event: std.sys.PollEvent, now: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } {
     for i in 0..e.exchanges.len() {
         if e.exchanges[i].token != event.token.raw { continue }
         let reply = advance_exchange(mut e.exchanges[i], mut e.poll, event) catch {
@@ -180,7 +180,7 @@ priv fn cancel_tracker(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.P
 }
 
 pub fn Engine.stop_tracking(mut e: Engine, i: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, swarmnet.Device } {
     if i >= e.jobs.len() || !e.jobs[i].tracking { return }
     tracker_cancel(mut e.trackers, i)
     cancel_tracker(mut e, i)
@@ -227,7 +227,7 @@ pub fn Engine.wake_sources(mut e: Engine, i: u64) {
     if e.jobs[i].web.phase != .Off { e.web.due = 0 }
 }
 
-priv fn schedule_trackers(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+priv fn schedule_trackers(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } {
     let end = e.exchanges.len()
     while end > 0 {
         end -= 1
@@ -265,7 +265,7 @@ priv fn schedule_trackers(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.
 /// Limit shutdown work across the whole session, including unresponsive
 /// trackers. Do not start new peer connections or accept new work while draining.
 pub fn Engine.drain(mut e: Engine, timeout_ns: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs, swarmnet.Device }
     fails { std.sys.IoError } {
     e.shutting_down = true
     while !e.ranges.is_empty() { web_abort(mut e, 0, false, 0) }
@@ -294,7 +294,7 @@ pub fn Engine.drain(mut e: Engine, timeout_ns: u64)
 }
 
 pub fn Engine.wait_completion(mut e: Engine)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs, swarmnet.Device }
     fails { std.sys.IoError } {
     let deadline = std.sys.Clock.now() + TRACKER_TIMEOUT
     while std.sys.Clock.now() < deadline {

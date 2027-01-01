@@ -189,9 +189,7 @@ pub fn Job.step_verify(mut j: Job) needs { std.sys.Fs, std.os.Libc, storage.Publ
     j.state = .Seeding
 }
 
-pub fn local(addr: std.sys.SocketAddr) -> bool {
-    addr == std.sys.SocketAddr.localhost(addr.port()) || addr == std.sys.SocketAddr.localhost_v6(addr.port())
-}
+pub fn local(addr: std.sys.SocketAddr) -> bool { swarmnet.local(addr) }
 
 pub fn allowed_peer(addr: std.sys.SocketAddr) -> bool { addr.port() != 0 && local(addr) }
 
