@@ -79,6 +79,34 @@ test "endgame cancellation respects partial request boundaries and accepts one l
     }
 }
 
+test "endgame cancellation retires one late block across a full rolling history" {
+    provide { std.sys.Clock.Fixed } {
+        let j = race_fixture()?
+        let pool = Pool {}
+        let a = ChannelState { token: 1, rates: Rates { sampled: 1 } }
+        let b = ChannelState { token: 2, rates: Rates { sampled: 1 } }
+        let block = race_peers(mut pool, mut a, mut b, j)
+        b.fetch.tx.clear()
+        for i in 1..=79 {
+            let old = wire.Block { index: i.to_u32(), begin: 0, length: 1 }
+            retire(mut b.fetch, old)
+            retire(mut b.fetch, old)
+        }
+        assert b.fetch.retired.len() == 32
+        let first = wire.Block { index: 48, begin: 0, length: 1 }
+        assert b.fetch.retired.front() == .Some(first)
+        retire(mut b.fetch, first)
+        assert b.fetch.retired.front() == .Some(first)
+        receive_piece(mut a, mut j, mut pool, block, b"efg", SECOND)?
+        assert cancel_race(mut b)
+        assert b.fetch.retired.len() == 32 && !b.fetch.retired.contains(first)
+        assert b.fetch.retired.contains(block) && std.bytes.eq(b.tx, wire.encode(.Cancel(block)))
+        receive_piece(mut b, mut j, mut pool, block, b"efg", SECOND)?
+        assert (try receive_piece(mut b, mut j, mut pool, block, b"efg", SECOND)).is_err()
+        assert b.fetch.retired.len() == 31 && j.rates.downloaded == 3 && pool.writes.len() == 1
+    }
+}
+
 test "endgame survival and abort release a reservation exactly once" {
     provide { std.sys.Clock.Fixed } {
         for scenario in 0..4 {

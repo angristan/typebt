@@ -122,11 +122,22 @@ priv fn header(size: u32, id: u8) -> std.bytes.Bytes {
 
 priv fn block_header(id: u8, block: Block) -> std.bytes.Bytes {
     if !valid_shape(block) { return std.bytes.Bytes.new() }
-    let out = header(if id == 7 { 9 + block.length } else { 13 }, id)
+    let out = header(13, id)
     out.push_u32_be(block.index)
     out.push_u32_be(block.begin)
-    if id != 7 { out.push_u32_be(block.length) }
+    out.push_u32_be(block.length)
     out
+}
+
+/// Fixed prefix for a scatter-gather write with borrowed payload bytes.
+pub fn piece_header(block: Block) -> Option<[u8; 13]> {
+    if !valid_shape(block) { return .None }
+    let out: [u8; 13] = [0; 13]
+    std.bytes.store_u32_be_slice(mut out, 0, 9 + block.length)
+    out[4] = 7
+    std.bytes.store_u32_be_slice(mut out, 5, block.index)
+    std.bytes.store_u32_be_slice(mut out, 9, block.begin)
+    .Some(out)
 }
 
 /// Append block.length payload bytes after a Piece header. Use bitfield(bits)
@@ -148,7 +159,11 @@ pub fn encode(message: Message) -> std.bytes.Bytes {
             out
         }
         .Request { block } => block_header(6, block)
-        .Piece { block } => block_header(7, block)
+        .Piece { block } => {
+            let out = std.bytes.Bytes.new()
+            if piece_header(block) is .Some(prefix) { out.push_bytes(prefix) }
+            out
+        }
         .Cancel { block } => block_header(8, block)
         .Reject { block } => block_header(16, block)
         .Bitfield => std.bytes.Bytes.new()

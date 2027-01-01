@@ -80,6 +80,22 @@ test "piece prefix counts payload, encoded header leaves it to caller" {
     assert (try decode(h.view_of()[4..16], 2)).is_err()
 }
 
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn fixed_header(block: Block) -> Option<[u8; 13]> { piece_header(block) }
+
+test "piece prefix needs no allocations and rejects out-of-range block shapes" {
+    let block = Block { index: 0x01234567, begin: 0xffffc000, length: MAX_BLOCK }
+    let .Some(header) = fixed_header(block) else { assert false; return }
+    assert std.bytes.eq(header, b"\x00\x00\x40\x09\x07\x01\x23\x45\x67\xff\xff\xc0\x00")
+    block.begin += 1
+    assert fixed_header(block).is_none() && encode(.Piece(block)).is_empty()
+    block.begin = 0
+    block.length += 1
+    assert fixed_header(block).is_none()
+    block.length = 0
+    assert fixed_header(block).is_none()
+}
+
 test "every fixed message rejects all shorter nonempty bodies and extra bytes" {
     let ids: [u64; 8] = [0, 1, 2, 3, 4, 6, 8, 16]
     for id in ids {
@@ -208,4 +224,26 @@ test "queue stays bounded and FIFO after middle and tail cancellations" {
         if i != 15 && i != 31 { assert q.pop() == .Some(request(i.to_u32())) }
     }
     assert q.pop().is_none()
+}
+
+test "a full queue distinguishes duplicates and cancels across the end of the ring" {
+    let q = Queue.new()
+    for i in 0..32 { assert q.push(request(i.to_u32())) }
+    for i in 0..81 {
+        assert q.front() == .Some(request(i.to_u32()))
+        assert q.offer(request((i + 31).to_u32())) == .Duplicate
+        let next = request((i + 32).to_u32())
+        assert q.offer(next) == .Full
+        assert q.pop() == .Some(request(i.to_u32()))
+        assert q.offer(next) == .Accepted
+    }
+    assert q.cancel(request(95)) && !q.cancel(request(95))
+    assert q.cancel(request(81)) && q.cancel(request(112))
+    assert q.payload_bytes() == 290 && q.len() == 29
+    let tail = Block { index: 113, begin: 0, length: 1 }
+    assert q.push(tail) && q.payload_bytes() == 291
+    for i in 82..112 {
+        if i != 95 { assert q.pop() == .Some(request(i.to_u32())) }
+    }
+    assert q.pop() == .Some(tail) && q.is_empty() && q.payload_bytes() == 0
 }

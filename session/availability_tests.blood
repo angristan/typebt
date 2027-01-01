@@ -1,5 +1,16 @@
 namespace session
 
+priv layer ShortPiece(limit: u64): std.sys.Net needs { std.sys.Net } {
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        if limit == 0 { fail std.sys.io(.WouldBlock, "busy") }
+        assert limit <= a.len() + b.len()
+        std.sys.Net.send(fd, a[0..std.num.min(limit, a.len())])?
+        if limit > a.len() { std.sys.Net.send(fd, b[0..limit - a.len()])? }
+        limit
+    }
+    ..
+}
+
 // Inject a cut at every byte of a partially sent request or payload. The
 // peer must see the remainder, HAVE and unchoke in that order. Only payload
 // bytes count, even when a write covers the end of one frame and the next.
@@ -22,11 +33,12 @@ priv fn have_after_prefix(payload: bool, sent: u64)
     let block = wire.Block { index: 0, begin: 0, length: 7 }
     let frame = wire.encode(if payload { .Piece(block) } else { .Request(block) })
     if payload {
-        p.data.payload_start = frame.len()
         frame.push_str("payload")
-        p.data.payload_end = frame.len()
-        p.data.tx.push_bytes(frame)
-        p.data.sent = sent
+        provide { ShortPiece(sent) } {
+            assert send_block(mut p.stream, mut p.data, mut j, block, b"payload")? == sent
+        }
+        let remaining = std.num.min(7, frame.len() - sent)
+        assert j.rates.uploaded == 7 - remaining && buffered_payload(p.data) == remaining
     } else {
         p.data.fetch.tx.push_bytes(frame)
         p.data.fetch.sent = sent
@@ -34,7 +46,7 @@ priv fn have_after_prefix(payload: bool, sent: u64)
     let have = wire.encode(.Have { index: 0 })
     assert queue_have(mut p.data, 0, have)
     let expected = std.bytes.Bytes.new()
-    expected.push_bytes(frame.view_range(sent, frame.len()))
+    expected.push_bytes(frame.view_range(if payload { 0 } else { sent }, frame.len()))
     expected.push_bytes(have)
     expected.push_bytes(wire.encode(.Unchoke))
     assert flush_frames(mut p, mut j, 2)?
@@ -44,15 +56,91 @@ priv fn have_after_prefix(payload: bool, sent: u64)
         assert std.sys.Net.recv_upto(b, mut got, 128)? > 0
     }
     assert std.bytes.eq(got, expected)
-    let unsent = if payload { std.num.min(7, frame.len() - sent) } else { 0 }
-    assert j.rates.uploaded == unsent && p.data.rates.uploaded == unsent
+    let total: u64 = if payload { 7 } else { 0 }
+    assert j.rates.uploaded == total && p.data.rates.uploaded == total
+    assert buffered_payload(p.data) == 0
 }
 
 test "queued availability never splits an outgoing request or counts as upload payload" {
     provide { std.sim.SimClockStore(), std.sim.SimTapeStore(), std.sim.SimNetStore() } {
         provide { std.sim.NetEnv } {
             for cut in 1..REQUEST_FRAME { have_after_prefix(false, cut)? }
-            for cut in 0..20 { have_after_prefix(true, cut)? }
+            for cut in 0..=20 { have_after_prefix(true, cut)? }
+        }
+    }
+}
+
+test "a full upload queue consumes duplicate requests before any writes" {
+    provide { std.sys.Clock.Fixed } {
+        let job = Job {
+            id: "local", generation: 1, cost: 0, root: "/", mode: .Seed, state: .Seeding,
+            meta: torrent.inspect("d4:infod6:lengthi64e4:name1:x12:piece lengthi64e6:pieces20:xxxxxxxxxxxxxxxxxxxxee")?,
+            peer_id: [0; 20], rates: Rates { sampled: 1 }
+        }
+        let pool = Pool {}
+        let c = ChannelState {
+            rates: Rates { sampled: 1 }, fast: true, interested: true, unchoked: true, seen_message: true
+        }
+        for i in 0..32 {
+            let request = wire.encode(.Request(wire.Block { index: 0, begin: i.to_u32(), length: 1 }))
+            assert accept_message(mut c, mut job, request.view_of()[4..], mut pool, 2)?
+        }
+        let queued = wire.Block { index: 0, begin: 7, length: 1 }
+        let duplicate = wire.encode(.Request(queued))
+        let fresh = wire.encode(.Request(wire.Block { index: 0, begin: 32, length: 1 }))
+        assert !accept_message(mut c, mut job, fresh.view_of()[4..], mut pool, 2)?
+        assert c.tx.is_empty()
+        assert accept_message(mut c, mut job, duplicate.view_of()[4..], mut pool, 2)?
+        assert job.requests == 32 && c.blocks.len() == 32 && c.blocks.contains(queued)
+        assert std.bytes.eq(c.tx, wire.encode(.Reject(queued)))
+        let cancel = wire.encode(.Cancel(queued))
+        assert accept_message(mut c, mut job, cancel.view_of()[4..], mut pool, 2)?
+        assert job.canceled == 1 && c.blocks.len() == 31 && !c.blocks.contains(queued)
+        assert accept_message(mut c, mut job, fresh.view_of()[4..], mut pool, 2)?
+        assert job.requests == 33 && c.blocks.len() == 32
+    }
+}
+
+test "µTP queues a partial PIECE before HAVE and credits just the accepted payload" {
+    provide { std.sys.Host } {
+        for cut in 0..=20 {
+            let p = udp_peer()?
+            defer close_peer(move p)
+            p.data.interested = true
+            let j = Job {
+                id: "local", generation: 1, cost: 0, root: "/", mode: .Download, state: .Downloading,
+                meta: torrent.inspect("d4:infod6:lengthi7e4:name1:x12:piece lengthi7e6:pieces20:xxxxxxxxxxxxxxxxxxxxee")?,
+                peer_id: [0; 20], rates: Rates { sampled: 1 }, bitfield: [128]
+            }
+            let padding = wire.UTP_BUFFER - cut
+            queue_udp(mut p, padding)
+            let block = wire.Block { index: 0, begin: 0, length: 7 }
+            let have = wire.encode(.Have { index: 0 })
+            assert send_block(mut p.stream, mut p.data, mut j, block, b"payload")? == cut
+            assert queue_have(mut p.data, 0, have)
+            assert !flush_frames(mut p, mut j, 2)?
+            let remaining = std.num.min(7, 20 - cut)
+            assert j.rates.uploaded == 7 - remaining && buffered_payload(p.data) == remaining
+            let expected = wire.encode(.Piece(block))
+            expected.push_str("payload")
+            expected.push_bytes(have)
+            expected.push_bytes(wire.encode(.Unchoke))
+            let got = std.bytes.Bytes.new()
+            for step in 0..64 {
+                let us = 10 + 2 * step
+                let next = with_utp(mut p.stream) { mut transport => transport.poll(us) }
+                let .Some(.Some(packet)) = move next else { break }
+                assert packet.kind == .Data
+                got.push_bytes(packet.payload)
+                udp_input(mut p, wire.UtpPacket {
+                    kind: .State, id: 9, timestamp: us.to_u32(), difference: 0,
+                    window: 65536, seq: 3, ack: packet.seq, sack: 0, payload: []
+                }, us + 1)
+                assert flush_frames(mut p, mut j, us + 1)?
+            }
+            assert got.len() == padding + expected.len() && std.bytes.eq(got.view_of()[padding..], expected)
+            assert p.data.rates.uploaded == 7 && j.rates.uploaded == 7 && buffered_payload(p.data) == 0
+            assert !wants_write(p)
         }
     }
 }

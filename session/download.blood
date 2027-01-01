@@ -88,8 +88,7 @@ pub fn Job.publish(mut job: Job)
 }
 
 priv fn retire(mut f: Fetch, block: wire.Block) {
-    if f.retired.contains(block) { return }
-    if !f.retired.push(block) {
+    if f.retired.offer(block) == .Full {
         let _ = f.retired.pop()
         let _ = f.retired.push(block)
     }

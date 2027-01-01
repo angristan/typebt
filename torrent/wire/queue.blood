@@ -3,6 +3,7 @@ namespace wire
 /// FIFO for already validated requests. Cancellation preserves survivor order.
 pub struct Queue {
     priv slots: [Block; 32]
+    priv head: u64 = 0
     priv count: u64
 }
 
@@ -12,11 +13,13 @@ pub fn Queue.new() -> Queue {
 
 pub fn Queue.len(q: Queue) -> u64 { q.count }
 
+priv fn Queue.slot(q: Queue, offset: u64) -> u64 { (q.head + offset) % q.slots.len() }
+
 /// Payload only. Summing the bounded queue on observation keeps enqueue,
 /// cancellation and endgame handoff free of extra accounting.
 pub fn Queue.payload_bytes(q: Queue) -> u64 {
     let total: u64 = 0
-    for i in 0..q.count { total += q.slots[i].length.to_u64() }
+    for i in 0..q.count { total += q.slots[q.slot(i)].length.to_u64() }
     total
 }
 
@@ -24,37 +27,50 @@ pub fn Queue.is_empty(q: Queue) -> bool { q.count == 0 }
 
 pub fn Queue.contains(q: Queue, block: Block) -> bool {
     for i in 0..q.count {
-        if q.slots[i] == block { return true }
+        if q.slots[q.slot(i)] == block { return true }
     }
     false
 }
 
-/// Returns false for a duplicate or a full queue.
-pub fn Queue.push(mut q: Queue, block: Block) -> bool {
-    if q.count == q.slots.len() || q.contains(block) { return false }
-    q.slots[q.count] = block
+@derive(Copy, Eq)
+pub enum Admission { Accepted, Duplicate, Full }
+
+/// A duplicate is consumed even at capacity. Only a new request has
+/// to stay in the input buffer until the peer frees a slot.
+pub fn Queue.offer(mut q: Queue, block: Block) -> Admission {
+    if q.contains(block) { return .Duplicate }
+    if q.count == q.slots.len() { return .Full }
+    let tail = q.slot(q.count)
+    q.slots[tail] = block
     q.count += 1
-    true
+    .Accepted
 }
+
+pub fn Queue.push(mut q: Queue, block: Block) -> bool { q.offer(block) == .Accepted }
 
 pub fn Queue.cancel(mut q: Queue, block: Block) -> bool {
     for i in 0..q.count {
-        if q.slots[i] == block {
-            for j in (i + 1)..q.count { q.slots[j - 1] = q.slots[j] }
-            q.count -= 1
-            return true
+        if q.slots[q.slot(i)] != block { continue }
+        if i == 0 { return q.pop().is_some() }
+        for j in (i + 1)..q.count {
+            let dst = q.slot(j - 1)
+            let src = q.slot(j)
+            q.slots[dst] = q.slots[src]
         }
+        q.count -= 1
+        return true
     }
     false
 }
 
 pub fn Queue.front(q: Queue) -> Option<Block> {
-    if q.count == 0 { .None } else { .Some(q.slots[0]) }
+    if q.count == 0 { .None } else { .Some(q.slots[q.head]) }
 }
 
 pub fn Queue.pop(mut q: Queue) -> Option<Block> {
     if q.count == 0 { return .None }
-    let first = q.slots[0]
-    q.cancel(first)
+    let first = q.slots[q.head]
+    q.head = q.slot(1)
+    q.count -= 1
     .Some(first)
 }

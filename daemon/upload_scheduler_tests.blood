@@ -1,0 +1,106 @@
+namespace typebtd
+
+// Let the real TCP handshake and control frames through. Hold the first
+// PIECE both on its original vectored write and on later buffered writes.
+priv layer StallPiece: std.sys.Net needs { std.sys.Net } {
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io(.WouldBlock, "piece")
+    }
+
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        if tx.len() == 14 && tx.byte(4) == 7 { fail std.sys.io(.WouldBlock, "buffered") }
+        std.sys.Net.send_from(fd, tx, from)?
+    }
+    ..
+}
+
+priv fn one_byte(mut out: std.bytes.Bytes, id: u8, piece: u32, at: u32) {
+    out.push_u32_be(if id == 7 { 10 } else { 13 })
+    out.push_byte(id)
+    out.push_u32_be(piece)
+    out.push_u32_be(at)
+    if id != 7 { out.push_u32_be(1) }
+}
+
+test "upload turns cap same-piece bursts after a blocked asynchronous miss and preserve request order" {
+    provide { std.sys.Host, std.os.Libc, storage.PublishPosix, swarmnet.Device.Live } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "typebt-upload")?
+        defer tmp.close_quiet()
+        // The large piece goes through the incremental reader. The short
+        // final piece takes the direct path in the middle of a send turn.
+        let width: u64 = 2 * 1024 * 1024
+        let image = Vec.filled<u8>(width + 1, 0)
+        for i in 0..96 { image[i] = i.to_u8() }
+        image[width] = 241
+        std.sys.Fs.write(tmp.join("x")?, image)?
+        let raw = std.bytes.Bytes.new()
+        raw.push_str("d4:infod6:lengthi${width + 1}e4:name1:x12:piece lengthi${width}e6:pieces40:")
+        raw.push_bytes(std.crypto.sha1(image.view_of()[0..width]))
+        raw.push_bytes(std.crypto.sha1(image.view_of()[width..]))
+        raw.push_str("ee")
+        let e = session.Engine.open(std.sys.SocketAddr.localhost(0))?
+        defer { let _ = try e.close() }
+        let job = session.Job.new(torrent.inspect(raw)?, tmp.path(), .Seed, .None)?
+        for _ in 0..64 { if job.state == .Checking { job.step_verify()? } }
+        assert job.state == .Seeding
+        e.add(move job)?
+        let peer = std.sys.Net.connect(e.bind, .None)?
+        defer std.sys.Net.close_quiet(move peer)
+        let input = std.bytes.Bytes.new()
+        input.push_str("\x13BitTorrent protocol")
+        input.push_u64_be(0)
+        input.push_bytes(e.jobs[0].meta.info_hash)
+        input.push_str("-PY0001-123456789012")
+        input.push_str("\x00\x00\x00\x01\x02")
+        let expected = std.bytes.Bytes.new()
+        expected.push_bytes(b"\x00\x00\x00\x02\x05\xc0\x00\x00\x00\x01\x01")
+        for i in 0..96 {
+            let tail = i == 42 || i == 75
+            let piece: u32 = if tail { 1 } else { 0 }
+            let at = if tail { 0 } else { i.to_u32() }
+            one_byte(mut input, 6, piece, at)
+            if i == 31 {
+                // A duplicate must not block a cancellation behind it.
+                one_byte(mut input, 6, 0, 26)
+                one_byte(mut input, 8, 0, 7)
+            }
+            if i == 7 { continue }
+            one_byte(mut expected, 7, piece, at)
+            expected.push_byte(if tail { 241 } else { i.to_u8() })
+        }
+        std.sys.Net.send(peer, input)?
+        std.sys.Net.set_nonblocking(peer, true)?
+        provide { StallPiece } {
+            for _ in 0..128 {
+                e.tick(1_000_000)?
+                if e.jobs[0].requests == 34 { break }
+            }
+        }
+        let observed = e.observations(std.sys.Clock.now(), true)
+        let blocked = observed.take(e.jobs[0])
+        assert blocked.pending == 33 && blocked.io.pending_bytes == 33 && blocked.io.buffered_bytes == 1
+        assert e.jobs[0].rates.uploaded == 0 && e.jobs[0].canceled == 1
+        assert e.jobs[0].cache_misses == 1 && e.jobs[0].cache_hits == 0
+        let got = std.bytes.Bytes.new()
+        for step in 0..512 {
+            let before = e.jobs[0].rates.uploaded
+            e.tick(1_000_000)?
+            // The first turn can also finish the already buffered reply.
+            let delta = e.jobs[0].rates.uploaded - before
+            if step == 0 { assert delta == 17 } else { assert delta <= 16 }
+            let n = std.sys.Net.recv_upto(peer, mut got, 4096) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => continue
+                err => fail err
+            }
+            assert n > 0
+            if got.len() >= 68 + expected.len() { break }
+        }
+        assert got.len() == 68 + expected.len() && std.bytes.eq(got.view_range(68, got.len()), expected)
+        assert e.jobs[0].requests == 96 && e.jobs[0].rates.uploaded == 95
+        assert e.jobs[0].cache_hits == 93 && e.jobs[0].cache_misses == 2
+        assert e.jobs[0].seed_read_bytes == width + 1
+        let final = e.observations(std.sys.Clock.now(), true)
+        let done = final.take(e.jobs[0])
+        assert done.pending == 0 && done.io.pending_bytes == 0 && done.io.buffered_bytes == 0
+    }
+}
