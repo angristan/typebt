@@ -489,8 +489,11 @@ between observations can be absent. [Measurement procedure](../bench/library.md)
 - `peer_list` includes the address, direction, source (`inbound`, `direct`,
   `tracker`, `pex` or `dht`), transport (`tcp` or `utp`), negotiated protocol
   (`v1` or `v2`), rates, totals, interest, slot and queue state. µTP adds
-  retransmissions, `utp_rtt_us` and `utp_window` in bytes. Ignore µTP
-  fields for TCP and treat a zero RTT as unavailable.
+  retransmissions, `utp_rtt_us`, the congestion window `utp_window`
+  and `utp_payload_limit`. The latter two are in bytes. The payload
+  limit applies to new DATA on that connection, excluding headers.
+  Retransmissions keep the original bytes even if the limit has since
+  fallen. Ignore µTP fields for TCP and treat a zero RTT as unavailable.
 - A peer can report `waiting_for_slot: true` when queued for an upload
   slot. `waiting_for_buffer: true` means a missing piece cannot fit in
   the download pool. `waiting_for_unchoke: true` means TypeBT is holding
@@ -685,12 +688,18 @@ generation on the daemon; the client may disconnect before delivery.
 | Have we sent our download requests? | `typebt_download_pending` includes `typebt_download_queued`. Subtract the latter to count requests fully accepted by the local transport. |
 | How much payload is waiting for transport capacity? | `typebt_upload_pending_bytes` includes `typebt_upload_buffered_bytes`. `typebt_utp_buffered_bytes` counts data already accepted by µTP, including framing. |
 | Did the kernel reject a µTP packet as too large? | `typebt_utp_size_errors_total` counts `EMSGSIZE` in the stream send loop. `typebt_utp_size_reductions_total` counts retries scheduled with smaller, previously unsent DATA. Neither measures silent drops or path MTU. |
+| Did TypeBT change connections after repeated loss? | `typebt_utp_path_fallbacks_total` counts streams retired after missed acknowledgements or `EMSGSIZE` on outstanding DATA. `typebt_utp_path_reconnects_total` counts fresh peer handshakes adopting a smaller payload limit. An inbound peer decides when to return. |
 | Are reads keeping up? | `typebt_storage_reads_pending`, `typebt_storage_unread_bytes`, `typebt_storage_oldest_read_seconds`, `typebt_seed_read_bytes_total`, `typebt_cache_hits_total`, `typebt_cache_misses_total` |
 | How much verification work did restarts save? | `typebt_reused_bytes_total`, `typebt_read_bytes_total` |
 | How much payload memory is in use? | `typebt_pool_bytes`, `typebt_pool_limit_bytes`, `typebt_download_reserved_bytes`, `typebt_download_slots` |
 | Is the download waiting for storage? | `typebt_download_pending`, `typebt_storage_writes_pending`, `typebt_storage_uncommitted_bytes`, `typebt_storage_oldest_write_seconds`, `typebt_corrupt_pieces_total` |
 | Are DHT peers waiting for a dial? | `typebt_dht_dial_batches` counts deferred lists; `typebt_dht_lookups` counts active lookups |
 | Are discovery attempts succeeding? | `typebt_tracker_success_total`, `typebt_tracker_failures_total`, `typebt_dht_replies_total`, `typebt_dht_timeouts_total`, `typebt_pex_dials_total` |
+
+Compare `utp_payload_limit` and the peer's retransmissions in the Peers
+tab. A lower limit can reflect [loss recovery](compatibility.md#transport-recovery)
+or a local size error. Congestion and peer failure can also cause missing
+acknowledgements. The counters alone cannot identify a change in VPN MTU.
 
 The two `oldest` gauges are zero for an empty queue. The histograms
 `typebt_storage_read_duration_seconds` and

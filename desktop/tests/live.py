@@ -468,6 +468,9 @@ def peer_review(client, lab, directory, port, binary):
         peers = rows[0]["peer_list"]
         check(all(p["protocol"] == "v1" for p in peers), "expected generated v1 peers")
         check(any(p["transport"] == "utp" and p["utp_window"] > 0 for p in peers), "missing µTP window")
+        for peer in peers:
+            expected = 1200 if peer["transport"] == "utp" else None
+            check(peer.get("utp_payload_limit") == expected, "wrong µTP payload ceiling")
         lab.wait(lambda rows: any(p["transport"] == "tcp" and p["up_rate"] > 0
                                   for p in rows[0]["peer_list"]))
         render(client, lab, directory, "peers")

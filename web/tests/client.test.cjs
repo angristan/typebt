@@ -114,6 +114,7 @@ test('TypeBT local lab',async t=>{
       assert.ok(await $('#add').isDisabled());
     }
     for(const fields of [{download_limited:'yes'},{peer_list:[{...row.peer_list[0],upload_limited:1}]},
+      ...[0,-1,'150'].map(n=>({peer_list:[{...row.peer_list[0],transport:'utp',utp_payload_limit:n}]})),
       ...['waiting_for_buffer','waiting_for_slot','waiting_for_unchoke'].map(k=>({peer_list:[{...row.peer_list[0],[k]:'yes'}]}))]){
       await tick(p,api,null,{limits:{...caps,upload_kib_s:42,version:b},transfers:[{...delta.transfers[0],...fields}]});
       assert.ok(await $('#add').isDisabled());
@@ -1289,7 +1290,7 @@ test('TypeBT local lab',async t=>{
   await example('peer transports, observations and missing samples across widths',async(p,$,api)=>{
     const row=api.items[0],older=row.peer_list[0];
     const utp={...older,transport:'utp',protocol:'v2',utp_rtt_us:18700,utp_window:24576,
-      retransmissions:1,address:'[::1]:49101',pending:3,pending_bytes:49152,up_rate:7654321};
+      retransmissions:1,utp_payload_limit:600,address:'[::1]:49101',pending:3,pending_bytes:49152,up_rate:7654321};
     const tcp={...older,transport:'tcp',protocol:'v1',direction:'outbound',source:'dht',
       address:'127.0.0.1:49102',retransmissions:0,utp_rtt_us:0};
     row.private_torrent=false;
@@ -1298,12 +1299,12 @@ test('TypeBT local lab',async t=>{
     row.pending=3;
     await $('#tab1').click();
     await $('.subtable').getByText('18.7 ms RTT · 1 retry').waitFor();
-    assert.match(await $('.subtable tbody tr').first().innerText(),/µTP · v2/);
+    assert.match(await $('.subtable tbody tr').first().innerText(),/µTP · v2 · DATA ≤ 600 B/);
     assert.match(await $('.subtable tbody tr').first().innerText(),/48.0 KiB/);
     assert.equal(await $('.subtable [title="Congestion window: 24.0 KiB"]').count(),1);
     assert.match(await $('.subtable tbody tr').nth(1).innerText(),/TCP · v1/);
     assert.match(await $('.subtable tbody tr').nth(1).innerText(),/outbound · DHT/);
-    assert.doesNotMatch(await $('.subtable tbody tr').nth(1).innerText(),/RTT|retr/);
+    assert.doesNotMatch(await $('.subtable tbody tr').nth(1).innerText(),/RTT|retr|DATA/);
     assert.doesNotMatch(await $('.subtable tbody tr').last().innerText(),/TCP|µTP|RTT|retry/);
     for(const [width,height] of [[1280,800],[761,740],[320,640]]){
       await p.setViewportSize({width,height});
@@ -1313,6 +1314,7 @@ test('TypeBT local lab',async t=>{
         await $('.record').first().click();
         await $('#tab1').click();
         await $('.peer-list').getByText(/18.7 ms RTT/).waitFor();
+        assert.match(await $('.peer-list').innerText(),/DATA ≤ 600 B/);
         assert.match(await $('.peer-list').innerText(),/Congestion window: 24.0 KiB/);
         assert.match(await $('.peer-list').innerText(),/outbound · DHT/);
       }

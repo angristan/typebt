@@ -130,6 +130,7 @@ function transfer(t){
       (p.source===undefined||['direct','tracker','dht','pex','inbound'].includes(p.source))&&
       (p.transport===undefined||['tcp','utp'].includes(p.transport))&&
       (p.protocol===undefined||['v1','v2'].includes(p.protocol))&&
+      (p.utp_payload_limit===undefined||(integers(p,['utp_payload_limit'])&&p.utp_payload_limit>0))&&
       ['utp_rtt_us','utp_window','retransmissions','pending_bytes'].every(k=>p[k]===undefined||integers(p,[k]))&&
       typeof p.interested==='boolean'&&typeof p.unchoked==='boolean'&&integers(p,['pending','up_rate','down_rate','uploaded','downloaded']))||
     (t.priority_version!==undefined&&(typeof t.priority_version!=='string'||!/^[a-f0-9]{16}$/.test(t.priority_version)||

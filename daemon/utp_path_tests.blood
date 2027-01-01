@@ -1,0 +1,191 @@
+namespace typebtd
+
+// Let one full DATA through, then shrink the path while it is still
+// outstanding. Only the sender's atomic UDP write sees the size error.
+priv layer NarrowPath(move sent: std.sync.Atomic<u64>): std.sys.Net needs { std.sys.Net } {
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if bytes.len() > 176 && bytes[0] == 1 && sent.fetch_add(1, .Relaxed) != 0 {
+            fail std.sys.io(.Other { code: std.os.EMSGSIZE }, "send_to")
+        }
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    ..
+}
+
+priv fn path_packet(peer: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError } {
+    let raw = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_from(peer, mut raw, 1280)?
+    raw
+}
+
+priv fn path_request(mut e: session.Engine, peer: std.os.Fd, id: u16)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Fs, std.sys.Random, swarmnet.Device }
+    fails { std.sys.IoError } {
+    udp_reply(peer, e.bind, id, 33, 1, 65536)?
+    e.tick(1_000_000)?
+    e.tick(0)?
+    check_udp_hello(peer, id, 68)?
+    let data = std.bytes.Bytes.new()
+    data.push_byte(1)
+    data.push_byte(0)
+    data.push_u16_be(id)
+    data.push_u32_be(2)
+    data.push_u32_be(0)
+    data.push_u32_be(65536)
+    data.push_u16_be(17)
+    data.push_u16_be(2)
+    data.push_str("\x13BitTorrent protocol")
+    data.push_u64_be(0)
+    data.push_bytes(e.jobs[0].meta.info_hash)
+    data.push_str("-PY0001-123456789012")
+    data.push_bytes(b"\x00\x00\x00\x01\x02\x00\x00\x00\x0d\x06")
+    data.push_u64_be(0)
+    data.push_u32_be(16384)
+    assert std.sys.Net.send_to(peer, e.bind, data)? == data.len()
+    for _ in 0..6 { e.tick(0)? }
+}
+
+priv fn path_seed(mut e: session.Engine, peer: std.os.Fd, tmp: std.r#test.TempDir) -> u16
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Fs, std.sys.Random, swarmnet.Device, storage.PublishPosix }
+    fails { std.sys.IoError, torrent.Error } {
+    let image = Vec.filled<u8>(16384, 37)
+    std.sys.Fs.write(tmp.join("x")?, image)?
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("d4:infod6:lengthi16384e4:name1:x12:piece lengthi16384e6:pieces20:")
+    raw.push_bytes(std.crypto.sha1(image))
+    raw.push_str("ee")
+    let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(peer)?)
+    let j = session.Job.new(torrent.inspect(raw)?, tmp.path(), .Seed, .Some(addr))?
+    for _ in 0..16 { if j.state == .Checking { j.step_verify()? } }
+    assert j.state == .Seeding
+    e.add(move j)?
+    e.tick(0)?
+    let syn = path_packet(peer)?
+    assert syn.byte(0) == 65
+    std.bytes.load_u16_be(syn, 2)
+}
+
+test "a rejected committed DATA above the new floor retires its stream and passes 150 to the replacement" {
+    provide { std.sys.Host, std.os.Libc, storage.PublishPosix, swarmnet.Device.Live } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "typebt-path")?
+        defer tmp.close_quiet()
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.reset()
+            let local = std.sys.SocketAddr.localhost(0)
+            let e = session.Engine.listen(local, .Utp)?
+            defer { let _ = try e.close() }
+            let peer = swarmnet.Policy.local().datagram(local)?
+            defer std.sys.Net.close_quiet(move peer)
+            let id = path_seed(mut e, peer, tmp)?
+            let sent = std.sync.Atomic.new<u64>(0)
+            provide { NarrowPath(move sent) } {
+                path_request(mut e, peer, id)?
+                let large = path_packet(peer)?
+                assert large.len() == 1220 && large.byte(0) == 1
+                let small: u64 = 0
+                loop {
+                    let part = path_packet(peer) catch {
+                        std.sys.IoError { kind: .WouldBlock, .. } => break
+                        err => fail err
+                    }
+                    assert part.len() <= 170
+                    if part.len() == 170 { small += 1 }
+                }
+                assert small > 0
+                assert e.metrics(std.sys.Clock.now()).to_str()?.contains("typebt_utp_size_reductions_total 3\n")
+                std.sys.Clock.Test.advance(std.time.seconds(2))
+                e.tick(0)?
+                let reset = path_packet(peer)?
+                assert reset.byte(0) == 49 && std.bytes.load_u16_be(reset, 2) == std.bytes.load_u16_be(large, 2)
+                let metrics = e.metrics(std.sys.Clock.now()).to_str()?
+                assert metrics.contains("typebt_utp_size_errors_total 4\n")
+                assert metrics.contains("typebt_utp_path_fallbacks_total 1\n")
+                e.tick(0)?
+                let next = path_packet(peer)?
+                let fresh = std.bytes.load_u16_be(next, 2)
+                assert next.byte(0) == 65 && fresh != id
+                // Delayed ACKs and resets from the old stream must not
+                // close the replacement or make the new handshake advance.
+                udp_reply(peer, e.bind, id, 33, 3, 65536)?
+                udp_reply(peer, e.bind, id, 49, 4, 0)?
+                path_request(mut e, peer, fresh)?
+                let first = path_packet(peer)?
+                assert first.byte(0) == 1 && first.len() == 170
+                let done = e.metrics(std.sys.Clock.now()).to_str()?
+                assert done.contains("typebt_utp_size_errors_total 4\n")
+                assert done.contains("typebt_utp_path_reconnects_total 1\n")
+            }
+        }
+    }
+}
+
+priv layer ImmediateInput: std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        assert timeout_ns == .Some(0)
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    ..
+}
+
+test "a cumulative ACK already in the UDP socket at the fourth deadline preserves the stream" {
+    provide { std.sys.Host, std.os.Libc, storage.PublishPosix, swarmnet.Device.Live } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "typebt-path")?
+        defer tmp.close_quiet()
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.reset()
+            let local = std.sys.SocketAddr.localhost(0)
+            let e = session.Engine.listen(local, .Utp)?
+            defer { let _ = try e.close() }
+            let peer = swarmnet.Policy.local().datagram(local)?
+            defer std.sys.Net.close_quiet(move peer)
+            let id = path_seed(mut e, peer, tmp)?
+            path_request(mut e, peer, id)?
+            let first = path_packet(peer)?
+            let head = std.bytes.load_u16_be(first, 16)
+            let last = head
+            loop {
+                let part = path_packet(peer) catch {
+                    std.sys.IoError { kind: .WouldBlock, .. } => break
+                    err => fail err
+                }
+                assert part.byte(0) == 1
+                last = std.bytes.load_u16_be(part, 16)
+            }
+            let delays: [i64; 3] = [1, 1, 2]
+            for delay in delays {
+                std.sys.Clock.Test.advance(std.time.seconds(delay))
+                e.tick(0)?
+                let retry = path_packet(peer)?
+                assert retry.len() == 1220 && std.bytes.load_u16_be(retry, 16) == head
+            }
+            // The new connection's SYN will block this shared socket.
+            // The extra receive turn must still request a zero timeout.
+            let other = swarmnet.Policy.local().datagram(local)?
+            defer std.sys.Net.close_quiet(move other)
+            let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(other)?)
+            let m = torrent.inspect("d4:infod6:lengthi1e4:name1:y12:piece lengthi1e6:pieces20:00112233445566778899ee")?
+            let j = session.Job.new(move m, "/", .Seed, .Some(addr))?
+            j.state = .Seeding
+            e.add(move j)?
+            std.sys.Clock.Test.advance(std.time.seconds(4))
+            let ack = std.bytes.Bytes.new()
+            ack.push_byte(33)
+            ack.push_byte(0)
+            ack.push_u16_be(id)
+            ack.push_u32_be(3)
+            ack.push_u32_be(0)
+            ack.push_u32_be(65536)
+            ack.push_u16_be(18)
+            ack.push_u16_be(last)
+            assert std.sys.Net.send_to(peer, e.bind, ack)? == ack.len()
+            provide { BlockDatagrams, ImmediateInput } { e.tick(10_000_000)? }
+            assert quiet_udp(other)?
+            for _ in 0..3 { e.tick(0)? }
+            assert path_packet(other)?.byte(0) == 65
+            let metrics = e.metrics(std.sys.Clock.now()).to_str()?
+            assert metrics.contains("typebt_utp_path_fallbacks_total 0\n")
+            let next = path_packet(peer)?
+            assert next.byte(0) == 1 && std.bytes.load_u16_be(next, 16) == last + 1
+        }
+    }
+}

@@ -202,14 +202,59 @@ assert the lifecycle events TypeBT sends.
   smaller packets carry the rejected bytes on the same connection. It drops
   the first replacement in a second run and checks the retransmission.
   qBittorrent receives and rechecks all 524,325 bytes in both runs.
-  The ceiling stays reduced for that connection. A rejected retransmission
-  or persist probe ends the stream: a sequence that may have reached the peer
-  must retain its original bytes. Silent drops, delayed path feedback and
-  actual VPN path changes still need separate testing.
+  The ceiling stays reduced for that connection. For outstanding DATA,
+  see [transport recovery](#transport-recovery).
 - **Interfaces:** the web app runs against the daemon in Chromium.
   The native Blood client has [Linux headless checks](../desktop/README.md).
   Interactive desktop behavior, macOS integration, packaging and remote
   operation remain unverified.
+
+## Transport recovery
+
+[BEP 29](https://www.bittorrent.org/beps/bep_0029.html) requires a
+retransmission to carry the same payload. If an outstanding DATA packet
+larger than 150 bytes fails with `EMSGSIZE`, TypeBT retires that stream
+and tries smaller packets on a new one. It also does this if the oldest
+DATA remains unacknowledged through three timer retries and one more full
+timeout. It polls once for a late ACK or FIN before acting. Fast retries
+do not count. A cumulative ACK or a closed receive window clears the count.
+Small packets, persist probes, SYN and closing streams have no such fallback.
+
+The replacement uses at most half the failed payload, with a 150-byte
+floor, and keeps any lower ceiling already reached by new offers. TypeBT
+remembers up to 64 limits for ten minutes, each for one transfer generation
+and peer IP and port. Losing the required interface clears them. There is
+also room for 64 recently closed receive IDs, held for up to 32 seconds to
+discard late traffic or acknowledge a duplicate FIN.
+
+TypeBT attempts an immediate outgoing µTP connection only for the current
+direct target or an authorized tracker peer. An inbound connection,
+PEX or DHT cannot itself prompt a return dial. A hint grants no tracker
+permission. A reset is best effort. The other peer controls whether and
+when it retries. Already accepted upload bytes remain counted; a new
+request after reconnect can cost another upload.
+
+The [UDP relay](../tests/test_utp_recovery.py) cuts the datagram ceiling
+to 626 bytes partway through a 229,383-byte multi-file upload. It records
+the SYNs and DATA, checks repeated sequences for identical content and
+compares complete PIECE frames and files with the source. On loopback:
+
+- Dropping just three copies of a single DATA allowed the original stream
+  to finish. A permanent cut required a new connection. TypeBT peers
+  recovered in about eight seconds in either initiation direction.
+- With a 176-byte ceiling, the observed maxima fell from 1,220 to 620,
+  320 and finally 170 bytes across four connections.
+- With TypeBT dialing, qBittorrent received and rechecked the data over
+  IPv4, IPv6 and an authorized private IPv4 connection. In the reverse
+  initiation case qBittorrent reconnected after about a minute. A
+  separate tracker refusal test revokes a live replacement.
+
+Use `scripts/offline --reference --slow` to include all of these cases.
+The [native scheduler tests](../daemon/utp_path_tests.blood) also inject
+a size error on an earlier committed sequence after fresh sends reached
+the floor. The relay simulates loss on an unchanged interface. These tests
+leave real VPN path changes, filtered ICMP feedback and qBittorrent
+**sending** over a constrained path unverified.
 
 ## Reproduce
 

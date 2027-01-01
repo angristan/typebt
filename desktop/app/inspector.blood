@@ -509,6 +509,9 @@ priv fn peer_signal(p: Peer) -> str {
     }
     let window = if p.utp_window is .Some(n) { bytes(n) } else { "—" }
     let retries = if p.retransmissions is .Some(count) { "$count" } else { "—" }
+    if p.utp_payload_limit is .Some(cap) {
+        return "RTT $rtt · cwnd $window · Retries $retries · DATA ≤ $cap B"
+    }
     "RTT $rtt   ·   cwnd $window   ·   Retries $retries"
 }
 

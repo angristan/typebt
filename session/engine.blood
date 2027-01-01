@@ -260,6 +260,7 @@ priv fn update_interest(mut poll: std.sys.Poller, mut peer: Peer) needs { std.sy
 priv fn maintain(mut e: Engine, now: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } fails { swarmnet.BindingError } {
     e.next_sample = now + SECOND
+    e.datagrams.paths.retain { path => path.until > now }
     if e.pool.returning is .Some(r) && now >= r.until { e.pool.repick = true }
     let i = e.peers.len()
     while i > 0 {

@@ -1,0 +1,88 @@
+namespace session
+
+// Hints have no dialing authority. Scope them to one transfer generation
+// and the exact remote endpoint; clear all of them on a network hold.
+@derive(Copy)
+priv struct PathLimit {
+    generation: u64
+    addr: std.sys.SocketAddr
+    payload: u64
+    until: u64
+}
+
+@derive(Copy)
+priv struct PathDial {
+    target: Dial
+    addr: std.sys.SocketAddr
+}
+
+// Retire the old receive ID before a fresh SYN. A delayed packet from
+// the old stream must not be interpreted on its replacement.
+priv fn retire_stream(mut d: DatagramState, addr: std.sys.SocketAddr, id: u16,
+    move reply: Option<wire.UtpPacket>, now: u64) {
+    if d.closed.len() == PEER_LIMIT { let _ = d.closed.try_remove(0) }
+    d.closed.push(ClosedStream { addr, id, reply: move reply, until: now + UDP_LINGER })
+}
+
+priv fn apply_path(mut d: DatagramState, mut p: Peer, generation: u64, now: u64) {
+    for path in d.paths {
+        if path.generation == generation && path.addr == p.addr && path.until > now {
+            let _ = with_utp(mut p.stream) { mut c => c.limit_payload(path.payload) }
+            d.reconnects += 1
+            return
+        }
+    }
+}
+
+priv fn rejected_path(p: Peer, err: std.sys.IoError) -> Option<u64> {
+    if p.phase != .Ready || p.pending_udp.len() < 20 || p.pending_udp.byte(0) != 1 { return .None }
+    let .Other { code } = err.kind else { return .None }
+    let .Utp { connection } = p.stream else { return .None }
+    if code != std.os.EMSGSIZE { return .None }
+    connection.view().rejected_payload(std.bytes.load_u16_be(p.pending_udp, 16))
+}
+
+priv fn fallback_path(mut d: DatagramState, p: Peer, jobs: [Job], mut redial: Vec<PathDial>,
+    limit: u64, now: u64) {
+    let .Some(job) = p.job else { return }
+    let .Utp { connection } = p.stream else { return }
+    if !jobs[job].active() { return }
+    retire_stream(mut d, p.addr, connection.view().receive_id(), .None, now)
+    // Successive reductions for one endpoint share a single entry.
+    // Concurrent streams can have different ceilings; keep the lower one.
+    let generation = jobs[job].generation
+    let payload = limit
+    for i in 0..d.paths.len() {
+        if d.paths[i].generation == generation && d.paths[i].addr == p.addr {
+            if d.paths[i].until > now { payload = std.num.min(payload, d.paths[i].payload) }
+            let _ = d.paths.try_remove(i)
+            break
+        }
+    }
+    if d.paths.len() == PEER_LIMIT { let _ = d.paths.try_remove(0) }
+    d.paths.push(PathLimit {
+        generation, addr: p.addr, payload, until: now + 600 * SECOND
+    })
+    d.fallbacks += 1
+    // This list lives for the current engine turn only. Never turn
+    // inbound, PEX or DHT traffic into an unsolicited new outgoing dial.
+    if p.direction != .Outbound { return }
+    let eligible = match p.origin {
+        .Direct => jobs[job].target == .Some(p.addr)
+        .Tracker => jobs[job].tracking && jobs[job].authorized
+        .Pex | .Dht => false
+    }
+    if eligible { redial.push(PathDial { target: Dial { job, origin: p.origin }, addr: p.addr }) }
+}
+
+// A listening seed cannot dial us back. Reuse the normal direct peer
+// scheduler after a RESET on an established connection. Keep exponential
+// backoff for refusals and peers that reset immediately after startup.
+priv fn reset_backoff(p: Peer, mut jobs: Vec<Job>, now: u64) {
+    if p.phase != .Ready || p.direction != .Outbound || p.origin != .Direct ||
+        now < p.opened + 5 * SECOND { return }
+    let .Some(job) = p.job else { return }
+    if jobs[job].target != .Some(p.addr) || !jobs[job].active() { return }
+    jobs[job].next_dial = now
+    jobs[job].retry_seconds = 1
+}

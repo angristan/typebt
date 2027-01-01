@@ -1,0 +1,162 @@
+namespace wire
+
+priv fn retry_head(mut a: Utp, first: UtpPacket, start: u64) -> u64 fails { UtpError } {
+    let now = start
+    for _ in 0..3 {
+        now += a.timeout_us()
+        assert a.stalled_payload(now).is_none()
+        let retry = emitted(mut a, now)?
+        assert retry.seq == first.seq && retry.payload == first.payload
+    }
+    now
+}
+
+test "utp size fallback waits for the same head, excludes fast loss and forgives a late ACK" {
+    let a = Utp.connect(8)
+    let b = open_pair(mut a, 17)?
+    assert a.enqueue(Vec.filled<u8>(2400, 123)) == 2400
+    let first = emitted(mut a, 4000)?
+    let next = emitted(mut a, 4001)?
+    assert b.input(next.encode(), 4002)
+    let ack = emitted(mut b, 4003)?
+    assert ack.sack == 1
+    for i in 0..4 { assert a.input(ack.encode(), 4004 + i) }
+    assert a.rejected_payload(next.seq).is_none()
+    let fast = emitted(mut a, 4010)?
+    assert fast.seq == first.seq && fast.payload == first.payload
+    let last = retry_head(mut a, first, 4010)?
+    let due = last + a.timeout_us()
+    assert a.retransmissions() == 4 && a.stalled_payload(due - 1).is_none()
+    assert a.stalled_payload(due) == .Some(600)
+    a.sent_at(first.seq, last + 100)
+    assert a.stalled_payload(due).is_none() && a.stalled_payload(due + 100) == .Some(600)
+    assert b.input(first.encode(), due + 101)
+    assert a.input(emitted(mut b, due + 102)?.encode(), due + 103)
+    assert a.buffered() == 0 && a.rejected_payload(first.seq).is_none()
+    assert a.payload_limit() == 1200
+    assert a.enqueue(Vec.filled<u8>(1200, 77)) == 1200
+    let _ = emitted(mut a, due + 104)?
+    assert a.stalled_payload(due + 104 + a.timeout_us()).is_none()
+}
+
+test "utp cumulative progress resets the timer count even if the next large DATA is already due" {
+    let a = Utp.connect(12)
+    let b = open_pair(mut a, 8)?
+    assert a.enqueue(Vec.filled<u8>(2400, 33)) == 2400
+    let first = emitted(mut a, 4000)?
+    let second = emitted(mut a, 4000)?
+    let last = retry_head(mut a, first, 4000)?
+    let due = last + a.timeout_us()
+    assert a.stalled_payload(due) == .Some(600)
+    assert b.input(first.encode(), due + 1)
+    assert a.input(emitted(mut b, due + 2)?.encode(), due + 3)
+    assert a.stalled_payload(due + 3).is_none()
+    let retry = emitted(mut a, due + 3)?
+    assert second.seq == retry.seq && second.payload == retry.payload
+}
+
+test "utp path hints never raise a ceiling or split a sequence and stop at 150 bytes" {
+    let sizes: [u64; 6] = [1200, 600, 300, 151, 150, 0]
+    for size in sizes {
+        let a = Utp.connect(9)
+        let _ = open_pair(mut a, 123)?
+        a.limit_payload(size)
+        a.limit_payload(9999)
+        assert a.payload_limit() == std.num.max(150, size)
+        assert a.enqueue(Vec.filled<u8>(1200, 21)) == 1200
+        let first = emitted(mut a, 4000)?
+        assert first.payload.len() == a.payload_limit()
+        let last = retry_head(mut a, first, 4000)?
+        let due = last + a.timeout_us()
+        if size <= 150 {
+            assert a.stalled_payload(due).is_none()
+            assert a.rejected_payload(first.seq).is_none()
+        } else {
+            assert a.stalled_payload(due) == .Some(std.num.max(150, size / 2))
+        }
+        a.limit_payload(150)
+        if size > 150 {
+            assert a.rejected_payload(first.seq) == .Some(150)
+            assert a.stalled_payload(due) == .Some(150)
+        }
+        let retry = emitted(mut a, due)?
+        assert retry.seq == first.seq && retry.payload == first.payload
+    }
+}
+
+test "utp zero-window pauses, small DATA, close and SYN retries give no size signal" {
+    let syn = Utp.connect(4)
+    let hello = emitted(mut syn, 0)?
+    let end = retry_head(mut syn, hello, 0)?
+    assert syn.stalled_payload(end + syn.timeout_us()).is_none()
+    for mode in 0..3 {
+        let a = Utp.connect(3)
+        let _ = open_pair(mut a, 10)?
+        let n: u64 = if mode == 0 { 125 } else { 1200 }
+        assert a.enqueue(Vec.filled<u8>(n, 123)) == n
+        let first = emitted(mut a, 4000)?
+        if mode == 1 {
+            let stop = UtpPacket {
+                kind: .State, id: 3, timestamp: 4001, difference: 0, window: 0,
+                seq: 10, ack: 1, sack: 0, payload: []
+            }
+            assert a.input(stop.encode(), 4002)
+        }
+        if mode == 2 { a.close() }
+        let last = retry_head(mut a, first, 4000)?
+        assert a.stalled_payload(last + a.timeout_us()).is_none()
+    }
+}
+
+test "utp timeouts during a closed receive window do not trigger recovery on reopening" {
+    let a = Utp.connect(8)
+    let _ = open_pair(mut a, 17)?
+    assert a.enqueue(Vec.filled<u8>(1200, 7)) == 1200
+    let first = emitted(mut a, 4000)?
+    let state = UtpPacket {
+        kind: .State, id: 8, timestamp: 4001, difference: 0, window: 0,
+        seq: 17, ack: 1, sack: 0, payload: []
+    }
+    assert a.input(state.encode(), 4002)
+    let last = retry_head(mut a, first, 4000)?
+    state.timestamp += 1
+    state.window = 8192
+    assert a.input(state.encode(), last + 1)
+    let due = last + a.timeout_us()
+    assert a.stalled_payload(due).is_none()
+    assert emitted(mut a, due)?.payload == first.payload
+}
+
+test "utp a FIN at the retry deadline takes precedence even with unread final bytes" {
+    let a = Utp.connect(8)
+    let _ = open_pair(mut a, 17)?
+    assert a.enqueue(Vec.filled<u8>(1200, 7)) == 1200
+    let first = emitted(mut a, 4000)?
+    let last = retry_head(mut a, first, 4000)?
+    let due = last + a.timeout_us()
+    let fin = UtpPacket {
+        kind: .Fin, id: 8, timestamp: 5000, difference: 0, window: 65536,
+        seq: 17, ack: 1, sack: 0, payload: [1, 2, 3]
+    }
+    assert a.input(fin.encode(), due)
+    assert !a.eof() && a.stalled_payload(due).is_none() && a.rejected_payload(first.seq).is_none()
+    assert a.read(3) == [1, 2, 3] && a.eof()
+}
+
+test "utp blocked DATA probes may repeat a delivered packet only while credit stays closed" {
+    let a = Utp.connect(8)
+    let _ = open_pair(mut a, 17)?
+    assert a.enqueue(Vec.filled<u8>(2400, 7)) == 2400
+    let first = emitted(mut a, 4000)?
+    let state = UtpPacket {
+        kind: .State, id: 8, timestamp: 4001, difference: 0, window: 0,
+        seq: 17, ack: first.seq, sack: 0, payload: []
+    }
+    assert a.input(state.encode(), 4002)
+    assert a.poll(4003).is_none()
+    let probe = emitted(mut a, 1004003)?
+    assert probe.seq == first.seq && probe.payload == first.payload && a.resume_retry(probe.seq)
+    state.timestamp += 1
+    state.window = 8192
+    assert a.input(state.encode(), 1004004) && !a.resume_retry(probe.seq)
+}

@@ -75,6 +75,7 @@ priv fn enter_hold(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll } 
     close_listener(mut e.poll, mut e.dropped, std.mem.replace(mut e.udp, .None))
     while !e.peers.is_empty() { disconnect(mut e, e.peers.len() - 1) }
     e.datagrams.closed.clear()
+    e.datagrams.paths.clear()
     e.datagrams.blocked = false
     e.datagrams.writable = false
     e.datagrams.cursor = 0

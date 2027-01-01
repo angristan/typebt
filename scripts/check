@@ -24,6 +24,7 @@ blood --frozen build --release typebtd.main -o build/typebtd
 node web/build.cjs
 python3 -I -B tests/test_network.py build/typebt
 python3 -I -B tests/test_utp.py build/typebt
+python3 -I -B tests/test_utp_recovery.py build/typebtd build/typebt build/index.html
 python3 -I -B tests/test_magnet.py build/typebt
 python3 -I -B tests/test_reference_magnet_v2.py
 python3 -I -B tests/interop.py build/typebt
@@ -47,6 +48,8 @@ python3 -I -B tests/test_seed_resume.py build/typebtd build/typebt build/index.h
 python3 -I -B tests/test_daemon_magnet.py build/typebtd build/typebt build/index.html
 
 if [[ ${TYPEBT_SLOW:-0} == 1 ]]; then
+  python3 -I -B tests/test_utp_recovery.py build/typebtd build/typebt build/index.html \
+    ExtendedRecovery.test_floor ExtendedRecovery.test_tracker_revocation
   python3 -I -B tests/slow_limits.py build/typebtd build/typebt build/index.html
 fi
 if [[ ${TYPEBT_BROWSER:-0} == 1 ]]; then
@@ -57,6 +60,8 @@ if [[ ${TYPEBT_REFERENCE:-0} == 1 ]]; then
   python3 -I -B tests/reference_limits.py build/typebt
   if [[ ${TYPEBT_SLOW:-0} == 1 ]]; then
     python3 -I -B tests/reference_limits.py build/typebt --kib-s 1
+    python3 -I -B tests/test_utp_recovery.py build/typebtd build/typebt build/index.html \
+      ExtendedRecovery.test_qbittorrent_dials
   fi
   python3 -I -B tests/reference_ipv6.py build/typebt
   python3 -I -B tests/reference_ipv6_utp.py build/typebt
@@ -79,4 +84,6 @@ if [[ ${TYPEBT_REFERENCE:-0} == 1 ]]; then
   python3 -I -B tests/reference_utp.py build/typebt
   python3 -I -B tests/reference_utp_path.py build/typebt
   python3 -I -B tests/reference_utp_size.py
+  python3 -I -B tests/test_utp_recovery.py build/typebtd build/typebt build/index.html \
+    ExtendedRecovery.test_qbittorrent ExtendedRecovery.test_tracker_private ExtendedRecovery.test_ipv6
 fi

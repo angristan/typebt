@@ -12,6 +12,7 @@ priv struct Peer {
     pending_bytes: Option<u64> = .None
     utp_rtt_us: Option<u64> = .None
     utp_window: Option<u64> = .None
+    utp_payload_limit: Option<u64> = .None
     retransmissions: Option<u64> = .None
     interested: bool
     upload_limited: bool = false
@@ -274,6 +275,7 @@ priv fn decode(body: str) -> Option<Snapshot> {
             t.verified_pieces > t.pieces || title(t.state).is_empty() || t.state == "all" { return .None }
         for p in t.peer_list {
             if p.direction != "inbound" && p.direction != "outbound" { return .None }
+            if p.utp_payload_limit == .Some(0) { return .None }
         }
     }
     .Some(move snap)

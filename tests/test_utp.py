@@ -104,6 +104,9 @@ class Relay:
 
     def receive(self):
         raw, sender = self.sock.recvfrom(65535)
+        self.route(raw, sender)
+
+    def route(self, raw, sender):
         sender = sender[:2]  # Omit IPv6 flow information and scope ID on ::1.
         check(sender[0] == self.target[0], "unexpected datagram address")
         kind, cid, seq, ack, body = packet(raw)

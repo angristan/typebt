@@ -34,6 +34,7 @@ priv struct Dial {
 priv linear struct Peer {
     stream: PeerStream
     pending_udp: std.bytes.Bytes = std.bytes.Bytes.new()
+    checked_loss: bool = false
     token: u64
     addr: std.sys.SocketAddr
     direction: Direction

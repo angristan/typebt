@@ -198,7 +198,7 @@ test "udp backpressure rechecks peer credit after another send and a size reject
     }
 }
 
-test "udp size errors cannot split a pending retransmission even after its ACK" {
+test "a pending DATA retry acknowledged before writable readiness cannot abort the stream" {
     provide { std.sys.Host } {
         let p = udp_peer()?
         defer close_peer(move p)
@@ -217,15 +217,45 @@ test "udp size errors cannot split a pending retransmission even after its ACK" 
             seq: 3, ack: 65535, sack: 0, payload: []
         }, 1000007)
         state.blocked = false
-        let result = try drive_datagrams(mut p, mut state, mut budget, 1000008) { bytes =>
-            assert bytes.len() == 1220 && std.bytes.load_u16_be(bytes, 16) == 65535
-            too_large()
-        }
-        assert result.is_err() && state.sent == 1 && budget == 6
-        assert state.size_errors == 1 && state.reductions == 0
+        drive_datagrams(mut p, mut state, mut budget, 1000008) { bytes =>
+            assert std.bytes.load_u16_be(bytes, 16) < 2
+            if bytes.len() > 620 { too_large() } else { .Ok(bytes.len()) }
+        }?
+        assert state.sent == 3 && budget == 4 && p.pending_udp.is_empty()
+        assert state.size_errors == 1 && state.reductions == 1
         if p.stream is .Utp { connection } {
             assert connection.view().buffered() == 1200 && connection.view().retransmissions() == 1
         }
+    }
+}
+
+test "canceling an acknowledged blocked retry preserves its piggybacked ACK" {
+    provide { std.sys.Host } {
+        let p = udp_peer()?
+        defer close_peer(move p)
+        queue_udp(mut p, 1200)
+        let budget: u64 = 8
+        let state = DatagramState {}
+        drive_datagrams(mut p, mut state, mut budget, 6) { bytes => .Ok(bytes.len()) }?
+        udp_input(mut p, wire.UtpPacket {
+            kind: .Data, id: 9, timestamp: 7, difference: 0, window: 65536,
+            seq: 3, ack: 65534, sack: 0, payload: [45]
+        }, 7)
+        drive_datagrams(mut p, mut state, mut budget, 1000006) { bytes =>
+            assert bytes.len() == 1220 && std.bytes.load_u16_be(bytes, 18) == 3
+            .Err(std.sys.io(.WouldBlock, "busy"))
+        }?
+        assert state.blocked
+        udp_input(mut p, wire.UtpPacket {
+            kind: .State, id: 9, timestamp: 1000007, difference: 0, window: 65536,
+            seq: 4, ack: 65535, sack: 0, payload: []
+        }, 1000007)
+        state.blocked = false
+        drive_datagrams(mut p, mut state, mut budget, 1000008) { bytes =>
+            assert bytes.len() == 20 && bytes[0] == 33 && std.bytes.load_u16_be(bytes, 18) == 3
+            .Ok(bytes.len())
+        }?
+        assert state.sent == 2 && budget == 5 && p.pending_udp.is_empty()
     }
 }
 

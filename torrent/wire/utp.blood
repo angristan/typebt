@@ -160,6 +160,7 @@ pub struct Utp {
     priv held: Vec<UtpSegment>
     priv duplicates: u64
     priv reply: bool
+    priv retry_ack: bool = false
     priv closing: bool
     priv fin_sent: bool
     priv fin_acked: bool
@@ -168,6 +169,7 @@ pub struct Utp {
     priv refresh: Option<u64>
     priv repeats: u64
     priv retransmitted: u64 = 0
+    priv head_timeouts: u8 = 0
     priv mss: u64
 }
 
@@ -212,6 +214,49 @@ pub fn Utp.congestion_window(c: Utp) -> u64 { c.control.cwnd }
 pub fn Utp.timeout_us(c: Utp) -> u64 { c.control.rto }
 pub fn Utp.retransmissions(c: Utp) -> u64 { c.retransmitted }
 pub fn Utp.rtt_us(c: Utp) -> u64 { c.control.rtt }
+pub fn Utp.payload_limit(c: Utp) -> u64 { c.mss }
+
+/// A recent connection to this peer stalled on larger DATA. This is
+/// a conservative ceiling for new sends, not a path MTU measurement.
+pub fn Utp.limit_payload(mut c: Utp, size: u64) {
+    c.mss = std.num.min(c.mss, std.num.max(150, size))
+}
+
+/// Only a new stream can carry this data in smaller packets. Give the
+/// same head three timer retries and a full fourth wait. Reordering,
+/// fast retransmissions and persist traffic do not count as timeouts.
+pub fn Utp.stalled_payload(c: Utp, now: u64) -> Option<u64> {
+    if c.head_timeouts < 3 || c.phase != .Open || c.closing || c.peer_window == 0 ||
+        c.flight.is_empty() || elapsed(now, c.flight[0].sent) < c.control.rto { return .None }
+    c.rejected_payload(c.flight[0].segment.seq)
+}
+
+/// For a failed outstanding DATA sequence. SACKs can race a locally
+/// blocked retransmission, and persist repeats already delivered DATA.
+pub fn Utp.rejected_payload(c: Utp, seq: u16) -> Option<u64> {
+    if c.phase != .Open || c.closing || c.eof { return .None }
+    for f in c.flight {
+        if f.segment.seq == seq && !f.acked && f.segment.kind == .Data && f.segment.data.len() > 150 {
+            // A newer offer may already have reached the floor while
+            // this larger, immutable sequence was still outstanding.
+            return .Some(std.num.max(150, std.num.min(c.mss, f.segment.data.len() / 2)))
+        }
+    }
+    .None
+}
+
+/// Recheck a blocked DATA retry after processing inbound ACKs. A persist
+/// probe intentionally repeats the last delivered sequence until the peer
+/// advertises credit again. If the retry is obsolete, its ACK still
+/// needs a ride on the next packet or a fresh STATE.
+pub fn Utp.resume_retry(mut c: Utp, seq: u16) -> bool {
+    for f in c.flight {
+        if f.segment.seq == seq && !f.acked { return true }
+    }
+    if c.probe.is_some() && c.peer_window == 0 && seq == plus_seq(c.next, 65535) { return true }
+    if c.retry_ack { c.reply = true }
+    false
+}
 
 /// A compact terminal record lets an adapter answer a duplicate FIN
 /// without retaining the connection's buffers or congestion history.
@@ -363,6 +408,7 @@ priv fn Utp.acknowledge(mut c: Utp, p: UtpPacket, now: u64) {
         }
     }
     c.update_window(p, now, advance, bytes)
+    if c.peer_window == 0 { c.head_timeouts = 0 }
     c.control.adjust(now, p.difference.to_u64(), bytes)
     if advance > 0 {
         let last = advance - 1
@@ -371,6 +417,7 @@ priv fn Utp.acknowledge(mut c: Utp, p: UtpPacket, now: u64) {
         }
         c.flight.retain { f => distance(base, f.segment.seq) > advance }
         c.duplicates = 0
+        c.head_timeouts = 0
     } else if count > 0 && p.kind == .State && unchanged {
         c.duplicates = std.num.min(c.duplicates + 1, 3)
     }
@@ -546,6 +593,7 @@ priv fn Utp.persist(mut c: Utp, now: u64) -> Option<UtpPacket> {
     if now < at { return .None }
     c.interval = std.num.min(8000000, c.interval * 2)
     c.probe = .Some(after_us(now, c.interval))
+    c.retry_ack = c.reply
     c.reply = false
     if c.last_data.is_empty() { return .Some(c.packet(.State, c.next, now, [])) }
     c.retransmitted += 1
@@ -580,6 +628,7 @@ pub fn Utp.offer(mut c: Utp, now: u64) -> Option<UtpPacket> {
                 return .None
             }
             if timeout {
+                if c.peer_window > 0 { c.head_timeouts += 1 }
                 c.control.cwnd = 150
                 c.control.rto = std.num.min(16000000, 2 * c.control.rto)
             } else {
@@ -589,6 +638,7 @@ pub fn Utp.offer(mut c: Utp, now: u64) -> Option<UtpPacket> {
             c.flight[i].retries += 1
             c.retransmitted += 1
             c.flight[i].fast = false
+            c.retry_ack = c.reply
             c.reply = false
             let seg = c.flight[i].segment
             return .Some(c.packet(seg.kind, seg.seq, now, seg.data.clone()))

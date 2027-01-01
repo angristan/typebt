@@ -261,7 +261,8 @@ function peerTransport(p){
   const name={tcp:'TCP',utp:'µTP'}[p.transport];
   const version=p.protocol;
   if(!name)return version||'—';
-  return version?`${name} · ${version}`:name;
+  const limit=p.transport==='utp'&&p.utp_payload_limit?` · DATA ≤ ${count(p.utp_payload_limit)} B`:'';
+  return (version?`${name} · ${version}`:name)+limit;
 }
 function peerTiming(p){
   if(p.transport!=='utp')return '';

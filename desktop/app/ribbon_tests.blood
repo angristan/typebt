@@ -572,6 +572,12 @@ test "peer signals preserve missing values, measured zeroes and transport scope"
     assert peer_signal(peer) == "RTT —   ·   cwnd 32.0 KiB   ·   Retries 4"
     peer.utp_rtt_us = .Some(350)
     assert peer_signal(peer).starts_with("RTT 350 µs")
+    let limited = extra.replace(r#""utp_window""#, r#""utp_payload_limit":600,"utp_window""#)
+    let updated = example().replace(r#""direction":"inbound""#, limited)
+    let assert .Some(reduced) = decode(updated)
+    assert peer_signal(reduced.transfers[0].peer_list[0]).ends_with("DATA ≤ 600 B")
+    assert decode(updated.replace(":600,", ":0,")).is_none()
+    peer.utp_payload_limit = .Some(600)
     peer.transport = "tcp"
     peer.protocol = "v1"
     peer.unchoked = .Some(false)
@@ -598,6 +604,7 @@ test "mixed peer rows fit both densities and arrow keys still select transfers" 
     p.utp_rtt_us = .Some(38500)
     p.retransmissions = .Some(2)
     p.utp_window = .Some(16384)
+    p.utp_payload_limit = .Some(1200)
     p.waiting_for_buffer = true
     p.waiting_for_slot = true
     p.upload_limited = true

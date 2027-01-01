@@ -10,13 +10,14 @@ priv const UDP_LINGER: u64 = 32 * SECOND
 priv struct ClosedStream {
     addr: std.sys.SocketAddr
     id: u16
-    reply: wire.UtpPacket
+    reply: Option<wire.UtpPacket>
     until: u64
 }
 
 priv struct DatagramState {
     rx: std.bytes.Bytes = std.bytes.Bytes.new()
     closed: Vec<ClosedStream> = []
+    paths: Vec<PathLimit> = []
     cursor: u64 = 0
     blocked: bool = false
     writable: bool = false
@@ -26,6 +27,8 @@ priv struct DatagramState {
     retries: u64 = 0
     size_errors: u64 = 0
     reductions: u64 = 0
+    fallbacks: u64 = 0
+    reconnects: u64 = 0
     timed_out: u64 = 0
 }
 
@@ -89,10 +92,11 @@ priv fn route_datagram(mut e: Engine, addr: std.sys.SocketAddr, bytes: [u8], now
     }
     for old in e.datagrams.closed {
         if old.addr != addr || old.id != id || now >= old.until { continue }
-        if bytes[0] != 17 || std.bytes.load_u16_be(bytes, 16) != old.reply.ack { return false }
+        let .Some(last) = old.reply else { return false }
+        if bytes[0] != 17 || std.bytes.load_u16_be(bytes, 16) != last.ack { return false }
         let .Ok(packet) = try wire.UtpPacket.decode(bytes) else { return false }
         if e.udp is .Some(fd) {
-            let reply = old.reply.clone()
+            let reply = last.clone()
             reply.timestamp = (us % 4294967296).to_u32()
             reply.difference = ((4294967296 + reply.timestamp.to_u64() - packet.timestamp.to_u64()) % 4294967296).to_u32()
             let response = reply.encode()
@@ -168,6 +172,14 @@ priv fn drive_datagrams(mut p: Peer, mut state: DatagramState, mut budget: u64, 
         let delayed = !p.pending_udp.is_empty()
         let fresh: u64 = 0
         if delayed {
+            if p.pending_udp.byte(0) == 1 {
+                let retry = std.bytes.load_u16_be(p.pending_udp, 16)
+                let needed = with_utp(mut p.stream) { mut transport => transport.resume_retry(retry) }
+                if needed == .Some(false) {
+                    p.pending_udp.clear()
+                    continue
+                }
+            }
             restamp(mut p.pending_udp, us)
         } else {
             let next = with_utp(mut p.stream) { mut transport =>
@@ -300,7 +312,8 @@ priv fn datagram_wait(p: Peer, us: u64, wait: u64) -> u64 {
 }
 
 priv fn service_datagrams(mut e: Engine, now: u64, max_wait: u64) -> u64
-    needs { std.sys.Net, std.os.Libc, std.sys.Fs, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.os.Libc, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, swarmnet.Device }
+    fails { std.sys.IoError, swarmnet.BindingError } {
     e.datagrams.closed.retain { old => old.until > now }
     let wait = max_wait
     let us = now / 1000
@@ -311,6 +324,8 @@ priv fn service_datagrams(mut e: Engine, now: u64, max_wait: u64) -> u64
     e.datagrams.blocked = !ready
     let budget = UDP_BATCH
     let remove: Vec<u64> = []
+    let redial: Vec<PathDial> = []
+    let check_loss = false
     let count = e.peers.len()
     let start = e.datagrams.cursor
     let batch = UploadBatch {}
@@ -321,19 +336,42 @@ priv fn service_datagrams(mut e: Engine, now: u64, max_wait: u64) -> u64
         // A RESET can arrive while a committed retransmission is waiting
         // for writable readiness. Drop the whole stream before resending.
         if connection.view().phase() == .Reset {
+            retire_stream(mut e.datagrams, e.peers[i].addr, connection.view().receive_id(), .None, now)
+            reset_backoff(e.peers[i], mut e.jobs, now)
             remove.push(i)
             continue
         }
+        let opening = e.peers[i].phase == .Handshake
+        if !e.shutting_down && e.peers[i].phase == .Ready && e.peers[i].pending_udp.is_empty() &&
+            connection.view().stalled_payload(us) is .Some(limit) {
+            // This pass runs before poll. Give an ACK or FIN already on
+            // the socket one nonblocking input turn before retiring DATA.
+            if !e.peers[i].checked_loss {
+                e.peers[i].checked_loss = true
+                check_loss = true
+                continue
+            }
+            fallback_path(mut e.datagrams, e.peers[i], e.jobs, mut redial, limit, now)
+            remove.push(i)
+            continue
+        }
+        e.peers[i].checked_loss = false
         let result = try service_stream(mut e.peers[i], mut e.jobs, e.by_id, mut e.pool, mut batch, now)
         if result.is_err() {
             e.dropped += 1
             remove.push(i)
             continue
         }
+        if opening && e.peers[i].phase == .Ready && e.peers[i].job is .Some(job) {
+            apply_path(mut e.datagrams, mut e.peers[i], e.jobs[job].generation, now)
+        }
         if !e.datagrams.blocked && budget > 0 && e.udp is .Some(fd) {
             e.datagrams.cursor = i + 1
-            if (try send_datagrams(fd, mut e.peers[i], mut e.datagrams, mut budget, us)).is_err() {
-                e.dropped += 1
+            let sent = try send_datagrams(fd, mut e.peers[i], mut e.datagrams, mut budget, us)
+            if move sent is .Err(err) {
+                if !e.shutting_down && rejected_path(e.peers[i], err) is .Some(limit) {
+                    fallback_path(mut e.datagrams, e.peers[i], e.jobs, mut redial, limit, now)
+                } else { e.dropped += 1 }
                 remove.push(i)
                 continue
             }
@@ -348,16 +386,7 @@ priv fn service_datagrams(mut e: Engine, now: u64, max_wait: u64) -> u64
             .TimedOut | .Reset | .Closed => {
                 if c.phase() == .TimedOut { e.datagrams.timed_out += 1 }
                 if c.final_ack(us) is .Some(reply) {
-                    if e.datagrams.closed.len() >= PEER_LIMIT {
-                        let oldest: u64 = 0
-                        for slot in 1..e.datagrams.closed.len() {
-                            if e.datagrams.closed[slot].until < e.datagrams.closed[oldest].until { oldest = slot }
-                        }
-                        let _ = e.datagrams.closed.swap_remove(oldest) catch { NotFound => continue }
-                    }
-                    e.datagrams.closed.push(ClosedStream {
-                        addr: e.peers[i].addr, id: c.receive_id(), reply: move reply, until: now + UDP_LINGER
-                    })
+                    retire_stream(mut e.datagrams, e.peers[i].addr, c.receive_id(), .Some(move reply), now)
                 }
                 remove.push(i)
             }
@@ -368,10 +397,14 @@ priv fn service_datagrams(mut e: Engine, now: u64, max_wait: u64) -> u64
     // pending reads in the same way as for a TCP disconnect.
     remove.sort()
     while (try remove.pop()) is .Ok(i) { disconnect(mut e, i) }
+    for retry in redial {
+        dial(mut e, retry.target, retry.addr, now)?
+        wait = 0
+    }
     if old_blocked != e.datagrams.blocked && e.udp is .Some(fd) {
         std.sys.Poll.modify_fd(mut e.poll, fd.borrow(), std.sys.Token { raw: UDP_TOKEN }, interests(e.datagrams.blocked))?
     }
-    if !e.shutting_down && (!e.pool.reads.is_empty() || !e.pool.writes.is_empty() || e.pool.repick) { return 0 }
+    if check_loss || (!e.shutting_down && (!e.pool.reads.is_empty() || !e.pool.writes.is_empty() || e.pool.repick)) { return 0 }
     // A single blocked sender stalls this shared socket. An unsent ACK
     // on a different stream cannot make progress until writable readiness.
     if e.datagrams.blocked { return max_wait }
