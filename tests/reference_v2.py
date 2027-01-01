@@ -100,7 +100,7 @@ def verify_announces(torrent, records, port, *, recheck=False):
 
 
 @contextmanager
-def qb(base, torrent, root, seed, *, utp=False):
+def qb(base, torrent, root, seed, *, utp=False, ca=None):
     home = base / "profile"
     home.mkdir()
     with tracker() as (url, records):
@@ -110,7 +110,7 @@ def qb(base, torrent, root, seed, *, utp=False):
             port = peer.getsockname()[1]
             args = clients.client_command("qbittorrent", home, root, meta, port,
                                           control.getsockname()[1], utp=utp)
-        with clients.process(args, home) as proc:
+        with clients.process(args, home, ca=ca) as proc:
             def started():
                 for r in records:
                     check(r[b"info_hash"] in torrent.ids, "unknown tracker identity")

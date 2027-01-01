@@ -2,7 +2,7 @@ namespace session
 
 /// Stop all outstanding work before invalidating verified data. A resumed
 /// transfer starts in Checking; no bit can be advertised during that pass.
-pub fn Engine.suspend(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Poll } {
+pub fn Engine.suspend(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Poll, tlsio.Tls } {
     if index >= e.jobs.len() { return }
     work_cancel(mut e.work, index)
     tracker_cancel(mut e.trackers, index)
@@ -41,7 +41,7 @@ priv fn clear_verification(mut e: Engine, index: u64) {
     e.jobs[index].reused_pieces = 0
 }
 
-pub fn Engine.recheck(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Poll } {
+pub fn Engine.recheck(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Poll, tlsio.Tls } {
     if index >= e.jobs.len() { return }
     e.suspend(index)
     clear_verification(mut e, index)
@@ -54,7 +54,7 @@ pub fn Engine.recheck(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Po
     work_schedule(mut e.work, index)
 }
 
-pub fn Engine.remove(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Poll } {
+pub fn Engine.remove(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Poll, tlsio.Tls } {
     if index >= e.jobs.len() { return }
     e.suspend(index)
     tally(mut e.removed, e.jobs[index])

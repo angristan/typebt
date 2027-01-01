@@ -98,10 +98,10 @@ priv fn row(mut out: std.bytes.Bytes, lib: Library, e: session.Engine, i: u64, a
         std.json.push_str(mut out, j.dht.phase.label())
     }
     if j.web.phase != .Off {
-        out.push_str(",\"web_seed\":true,\"web_seed_mirrors\":${j.web.mirrors}")
+        out.push_str(",\"web_seed\":true,\"web_seed_mirrors\":${j.web.mirrors},\"web_seed_https\":${j.web.https}")
         out.push_str(",\"web_seed_requests\":${j.web.requests},\"web_seed_failures\":${j.web.failures}")
         out.push_str(",\"web_seed_bytes\":${j.web.received},\"web_seed_status\":")
-        std.json.push_str(mut out, if a.web_limited { "Waiting for download credit" } else { j.web.phase.label() })
+        std.json.push_str(mut out, if a.web_limited { "Waiting for download credit" } else { j.web.status() })
     }
     out.push_str(",\"peer_list\":")
     out.push_str(std.json.encode(a.peers))

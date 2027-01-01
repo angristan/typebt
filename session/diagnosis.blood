@@ -128,15 +128,16 @@ priv fn download_work(j: Job, a: Activity) -> Option<Diagnosis> {
     if a.download_limited && a.outstanding == 0 && j.web.phase != .Fetching && a.io.writes == 0 {
         return .Some(finding("Download limit", "The session download limit is delaying new peer requests.", "peers"))
     }
-    if j.web.phase == .Fetching { return .Some(finding("HTTP web seeds", "Fetching a byte range from an HTTP web seed.", "sources")) }
-    if j.web.pending > 0 { return .Some(finding("HTTP web seeds", "Verifying pieces from an HTTP web seed.", "sources")) }
+    if j.web.phase == .Fetching { return .Some(finding("Web seeds", "Fetching a byte range from a web seed.", "sources")) }
+    if j.web.pending > 0 { return .Some(finding("Web seeds", "Verifying pieces from a web seed.", "sources")) }
     if a.io.writes > 0 { return .Some(finding("Saving pieces", "Checking and saving received pieces before sharing them.", "files")) }
     if a.connected == 0 {
         if j.web.phase == .Exhausted {
-            return .Some(finding("HTTP web seeds", "All web seeds failed verification. Waiting for another source.", "sources"))
+            return .Some(finding("Web seeds", "All web seeds failed verification. Waiting for another source.", "sources"))
         }
-        if j.web.phase == .Backoff { return .Some(finding("HTTP web seeds", "No web seed answered successfully. Waiting to retry.", "sources")) }
-        if j.web.phase == .Waiting { return .Some(finding("HTTP web seeds", "Waiting for a web seed download slot.", "sources")) }
+        if j.web.untrusted() { return .Some(finding("Web seeds", "The mirror certificate failed verification. Check the daemon’s trusted CA certificates.", "sources")) }
+        if j.web.phase == .Backoff { return .Some(finding("Web seeds", "No web seed answered successfully. Waiting to retry.", "sources")) }
+        if j.web.phase == .Waiting { return .Some(finding("Web seeds", "Waiting for a web seed download slot.", "sources")) }
         return .None
     }
     if a.outstanding == 0 {

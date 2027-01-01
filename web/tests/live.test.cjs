@@ -4,7 +4,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const { spawn } = require('node:child_process');
+const { execFileSync, spawn } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const { createInterface } = require('node:readline');
 const { chromium } = require(process.env.PLAYWRIGHT_PATH || 'playwright');
@@ -48,9 +48,17 @@ function fixture(root){
     }
   }};
 }
-async function start(root,hooks){
+function loopbackCert(directory){
+  const cert=`${directory}/loopback.pem`,key=`${directory}/loopback.key`;
+  execFileSync('openssl',['req','-new','-x509','-days','1','-noenc','-newkey','ec',
+    '-pkeyopt','ec_paramgen_curve:prime256v1','-keyout',key,'-out',cert,'-subj','/CN=Test mirror',
+    '-addext','subjectAltName=IP:127.0.0.1','-addext','extendedKeyUsage=serverAuth'],
+    {stdio:'ignore',timeout:5000});
+  return {cert,key};
+}
+async function start(root,hooks,env=process.env){
   const child=spawn(process.env.TYPEBTD||'build/typebtd',['--state',`${root}/state`,'--allow-root',root,
-    '--web','build/index.html','--metrics','--trust-stat'],{stdio:['ignore','pipe','ignore']});
+    '--web','build/index.html','--metrics','--trust-stat'],{env,stdio:['ignore','pipe','ignore']});
   const stopped=new Promise(resolve=>child.once('close',resolve));
   hooks.push(async()=>{
     if(child.exitCode!==null||child.signalCode!==null)return;
@@ -80,8 +88,11 @@ test('real daemon: operator lifecycle, speed limits, file pagination, viewer and
       finally{fs.rmSync(root,{recursive:true,force:true})}
     }
   });
+  const directory=fs.mkdtempSync('/tmp/typebt-mirror-');
+  t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
+  const {cert,key}=loopbackCert(directory);
   const source=fixture(root);
-  const {origin}=await start(root,hooks);
+  const {origin}=await start(root,hooks,{...process.env,SSL_CERT_FILE:cert});
   const browser=await chromium.launch();
   hooks.push(()=>browser.close());
   const page=await browser.newPage({viewport:{width:1280,height:800},colorScheme:'light'});
@@ -356,7 +367,7 @@ test('real daemon: operator lifecycle, speed limits, file pagination, viewer and
   await page.setViewportSize({width:1280,height:800});
   const payload=Buffer.alloc(16384+37,73);
   const served=[];
-  const mirror=require('node:http').createServer((req,res)=>{
+  const mirror=require('node:https').createServer({cert:fs.readFileSync(cert),key:fs.readFileSync(key)},(req,res)=>{
     served.push([req.method,req.url,req.headers.range]);
     res.writeHead(206,{'Content-Range':`bytes 0-${payload.length-1}/${payload.length}`,'Content-Length':payload.length});
     res.end(payload);
@@ -365,7 +376,7 @@ test('real daemon: operator lifecycle, speed limits, file pagination, viewer and
   try{
     const name='Moon sample';
     const info={name,length:payload.length,'piece length':32768,pieces:createHash('sha1').update(payload).digest()};
-    const endpoint=`http://127.0.0.1:${mirror.address().port}/sample`;
+    const endpoint=`https://127.0.0.1:${mirror.address().port}/sample`;
     fs.writeFileSync(`${root}/sample.torrent`,encode({info,'url-list':endpoint}));
     await $('#add').click();
     await $('[name=metadata]').fill(`${root}/sample.torrent`);
@@ -388,6 +399,7 @@ test('real daemon: operator lifecycle, speed limits, file pagination, viewer and
     await $('#rows button').click();
     await $('#tab2').click();
     await page.getByText(/Download complete ·/).waitFor();
+    await page.getByText('1 HTTPS · 0 HTTP',{exact:true}).waitFor();
     assert.deepEqual(served,[['GET','/sample',`bytes=0-${payload.length-1}`]]);
     assert.ok(fs.readFileSync(`${root}/${name}`).equals(payload));
     assert.ok(!(await $('#panel').innerText()).includes(endpoint));

@@ -50,7 +50,9 @@ TypeBT can upload verified pieces while it downloads the rest. A piece becomes a
 
 For outgoing seeding, start a listening downloader and specify its address with `--connect` on the seed. `--announce` enables loopback HTTP, HTTPS and UDP trackers with explicit ports. Private torrents require that option and forbid manual peers.
 
-An [HTTPS tracker](docs/compatibility.md#https-trackers) needs a certificate trusted by OpenSSL with the loopback IP in its subject alternative names. For a test CA, set `SSL_CERT_FILE` to the CA certificate in the environment of the daemon or standalone transfer. Restart that process after changing the trust store. The local browser endpoint still uses HTTP.
+For a public download, `--web-seed` enables the torrent's [HTTP and HTTPS mirrors](docs/compatibility.md#web-seeds). Check the counts with `typebt inspect FILE`. TypeBT checks each piece before sharing it, including data received over HTTPS.
+
+[HTTPS trackers](docs/compatibility.md#https-trackers) and mirrors need a certificate trusted by OpenSSL with the loopback IP in its subject alternative names. For a test CA, set `SSL_CERT_FILE` to the CA certificate in the environment of the daemon or standalone transfer. Restart that process after changing the trust store. The local browser endpoint still uses HTTP.
 
 `typebt magnet - --connect IP:PORT` reads a magnet URI from standard input and writes binary metainfo to standard output. Redirect it to a fresh file and check the exit code before importing it. Tracker hints never become part of this output.
 

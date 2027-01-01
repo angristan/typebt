@@ -150,6 +150,7 @@ function transfer(t){
     (t.dht&&(t.private_torrent||typeof t.dht_status!=='string'||
       !integers(t,['dht_queries','dht_replies','dht_dials','dht_timeouts'])))||
     (t.web_seed!==undefined&&typeof t.web_seed!=='boolean')||
+    (t.web_seed_https!==undefined&&(!t.web_seed||!integers(t,['web_seed_https'])||t.web_seed_https>t.web_seed_mirrors))||
     (t.web_seed&&(t.private_torrent||typeof t.web_seed_status!=='string'||
       !integers(t,['web_seed_mirrors','web_seed_requests','web_seed_failures','web_seed_bytes'])))||
     !integers(t,['size','verified_bytes','verified_pieces','pieces','uploaded','downloaded',
@@ -344,7 +345,7 @@ function explain(t){
   }
   if(t.state==='downloading'){
     const activeMirror=t.web_seed_status==='Fetching a range'||t.web_seed_status==='Verifying pieces';
-    if(t.web_seed&&(activeMirror||(!t.peers&&!t.io?.writes)))return ['HTTP web seeds','Inspect sources',2];
+    if(t.web_seed&&(activeMirror||(!t.peers&&!t.io?.writes)))return ['Web seeds','Inspect sources',2];
     if(t.io?.writes)return files('Saving pieces');
   }
   if(!t.peers){

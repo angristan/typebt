@@ -12,12 +12,16 @@ pub enum WebPhase { Off, Waiting, Fetching, Verifying, Backoff, Exhausted, Compl
 pub struct WebDownload {
     pub phase: WebPhase = .Off
     pub mirrors: u64 = 0
+    pub https: u64 = 0
     pub requests: u64 = 0
     pub failures: u64 = 0
     pub received: u64 = 0
     priv mirror: u64 = 0
     priv bad: u64 = 0
     priv tried: u64 = 0
+    // A smaller extent can rescue an HTTP range refusal, never a failed
+    // TLS identity check. Retry these mirrors only on a fresh cycle.
+    priv certificates: u64 = 0
     priv extent_first: u64 = 0
     priv extent_pieces: u64 = 0
     priv single_until: u64 = 0
@@ -40,13 +44,14 @@ pub fn WebPhase.label(phase: WebPhase) -> str {
 
 pub fn Job.use_web_seed(mut j: Job) fails { std.sys.IoError } {
     if j.mode != .Download || j.meta.private_torrent || j.meta.web_seeds.is_empty() {
-        fail std.sys.io(.Denied, "web seeds require a public download with a usable loopback HTTP URL")
+        fail std.sys.io(.Denied, "web seeds require a public download with a usable loopback HTTP or HTTPS URL")
     }
     j.web.phase = .Waiting
     j.web.mirrors = j.meta.web_seeds.len()
+    j.web.https = j.meta.https_mirrors()
 }
 
-/// An HTTP-only CLI can still have an inbound peer. Its last piece stays
+/// A CLI using only web seeds can still have an inbound peer. Its last piece stays
 /// with storage after the socket closes, and can complete the download.
 pub fn Engine.web_stalled(e: Engine, index: u64) -> bool {
     if index >= e.jobs.len() { return false }
@@ -60,38 +65,58 @@ pub fn Engine.web_stalled(e: Engine, index: u64) -> bool {
 
 priv fn reset_web(mut w: WebDownload) {
     if w.phase == .Off || w.phase == .Complete { return }
-    w = WebDownload { phase: .Waiting, mirrors: w.mirrors, requests: w.requests, failures: w.failures, received: w.received }
+    w = WebDownload {
+        phase: .Waiting, mirrors: w.mirrors, https: w.https, requests: w.requests, failures: w.failures, received: w.received
+    }
 }
 
-priv fn web_failed(mut w: WebDownload, count: u64, now: u64, corrupt: bool) {
+pub fn WebDownload.untrusted(w: WebDownload) -> bool { w.phase == .Backoff && w.certificates != 0 }
+
+pub fn WebDownload.status(w: WebDownload) -> str {
+    if w.untrusted() { return "Mirror certificate verification failed; waiting to retry" }
+    w.phase.label()
+}
+
+priv fn web_failed(mut w: WebDownload, count: u64, now: u64, corrupt: bool, certificate: bool = false) {
     w.failures += 1
     if corrupt { w.bad = w.bad | (1 << w.mirror) }
+    if certificate { w.certificates = w.certificates | (1 << w.mirror) }
     w.search = Search {}
     w.tried = w.tried | (1 << w.mirror)
+    let retry: Option<u64> = .None
     for _ in 0..count {
         w.mirror = (w.mirror + 1) % count
         if w.bad & (1 << w.mirror) != 0 { continue }
+        if retry.is_none() { retry = .Some(w.mirror) }
+        if w.certificates & (1 << w.mirror) != 0 { continue }
         if w.tried & (1 << w.mirror) != 0 {
-            w.tried = 0
             // A server can reject a combined range yet have one of its
             // pieces. Try each piece separately before declaring failure.
-            if w.extent_pieces > 1 {
-                w.single_until = w.extent_first + w.extent_pieces
-                w.due = now
-                w.phase = .Waiting
-            } else {
-                // Retry a whole-file response on the next cycle, too.
-                w.single_until = 0
-                w.due = now + 15 * SECOND
-                w.phase = .Backoff
-            }
-        } else {
-            w.due = now
-            w.phase = .Waiting
+            if w.extent_pieces <= 1 { break }
+            w.tried = 0
+            w.single_until = w.extent_first + w.extent_pieces
         }
+        w.due = now
+        w.phase = .Waiting
         return
     }
-    w.phase = .Exhausted
+    let .Some(first) = retry else { w.phase = .Exhausted; return }
+    // Retry a whole-file response on the next cycle, too.
+    w.mirror = first
+    w.tried = 0
+    w.single_until = 0
+    w.due = now + 15 * SECOND
+    w.phase = .Backoff
+}
+
+priv fn begin_extent(mut w: WebDownload, first: u64, pieces: u64) {
+    // A peer may have reserved or finished the previous extent between
+    // attempts. Refusals apply only to the same start and length.
+    if w.extent_first != first || w.extent_pieces != pieces { w.tried = 0 }
+    if w.phase == .Backoff { w.certificates = 0 }
+    w.extent_first = first
+    w.extent_pieces = pieces
+    w.phase = .Fetching
 }
 
 priv fn web_verified(mut j: Job, mirror: u64, ok: bool, now: u64, mixed: bool = false) {
@@ -102,6 +127,7 @@ priv fn web_verified(mut j: Job, mirror: u64, ok: bool, now: u64, mixed: bool = 
     // get another turn. A corrupt mirror stays quarantined.
     if ok {
         j.web.tried = 0
+        j.web.certificates = 0
         if j.web.phase == .Backoff {
             j.web.phase = .Waiting
             j.web.due = now
@@ -161,16 +187,9 @@ priv fn web_batch(mut j: Job, mut pool: Pool) -> WebAdmission {
         if size < b.width { break }
     }
     if b.pieces.is_empty() { return .Full(first) }
-    // A peer may have reserved or finished the previous extent between
-    // attempts. Refusals apply only to the same start and length.
-    if j.web.extent_first != first || j.web.extent_pieces != b.pieces.len() {
-        j.web.tried = 0
-        j.web.extent_first = first
-        j.web.extent_pieces = b.pieces.len()
-    }
+    begin_extent(mut j.web, first, b.pieces.len())
     j.next_piece = (first + b.pieces.len()) % count
     next_search(mut j.web.search, j.next_piece, count)
-    j.web.phase = .Fetching
     .Ready(move b)
 }
 

@@ -21,7 +21,7 @@ priv layer LocationCut(cut: u64, retry: u64): std.sys.Fs needs { std.sys.Fs } {
 }
 
 priv fn prepare_location(mut lib: Library, mut e: session.Engine, root: str, physical: bool, name: str = "test")
-    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll }
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, tlsio.Tls }
     fails { std.sys.IoError, std.json.Bad } {
     std.sys.Fs.make_dir_all(lib.state)?
     std.sys.Fs.make_dir_all("$root/source")?

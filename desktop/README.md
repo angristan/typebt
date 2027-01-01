@@ -113,9 +113,10 @@ All discovery options start off. For public torrents, you can enter one
 local peer and one DHT bootstrap address. Each accepts `127.0.0.1:PORT` or
 `[::1]:PORT` (1–65535). The DHT node and any µTP peer must match the address family of the
 daemon’s listener. In download mode,
-**HTTP seeds from torrent** permits loopback HTTP mirrors listed in the
-metadata. Changing the file or link resets discovery options. Switching
-to seed mode clears the HTTP option.
+**HTTP and HTTPS web seeds** permits loopback mirrors listed in the
+metadata. The daemon checks [HTTPS certificates](../docs/compatibility.md#web-seeds)
+using its own trust store. Changing the file or link resets discovery
+options. Switching to seed mode clears the web seed option.
 
 For private torrents, use a torrent file, enable trackers only and leave both addresses blank.
 The daemon checks the metadata when it receives the import. **Discovery**

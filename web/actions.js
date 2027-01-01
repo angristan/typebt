@@ -361,7 +361,7 @@ function add(){
       </div>
       <label class="announce"><input name="announce" type="checkbox">Announce to loopback trackers</label>
       <label class="announce"><input name="pex" type="checkbox">Exchange peers with connected clients</label>
-      <label class="announce" hidden><input name="web_seed" type="checkbox" disabled>Use HTTP web seeds from this torrent</label>
+      <label class="announce" hidden><input name="web_seed" type="checkbox" disabled>Use HTTP and HTTPS web seeds</label>
       <p class="hint" id="source-hint" role="status">Private torrents use trackers only. Leave both addresses blank.</p>
       <p role="alert"></p>
       <div class="modal-end"><button type="button" class="control" data-close>Cancel</button><button class="primary" data-write>Add torrent</button></div>

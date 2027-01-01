@@ -426,11 +426,17 @@ priv fn run_turn(mut e: Engine, timeout_ns: u64)
         wait = service_datagrams(mut e, now, wait)?
     }
     if online && !e.shutting_down { wait = paced_wait(e.pool, wait) }
-    if wait != 0 && !e.exchanges.is_empty() {
+    if wait != 0 && (!e.exchanges.is_empty() || !e.ranges.is_empty()) {
         let before_poll = std.sys.Clock.now()
         for x in e.exchanges {
             if before_poll >= x.deadline { wait = 0; break }
             wait = std.num.min(wait, x.deadline - before_poll)
+        }
+        for p in e.ranges {
+            if p.phase == .Idle || p.phase == .Paused { continue }
+            let due = range_deadline(p)
+            if before_poll >= due { wait = 0; break }
+            wait = std.num.min(wait, due - before_poll)
         }
     }
     let n = std.sys.Poll.wait(mut e.poll, mut e.events, .Some(wait))?

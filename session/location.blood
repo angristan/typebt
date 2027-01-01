@@ -12,7 +12,7 @@ pub fn Job.paused_seed(j: Job) -> bool {
 
 /// Reserve a normal verification turn. Stay paused, without discovery,
 /// peer access or any reusable proof of completion for the new path.
-pub fn Engine.check_candidate(mut e: Engine, i: u64) needs { std.sys.Net, std.sys.Poll }
+pub fn Engine.check_candidate(mut e: Engine, i: u64) needs { std.sys.Net, std.sys.Poll, tlsio.Tls }
     fails { std.sys.IoError } {
     if i >= e.jobs.len() || !e.jobs[i].paused_seed() || e.jobs[i].checking.is_some() {
         fail std.sys.io(.Invalid, "location requires a paused seed")

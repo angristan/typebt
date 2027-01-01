@@ -552,7 +552,8 @@ def discovery(binary, lab, directory, client):
                     check((lab.data / row["name"]).read_bytes() == DATA * 4, "published data mismatch")
                     if row["id"] == web:
                         check(row["web_seed_bytes"] == 4 * BLOCK and row["web_seed_requests"] > 0
-                              and row["web_seed_failures"] == 0, "web seed accounting mismatch")
+                              and row["web_seed_failures"] == 0 and row["web_seed_mirrors"] == 1
+                              and row.get("web_seed_https", 0) == 0, "web seed accounting mismatch")
                     elif row["id"] != digest:
                         lab.request(f"transfers/{row['id']}/remove", post=True)
                 check(lab.snapshot(viewer=True)[0]["id"] == digest, "unexpected Discovery selection")

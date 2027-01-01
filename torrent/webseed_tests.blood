@@ -3,8 +3,14 @@ namespace torrent
 test "web seed requires a canonical numeric HTTP loopback authority and escaped target" {
     assert webseed("http://127.0.0.1")?.address == std.sys.SocketAddr.localhost(80)
     assert webseed("http://[::1]:65535/pub/")?.address == std.sys.SocketAddr.localhost_v6(65535)
+    assert webseed("https://[::1]")?.address == std.sys.SocketAddr.localhost_v6(443)
+    assert webseed("https://127.0.0.1:80/")?.https
+    assert !webseed("http://127.0.0.1:443/")?.https
     let bad: Vec<str> = [
-        "https://127.0.0.1:80/", "http://localhost/", "http://127.1/", "http://127.0.0.2/",
+        "https://localhost/", "https://127.1:80/", "https://127.0.0.2/", "https://127.0.0.1:0/",
+        "https://user@127.0.0.1/", "https://127.0.0.1@host/", "https://[::1]:0443/",
+        "https://[::1]/a#frag", "https://[::1]//host", "https://[::1]/?x=%fg",
+        "http://localhost/", "http://127.1/", "http://127.0.0.2/",
         "http://[::ffff:127.0.0.1]/", "http://::1/", "http://user@127.0.0.1/", "http://127.0.0.1@host/",
         "http://127.0.0.1:0/", "http://[::1]:65536/", "http://127.0.0.1:080/", "http://127.0.0.1:/",
         "http://127.0.0.1//host", "http://127.0.0.1/a#frag", "http://127.0.0.1/a b",
@@ -107,6 +113,11 @@ test "optional url-list retains only bounded distinct eligible public mirrors ou
     assert single.info_hash == both.info_hash && single.resident_cost() < both.resident_cost()
     let private_info = "${info[..info.len() - 1]}7:privatei1ee"
     assert inspect_mirrors("d4:info${private_info}8:url-list${value}e")?.web_seeds.is_empty()
+    let tls = path.replace("http:", "https:")
+    let pair = "l${tls.len()}:${tls}${value}${tls.len()}:${tls}e"
+    let mirrors = inspect_mirrors("d4:info${info}8:url-list${pair}e")?
+    assert mirrors.web_seeds.len() == 2 && mirrors.web_seeds[0].https && !mirrors.web_seeds[1].https
+    assert inspect_mirrors("d4:info${private_info}8:url-list${pair}e")?.web_seeds.is_empty()
     let entries = ""
     for i in 0..100 {
         let root = "$path/$i"

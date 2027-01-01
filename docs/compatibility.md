@@ -20,10 +20,10 @@ whenever the harness establishes the TCP legs or forwards datagrams.
 | [Fast Extension](https://www.bittorrent.org/beps/bep_0006.html) | [Scripted peers](../tests/test_network.py) exercise bilateral negotiation, initial availability, chokes, requests, cancellation, rejection and Allowed Fast. [Daemon tests](../tests/test_daemon.py) exercise endgame races. | Local Allowed Fast generation covers complete seeds over IPv4. |
 | [Metadata exchange](https://www.bittorrent.org/beps/bep_0009.html) and [extension negotiation](https://www.bittorrent.org/beps/bep_0010.html) | [v1](../tests/reference_magnet.py) and [v2/hybrid](../tests/reference_magnet_v2.py) magnet tests fetch from and serve to qBittorrent. A two-socket Python observer relays the v2/hybrid comparisons. [Scripted messages](../tests/test_magnet.py) cover remapping, out-of-order replies and missing layers. | [Daemon imports](../tests/test_daemon_magnet.py) and standalone resolution require an explicit TCP peer. Private metadata serving and implicit tracker or DHT discovery from magnets are disabled. |
 | [Trackers](https://www.bittorrent.org/beps/bep_0015.html) | Local [HTTP and UDP exchanges](../tests/test_network.py) check sender, transaction and lifecycle events. [Tracker tiers](../tests/test_trackers.py) cover failover, minimum intervals and pause. [HTTP](../tests/test_tracker_http.py) and [HTTPS](../tests/test_tracker_https.py) cover chunked bodies, interim responses and private authorization. [UDP tests](../tests/test_tracker_udp.py) check escaped paths and queries over IPv4 and IPv6. | HTTP bodies up to 256 KiB with Content-Length, connection close or HTTP/1.1 chunked framing. [HTTPS requires a trusted IP certificate](#https-trackers). Explicit ports only. No DNS, redirects or compression. |
-| [Private torrents](https://www.bittorrent.org/beps/bep_0027.html) | Import, restoration, tracker authorization and refusal tests in [the daemon suite](../tests/test_daemon.py). Private transfers require tracker opt-in. Tracker switches drop peers. | Manual peers, DHT, PEX and HTTP web seeds are prohibited. No live private tracker has been contacted. |
+| [Private torrents](https://www.bittorrent.org/beps/bep_0027.html) | Import, restoration, tracker authorization and refusal tests in [the daemon suite](../tests/test_daemon.py). Private transfers require tracker opt-in. Tracker switches drop peers. | Manual peers, DHT, PEX and all web seeds are prohibited. No live private tracker has been contacted. |
 | [Peer exchange](https://www.bittorrent.org/beps/bep_0011.html) | [Observed bootstrap connection](../tests/reference_pex.py) in both directions with qBittorrent, independent payload check and fresh disk recheck. | Public transfers, explicit opt-in, bounded contacts, existing peer required. A hybrid offers the v2 upgrade using its v1 identity. |
 | [DHT](https://www.bittorrent.org/beps/bep_0005.html) | [Scripted IPv4 and IPv6 nodes](../tests/test_dht.py) and [a real libtorrent node](../tests/reference_dht.py) test lookup, token exchange, announcement and direct peer connections. Hybrid lookups separate the two swarm hashes. | [Read-only mode](https://www.bittorrent.org/beps/bep_0043.html): TypeBT sends queries and announces to other nodes. It does not answer queries or maintain a public routing table. One explicit same-family bootstrap per job. |
-| [HTTP web seeds](https://www.bittorrent.org/beps/bep_0019.html) | [qBittorrent baseline and TypeBT](../tests/reference_webseed.py) use the same local origin for v1, v2 and hybrid, including escaped paths and a 16 MiB plus 37-byte object. [Fault tests](../tests/test_webseed.py) cover cancellation, stall, corrupt mirrors and partial responses. | One mirror per active batch. A mirror can finish a choked peer's partial piece. No redirect, TLS or content encoding. An HTTP 200 response requires a full-file reservation. |
+| [Web seeds](https://www.bittorrent.org/beps/bep_0019.html) | [qBittorrent and TypeBT](../tests/reference_webseed.py) use the same HTTP and HTTPS fixtures for v1, v2 and hybrid, including escaped paths and a 16 MiB plus 37-byte object. [HTTP](../tests/test_webseed.py) and [HTTPS](../tests/test_webseed_https.py) tests cover failure and recovery. | [Numeric loopback mirrors](#web-seeds) only. One mirror per active batch. A mirror can finish a choked peer's partial piece. No redirects or compressed bodies. |
 | [µTP](https://www.bittorrent.org/beps/bep_0029.html) | [Controlled UDP relay](../tests/reference_utp.py) verifies qBittorrent transfers in both directions under clean and loss profiles. [Local tests](../tests/test_utp.py) cover sequencing, delayed traffic and constrained delivery. | The 1,232-byte UDP payload cap is verified with TypeBT sending. In the libtorrent-sender baseline an oversized 1,241-byte datagram was retransmitted. The reverse capped case remains unresolved. |
 
 [Direct IPv6 TCP tests](../tests/reference_ipv6.py) pair TypeBT with
@@ -197,13 +197,13 @@ assert the lifecycle events TypeBT sends.
   lookup slots. The session allows eight dial attempts and 64 KRPC
   sends per second. The DHT listener
   shares the µTP UDP port when enabled. The TCP listener stays available.
-- **HTTP mirrors:** a job retains up to 64 eligible URLs from at most 256
+- **Web seeds:** a job retains up to 64 eligible URLs from at most 256
   entries. Eight transfers can each hold one batch. The scheduler normally
   combines at most eight pieces and 1 MiB in one file. Larger pieces are
-  handled individually. The session permits 128 HTTP requests per second.
+  handled individually. The session permits 128 mirror requests per second.
   Exhausting a combined range triggers smaller requests. A corrupt mirror
   stays excluded for that attempt. The daemon backs off and retries
-  transient failures. An HTTP-only CLI can exit with failure once it has
+  transient failures. A CLI download relying on mirrors can fail once it has
   exhausted its sources and drained outstanding writes.
 - **Transport:** TCP is the default. `--utp` selects µTP for outbound peer
   connections and enables a UDP listener. TypeBT currently uses at most
@@ -270,6 +270,30 @@ during regular and completion announces. [Transport tests](../session/transport_
 and [short writes](../session/tlsio/stream_tests.blood) check which
 interrupted completions are eligible for retry. This coverage applies
 to tracker traffic only. The local control server still uses HTTP.
+
+### Web seeds
+
+`--web-seed` permits public downloads from the torrent's `url-list`.
+Use `127.0.0.1` or `[::1]`, with an optional port (HTTP defaults to 80,
+HTTPS to 443). Multi-file URLs need a trailing slash before the query.
+TypeBT appends escaped path components and preserves the original
+escaped query. `typebt inspect FILE --json` reports `web_seed_mirrors`
+and, when at least one is eligible, `web_seed_https`. Inspecting metadata
+does not contact a mirror.
+
+Each HTTPS range starts a fresh verified connection under the
+[tracker TLS policy](#https-trackers), including the IP certificate and
+handshake size checks. A failed check sends no GET. A separately listed
+HTTP mirror remains eligible for failover. Each request has a 60-second
+deadline and a four-second stall timeout. While the session download
+limit holds a response, both clocks pause. Decrypted data left in a TLS
+record can resume as soon as the session grants credit.
+
+TypeBT requires a matching `Content-Length` and an exact `Content-Range`
+for a 206 response. It accepts a 200 response from offset zero only when
+it owns the whole file range. A short body fails even with a clean TLS
+close. Piece verification and publication follow the same rules as peer
+downloads.
 
 ## Transport recovery
 

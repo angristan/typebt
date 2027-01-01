@@ -401,7 +401,7 @@ test "snapshot work separates remaining reads, whole commits and buffered upload
     t.web_seed_status = "All mirrors failed verification"
     assert diagnosis(t) == "Saving pieces"
     t.web_seed_status = "Fetching a range"
-    assert diagnosis(t) == "HTTP web seeds"
+    assert diagnosis(t) == "Web seeds"
     t.web_seed = false
     t.peers = 1
     t.state = "seeding"
@@ -689,7 +689,7 @@ test "tracker inspector distinguishes legacy, disabled, active and private PEX" 
     assert left.y + left.h <= counts.y && counts.x + counts.w <= 960.0
 }
 
-test "public import accepts one loopback bootstrap and only downloads use HTTP mirrors" {
+test "public import accepts one loopback bootstrap and only downloads use web seeds" {
     let s = fixture()
     update(mut s, .Open(.AddForm))
     update(mut s, .Metadata("/files/map.torrent"))
@@ -757,6 +757,10 @@ test "compact discovery renders daemon status and counters, private transfers st
     assert dht_facts(t) == "10 queries · 6 replies · 1 dial · 0 timeouts"
     assert t.web_seed && t.web_seed_status == "All mirrors failed verification"
     assert web_facts(t) == "2 mirrors · 14 requests · 1 failure · 16.0 KiB"
+    t.web_seed_https = .Some(1)
+    assert web_facts(t) == "1 HTTPS · 1 HTTP · 14 requests · 1 failure · 16.0 KiB"
+    let bad = extra.replace(r#""web_seed":true"#, r#""web_seed":true,"web_seed_https":3"#)
+    assert decode(example().replace(prefix, bad)).is_none()
     s.data.read_only = true
     update(mut s, .Open(.AddForm))
     update(mut s, .Dht("127.0.0.1:1"))

@@ -71,7 +71,7 @@ test "upload state and download progress remain independent during storage and m
     assert saving.heading == "Saving pieces" && saving.inspect == "files" && saving.upload_state == "no_peers"
     assert !saving.reason.contains("Sending")
     a.io.writes = 0
-    assert j.diagnosis(a).heading == "HTTP web seeds"
+    assert j.diagnosis(a).heading == "Web seeds"
     j.verified_pieces = 1
     assert j.diagnosis(a).heading == "Verifying files"
 }

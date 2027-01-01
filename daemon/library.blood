@@ -44,7 +44,7 @@ priv fn import_bytes(mut lib: Library, mut e: session.Engine, move args: control
     }
     if args.web_seed {
         job.use_web_seed() catch {
-            std.sys.IoError { .. } => return problem(400, "Web seeds require a public download with a usable loopback HTTP URL.")
+            std.sys.IoError { .. } => return problem(400, "Web seeds require a public download with a usable loopback HTTP or HTTPS URL.")
         }
     }
     job.tracking = args.announce

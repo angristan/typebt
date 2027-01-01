@@ -1836,12 +1836,13 @@ test('TypeBT local lab',async t=>{
     await $('#notice').waitFor();
     assert.equal(api.writes[0][1].web_seed,true);
     Object.assign(api.items[0],{private_torrent:false,web_seed:true,web_seed_bytes:524288,web_seed_requests:4,
-      web_seed_failures:1,web_seed_mirrors:2,web_seed_status:hostile,peers:0,peer_list:[],state:'downloading',
-      reason:'Fetching a byte range from an HTTP web seed.'});
+      web_seed_failures:1,web_seed_mirrors:2,web_seed_https:1,web_seed_status:hostile,peers:0,peer_list:[],state:'downloading',
+      reason:'Fetching a byte range from a web seed.'});
     await p.getByText('Inspect sources',{exact:true}).click();
-    await p.getByText('HTTP web seeds',{exact:true}).waitFor();
+    await p.getByText('Web seeds',{exact:true}).waitFor();
     assert.equal(await $('#x').count(),0);
     assert.ok((await $('.tracker').innerText()).includes(hostile));
+    assert.match(await $('.tracker').innerText(),/1 HTTPS · 1 HTTP/);
     assert.match(await $('.tracker').innerText(),/Mirrors: 2 · Requests: 4 · Failures: 1/);
     await $('#add').click();
     await $('[name=mode]').selectOption('download');

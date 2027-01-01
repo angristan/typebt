@@ -16,6 +16,9 @@ priv linear struct WebPipe {
     generation: u64
     batch: WebBatch
     fd: Option<std.os.Fd> = .None
+    tls: tlsio.Stream = tlsio.Stream.off()
+    writable: bool = false
+    buffered: bool = false
     token: u64 = 0
     phase: RangePhase = .Idle
     tx: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -34,12 +37,18 @@ priv linear struct WebPipe {
 
 priv fn web_error() -> std.sys.IoError { std.sys.io(.Invalid, "web seed range") }
 
-priv fn close_web(move p: WebPipe) needs { std.sys.Net } {
-    let WebPipe { fd, .. } = move p
+priv fn range_deadline(p: WebPipe) -> u64 { std.num.min(p.deadline, p.progress + WEB_STALL) }
+
+priv fn close_web(move p: WebPipe) needs { std.sys.Net, tlsio.Tls } {
+    let WebPipe { fd, tls, .. } = move p
+    tls.close()
     if move fd is .Some(sock) { std.sys.Net.close_quiet(move sock) }
 }
 
-priv fn close_range(mut p: WebPipe, mut poll: std.sys.Poller, mut dropped: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn close_range(mut p: WebPipe, mut poll: std.sys.Poller, mut dropped: u64) needs { std.sys.Net, std.sys.Poll, tlsio.Tls } {
+    let tls = std.mem.replace(mut p.tls, tlsio.Stream.off())
+    tls.close()
+    p.buffered = false
     let current = std.mem.replace(mut p.fd, .None)
     if move current is .Some(fd) {
         if p.phase != .Paused && (try std.sys.Poll.deregister_fd(mut poll, fd.borrow())).is_err() { dropped += 1 }
@@ -49,9 +58,9 @@ priv fn close_range(mut p: WebPipe, mut poll: std.sys.Poller, mut dropped: u64) 
     p.phase = .Idle
 }
 
-priv fn start_range(mut p: WebPipe, mut poll: std.sys.Poller, policy: swarmnet.Policy,
+priv fn start_range(mut p: WebPipe, mut poll: std.sys.Poller, policy: swarmnet.Policy, mut client: tlsio.Client,
     j: Job, span: torrent.Span, token: u64, now: u64)
-    needs { std.sys.Net, std.sys.Poll, swarmnet.Device } fails { std.sys.IoError, swarmnet.BindingError } {
+    needs { std.sys.Net, std.sys.Poll, swarmnet.Device, tlsio.Tls } fails { std.sys.IoError, swarmnet.BindingError } {
     let seed = j.meta.web_seeds[j.web.mirror]
     if !allowed_peer(seed.address) || j.meta.private_torrent { fail web_error() }
     p.tx = torrent.webseed_request(seed, j.meta, span.file, span.offset, span.length) catch { _ => fail web_error() }
@@ -61,7 +70,12 @@ priv fn start_range(mut p: WebPipe, mut poll: std.sys.Poller, policy: swarmnet.P
         .InProgress { fd } => (move fd, RangePhase.Connecting)
     }
     errdefer std.sys.Net.close_quiet(move fd)
+    let tls = if seed.https { client.open(seed.address.ip())? } else { tlsio.Stream.off() }
+    errdefer tls.close()
     std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: token }, std.sys.Interest.of(.Writable))?
+    let inactive = std.mem.replace(mut p.tls, move tls)
+    inactive.close()
+    p.writable = true
     let prior = std.mem.replace(mut p.fd, .Some(move fd))
     if move prior is .Some(old) { std.sys.Net.close_quiet(move old) }
     p.token = token
@@ -102,14 +116,14 @@ priv fn read_range(mut p: WebPipe, previous: u64) fails { std.sys.IoError } {
     p.rx.clear()
 }
 
-priv fn range_io(mut p: WebPipe, mut poll: std.sys.Poller, mut dropped: u64, event: std.sys.PollEvent, now: u64)
-    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+priv fn range_io(mut p: WebPipe, mut poll: std.sys.Poller, mut dropped: u64, now: u64)
+    needs { std.sys.Net, std.sys.Poll, tlsio.Tls } fails { std.sys.IoError, tlsio.CertificateError } {
     let .Some(fd) = p.fd else { fail web_error() }
-    if event.error || (event.hangup && !event.readable) { fail web_error() }
     if p.phase == .Connecting {
         std.sys.Net.connect_finish(fd)?
         p.phase = .Sending
     }
+    if p.phase == .Sending && p.tls.enabled() { p.phase = .Headers }
     if p.phase == .Sending {
         let n = std.sys.Net.send_from(fd, p.tx, p.sent) catch {
             std.sys.IoError { kind: .WouldBlock, .. } => return
@@ -119,6 +133,7 @@ priv fn range_io(mut p: WebPipe, mut poll: std.sys.Poller, mut dropped: u64, eve
         p.sent += n
         if p.sent == p.tx.len() {
             p.phase = .Headers
+            p.writable = false
             std.sys.Poll.modify_fd(mut poll, fd.borrow(), std.sys.Token { raw: p.token }, interests(false))?
         }
         p.progress = now
@@ -128,14 +143,29 @@ priv fn range_io(mut p: WebPipe, mut poll: std.sys.Poller, mut dropped: u64, eve
     // any bytes following the delimiter in the bounded header read.
     let limit = if p.phase == .Headers { torrent.WEBSEED_HEAD_LIMIT + 4 - p.rx.len() }
         else if p.deferred != 0 { std.num.min(READ_QUANTUM, p.left) } else { READ_QUANTUM }
-    let n = std.sys.Net.recv_upto(fd, mut p.rx, limit) catch {
-        std.sys.IoError { kind: .WouldBlock, .. } => return
-        err => fail err
+    let previous = p.rx.len()
+    let ended = false
+    if p.tls.enabled() {
+        let step = p.tls.advance(fd, p.tx, mut p.rx, limit)?
+        p.buffered = step == .Full
+        let writing = step == .Write
+        if p.writable != writing {
+            let interest = if writing { std.sys.Interest.of(.Writable) } else { interests(false) }
+            std.sys.Poll.modify_fd(mut poll, fd.borrow(), std.sys.Token { raw: p.token }, interest)?
+            p.writable = writing
+        }
+        ended = step == .End
+        if p.rx.len() == previous && !ended { return }
+    } else {
+        let n = std.sys.Net.recv_upto(fd, mut p.rx, limit) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return
+            err => fail err
+        }
+        if n == 0 { fail web_error() }
     }
-    if n == 0 { fail web_error() }
-    let previous = p.rx.len() - n
     read_range(mut p, previous)?
     if p.phase == .RetryFile { return }
+    if ended && (p.left != 0 || p.deferred != 0) { fail web_error() }
     p.progress = now
     if p.left > 0 { return }
     if p.deferred == 0 { close_range(mut p, mut poll, mut dropped) }
@@ -150,7 +180,8 @@ priv fn range_io(mut p: WebPipe, mut poll: std.sys.Poller, mut dropped: u64, eve
 priv fn resume_range(mut p: WebPipe, mut poll: std.sys.Poller, n: u64, now: u64)
     needs { std.sys.Poll } fails { std.sys.IoError } {
     let .Some(fd) = p.fd else { fail web_error() }
-    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: p.token }, interests(false))?
+    let interest = if p.writable { std.sys.Interest.of(.Writable) } else { interests(false) }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: p.token }, interest)?
     // Only the time waiting on our own limit is exempt from both timeouts.
     p.deadline += now - p.progress
     p.progress = now

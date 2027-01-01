@@ -44,3 +44,47 @@ test "a web seed remains quarantined when a combined request falls back to one p
     web_failed(mut w, 3, 18, true)
     assert w.phase == .Exhausted && w.bad == 7
 }
+
+test "mirror certificate failures expire after backoff while corrupt mirrors stay excluded" {
+    let w = WebDownload { mirrors: 3, extent_pieces: 2, phase: .Fetching }
+    web_failed(mut w, 3, 10, true)
+    web_failed(mut w, 3, 12, false, true)
+    web_failed(mut w, 3, 14, false, true)
+    assert w.untrusted() && w.mirror == 1 && w.due == 14 + 15 * SECOND
+    begin_extent(mut w, 0, 2)
+    assert w.certificates == 0 && w.bad == 1
+    web_failed(mut w, 3, w.due, false)
+    assert w.phase == .Waiting && w.mirror == 2
+}
+
+test "a ready HTTPS web seed cannot write after a stall or request deadline" {
+    provide { std.sys.Host, NoDevice, tlsio.Tls } {
+        let addr = std.sys.SocketAddr.localhost(0)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "https://127.0.0.1:${std.sys.Net.local_port(listener)?}/file"
+        for timeout in [WEB_STALL, WEB_DEADLINE] {
+            let e = Engine.open(addr)?
+            defer { let _ = try e.close() }
+            let j = mirror_fixture()?
+            j.id = j.meta.id()
+            j.meta.web_seeds.push(torrent.webseed(url)?)
+            j.use_web_seed()?
+            e.add(move j)?
+            let _ = service_web(mut e, SECOND, SECOND)?
+            assert e.ranges.len() == 1
+            assert std.sys.Poll.wait(mut e.poll, mut e.events, .Some(SECOND))? == 1
+            let fd = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move fd)
+            std.sys.Net.set_nonblocking(fd, true)?
+            let event = e.events[0]
+            // Otherwise a stall could mask a missing hard deadline.
+            if timeout == WEB_DEADLINE { e.ranges[0].progress = timeout }
+            dispatch_web(mut e, event, SECOND + timeout)
+            assert e.ranges.is_empty() && e.jobs[0].web.failures == 1
+            assert e.pool.slots == 0 && e.pool.reserved == 0
+            let wire = std.bytes.Bytes.new()
+            assert std.sys.Net.recv_upto(fd, mut wire, 256)? == 0
+        }
+    }
+}

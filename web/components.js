@@ -326,7 +326,8 @@ function sourcesBody(t){
     ${t.dht?`<h3>DHT</h3><p>${esc(t.dht_status)}</p>
       <p>Queries: ${count(t.dht_queries)} · Replies: ${count(t.dht_replies)}<br>Timeouts: ${count(t.dht_timeouts)} · Connection attempts: ${count(t.dht_dials)}</p>`:''}
     </div>
-    ${t.web_seed?`<div><h3>HTTP web seeds</h3><p>${esc(t.web_seed_status)} · ${bytes(t.web_seed_bytes)} received</p>
+    ${t.web_seed?`<div><h3>Web seeds</h3><p>${esc(t.web_seed_status)} · ${bytes(t.web_seed_bytes)} received</p>
+      ${t.web_seed_https===undefined?'':`<p>${count(t.web_seed_https)} HTTPS · ${count(t.web_seed_mirrors-t.web_seed_https)} HTTP</p>`}
       <p>Mirrors: ${count(t.web_seed_mirrors)} · Requests: ${count(t.web_seed_requests)} · Failures: ${count(t.web_seed_failures)}</p></div>`:''}
     </div>`;
 }

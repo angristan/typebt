@@ -57,12 +57,7 @@ priv fn assist_web(mut e: Engine, i: u64, job: u64, index: u64) {
     let batch = assist_batch(mut e.peers[i].data, e.jobs[job], index)
     let _ = e.web.waiting.clear(job)
     if e.web.blocked == .Some(job) { e.web.blocked = .None }
-    if e.jobs[job].web.extent_first != index || e.jobs[job].web.extent_pieces != 1 {
-        e.jobs[job].web.tried = 0
-    }
-    e.jobs[job].web.extent_first = index
-    e.jobs[job].web.extent_pieces = 1
-    e.jobs[job].web.phase = .Fetching
+    begin_extent(mut e.jobs[job].web, index, 1)
     e.ranges.push_linear(WebPipe {
         id: e.jobs[job].id.clone(), generation: e.jobs[job].generation, batch: move batch
     })

@@ -51,6 +51,7 @@ priv fn describe(meta: torrent.Meta, json: bool) needs { std.sys.Stdio } fails {
         out.push_str(",\"total_bytes\":${meta.total},\"piece_length\":${meta.piece_length},\"pieces\":$pieces")
         out.push_str(",\"last_piece_length\":$last,\"multi\":${meta.multi},\"private\":${meta.private_torrent}")
         out.push_str(",\"web_seed_mirrors\":${meta.web_seeds.len()}")
+        if !meta.web_seeds.is_empty() { out.push_str(",\"web_seed_https\":${meta.https_mirrors()}") }
         out.push_str(",\"tracker_tiers\":${meta.tiers.len()},\"trackers\":${meta.tracker_count()},\"files\":[")
         for i in 0..meta.files.len() {
             if i > 0 { out.push_byte(',') }
@@ -70,7 +71,10 @@ priv fn describe(meta: torrent.Meta, json: bool) needs { std.sys.Stdio } fails {
         std.sys.Stdio.write_out("Pieces     $pieces × ${meta.piece_length} bytes (last: $last)\n")?
     }
     std.sys.Stdio.write_out("Trackers   ${meta.tracker_count()} in ${meta.tiers.len()} tiers\n")?
-    if !meta.web_seeds.is_empty() { std.sys.Stdio.write_out("Web seeds  ${meta.web_seeds.len()} eligible HTTP mirrors\n")? }
+    if !meta.web_seeds.is_empty() {
+        let secure = meta.https_mirrors()
+        std.sys.Stdio.write_out("Web seeds  $secure HTTPS, ${meta.web_seeds.len() - secure} HTTP\n")?
+    }
     for entry in meta.files {
         let tag = if entry.padding { " (padding)" } else { "" }
         std.sys.Stdio.write_out("  ${entry.length}\t${entry.path}$tag\n")?

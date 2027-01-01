@@ -35,9 +35,11 @@ LIMIT = 25
 
 
 @contextmanager
-def process(args, home, *, stdout=subprocess.DEVNULL):
+def process(args, home, *, stdout=subprocess.DEVNULL, ca=None):
     # No inherited client settings, proxy variables, credentials or profile.
     env = {"HOME": str(home), "PATH": os.environ["PATH"], "TMPDIR": str(home)}
+    if ca is not None:
+        env["SSL_CERT_FILE"] = str(ca)
     with subprocess.Popen(args, cwd=home, env=env, stdin=subprocess.DEVNULL,
                           stdout=stdout, stderr=subprocess.DEVNULL) as child:
         try:

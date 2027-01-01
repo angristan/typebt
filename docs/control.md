@@ -108,8 +108,9 @@ endpoints and `false` for switches:
   Configure its trust store on the daemon host.
 - `pex` negotiates public peer exchange with connected peers. It needs a
   first peer from another source.
-- `web_seed` enables eligible HTTP `url-list` mirrors for a public download.
-  Enabling it requires at least one usable URL.
+- `web_seed` enables eligible HTTP and HTTPS `url-list` mirrors for a public
+  download. It requires at least one usable URL. The daemon checks
+  [mirror certificates and ranges](compatibility.md#web-seeds).
 - `dht` names a single bootstrap node, for example `127.0.0.1:6881` or
   `[::1]:6881`. It must be in the peer listener's address family and
   distinct from that listener. Lookups and announcements use UDP on the
@@ -227,7 +228,7 @@ typebt files "$id" --state "$state"
 typebt resume "$id" --state "$state" --version "$new_version"
 ```
 
-Each peer or HTTP mirror picks the highest priority among pieces it can
+Each peer or web seed picks the highest priority among pieces it can
 serve that are still missing and unreserved. A piece shared by several
 files uses the highest priority among included files. Fast suggestions
 break ties. An unavailable high-priority file cannot stall the others.
@@ -498,7 +499,7 @@ remaining queued requests for peers supporting BEP 6 or BEP 52.
 On download, a Fast or v2 peer that chokes us still owes a reply to each
 request it received. The 30-second progress timeout covers unanswered
 requests. When none remain, TypeBT can keep a partial piece and hand its
-buffer to another compatible peer or an HTTP mirror. The mirror requests
+buffer to another compatible peer or a web seed. The mirror requests
 missing ranges. If it returns a whole file, a retry from offset zero
 requires room for that entire file within the reservation. The retry
 keeps blocks already received, even where the response overlaps them.
@@ -721,7 +722,7 @@ the clients then build a local four-lane chart from snapshots.
 - `upload_limited` and `download_limited` appear as `true` on a transfer
   or peer while work is waiting for session credit in that direction.
   `upload_limited` also includes waits for a rate-limited upload slot.
-  Both can appear together. HTTP waits appear on the transfer and set
+  Both can appear together. Web seed waits appear on the transfer and set
   `web_seed_status` to `Waiting for download credit`. Other peers may
   still be moving data. A configured limit alone sets neither flag.
 - `peers` counts handshaken peers; `connecting` counts unfinished handshakes
@@ -748,6 +749,12 @@ the clients then build a local four-lane chart from snapshots.
   A DHT reply can be a protocol error. A confirmed announce means a node
   accepted the endpoint; it says nothing about peer demand. Snapshots omit
   mirror URLs, tracker URLs, bootstrap addresses and DHT tokens.
+- With `web_seed: true`, `web_seed_mirrors` counts all eligible mirrors and
+  `web_seed_https` counts the HTTPS subset. Older daemons omit the subset.
+  These counts describe the available sources. A mixed list can deliver
+  data over either protocol. `web_seed_bytes` counts accepted body bytes
+  before piece verification, including partial responses and retries.
+  It excludes headers, TLS traffic and virtual padding.
 - Small sessions include file details inline for torrents with at most
   eight entries. For more than 64 transfers, or for a longer file list,
   `files_deferred: true` accompanies `files: []`. Request offset zero,

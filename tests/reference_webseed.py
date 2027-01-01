@@ -1,6 +1,6 @@
-"""Offline BEP 19 comparison: tests/reference_webseed.py baseline | build/typebt.
+"""Offline BEP 19 comparison: tests/reference_webseed.py baseline | build/typebt [--https].
 
-The only source of payload bytes is the loopback HTTP server. The local
+The only source of payload bytes is the loopback HTTP(S) server. The local
 tracker supplies no peers. Recheck with a new profile and no web seed.
 """
 
@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import reference_clients as clients
 from lab import HOST, Fixture, bencode, check
 from reference_v2 import Torrent, qb
+from tls_lab import TLSListener, certificates
 
 PREFIX = "/seed%20files/"
 
@@ -92,14 +93,23 @@ class Origin(ThreadingHTTPServer):
         TCPServer.server_bind(self)
         self.server_name, self.server_port = self.server_address
 
-    def __init__(self, sample, direct):
+    def __init__(self, sample, direct, context):
         super().__init__((HOST, 0), Handler)
         self.paths = {(PREFIX + ("object%20one" if direct else quote(path.as_posix()))): data
                       for path, data in sample.files.items()}
         target = next(iter(self.paths)) if direct else PREFIX
-        self.url = f"http://{HOST}:{self.server_port}{target}"
+        self.listener = TLSListener(self.socket, context) if context else self.socket
+        scheme = "https" if context else "http"
+        self.url = f"{scheme}://{HOST}:{self.server_port}{target}"
         self.delivered = []
         self.errors = []
+
+    def get_request(self):
+        try:
+            return self.listener.accept()
+        except OSError as exc:
+            self.errors.append(f"accept failed: {exc}")
+            raise
 
     def handle_error(self, request, client_address):
         self.errors.append("HTTP handler error: " + type(sys.exc_info()[1]).__name__)
@@ -170,8 +180,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def webseed(sample, direct):
-    with Origin(sample, direct) as server:
+def webseed(sample, direct, context):
+    with Origin(sample, direct, context) as server:
         thread = threading.Thread(target=server.serve_forever, args=(0.02,))
         thread.start()
         try:
@@ -181,7 +191,7 @@ def webseed(sample, direct):
             thread.join()
 
 
-def run(binary, kind, single, direct=False):
+def run(binary, kind, single, direct=False, *, https=False):
     sample = Sample(kind, single, direct)
     label = "direct" if direct else ("single" if single else "multi")
     print(f"{kind} {label}", flush=True)
@@ -189,18 +199,19 @@ def run(binary, kind, single, direct=False):
         base = Path(tmp)
         dest = base / "empty"
         dest.mkdir()
-        with webseed(sample, direct) as origin:
+        ca, context, _ = certificates(base) if https else (None, None, None)
+        with webseed(sample, direct, context) as origin:
             url = origin.url.encode()
             sample.meta[b"url-list"] = url if single else [url]
             if binary:
                 meta = base / "web.torrent"
                 meta.write_bytes(bencode(sample.meta))
-                with clients.process([binary, "download", meta, dest, "--web-seed"], base) as proc:
+                with clients.process([binary, "download", meta, dest, "--web-seed"], base, ca=ca) as proc:
                     status = proc.wait(timeout=clients.LIMIT)
                     origin.healthy()
                     check(status == 0, f"TypeBT exited {status} after {len(origin.delivered)} GETs")
             else:
-                with qb(base, sample, dest, False) as (proc, _, _, records):
+                with qb(base, sample, dest, False, ca=ca) as (proc, _, _, records):
                     # A small transfer can finish without a distinct completed
                     # announce. Require the exact payload and a separate rehash.
                     def received():
@@ -226,6 +237,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", help="baseline or path to TypeBT")
     parser.add_argument("--kind", choices=("v1", "v2", "hybrid"))
+    parser.add_argument("--https", action="store_true", help="serve web seeds with ephemeral TLS")
     args = parser.parse_args()
     binary = None if args.binary == "baseline" else Path(args.binary).resolve(strict=True)
     failures = 0
@@ -236,7 +248,7 @@ def main():
             cases.append((True, True))
         for single, direct in cases:
             try:
-                run(binary, kind, single, direct)
+                run(binary, kind, single, direct, https=args.https)
             except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
                 print(f"  FAIL: {exc}", flush=True)
                 failures += 1

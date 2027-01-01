@@ -118,7 +118,7 @@ priv fn location_ack(ticket: str) -> Reply {
 }
 
 priv fn finish_location(mut lib: Library, mut e: session.Engine, i: u64, move w: LocationWork, result: LocationOutcome)
-    needs { std.sys.Net, std.sys.Poll } {
+    needs { std.sys.Net, std.sys.Poll, tlsio.Tls } {
     e.suspend(i)
     e.jobs[i].action_version = move w.finish
     lib.locations.insert(w.admission, LocationResult {
@@ -128,7 +128,7 @@ priv fn finish_location(mut lib: Library, mut e: session.Engine, i: u64, move w:
 }
 
 priv fn cancel_location(mut lib: Library, mut e: session.Engine, i: u64) -> Reply
-    needs { std.sys.Net, std.sys.Poll } {
+    needs { std.sys.Net, std.sys.Poll, tlsio.Tls } {
     let conflict = "No check in progress for this transfer."
     let .Some(current) = lib.relocation else { return problem(409, conflict) }
     if current.view().admission != e.jobs[i].admission() { return problem(409, conflict) }
@@ -155,7 +155,7 @@ priv fn retry_location(mut lib: Library, mut e: session.Engine, i: u64) -> Reply
 }
 
 priv fn change_location(mut lib: Library, mut e: session.Engine, id: str, body: [u8]) -> Reply
-    needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll } {
+    needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, tlsio.Tls } {
     let edit = std.json.decode_bytes<control.LocationChange>(body) catch {
         std.json.Bad {} => return problem(400, "Supply the operation, root and current transfer version.")
     }
@@ -235,7 +235,7 @@ priv fn check_location(mut j: session.Job, source: str, mut w: LocationWork) -> 
 }
 
 priv fn advance_location(mut lib: Library, mut e: session.Engine, i: u64)
-    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, storage.PublishPosix }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, storage.PublishPosix, tlsio.Tls }
     fails { std.sys.IoError } {
     let active = std.mem.replace(mut lib.relocation, .None)
     let .Some(boxed) = move active else { fail std.sys.io(.Invalid, "missing location check") }

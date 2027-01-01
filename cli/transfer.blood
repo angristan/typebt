@@ -121,7 +121,8 @@ priv fn transfer(args: [str]) -> u8
         reported_udp = unavailable
         if opts.web_seed && opts.dht.is_empty() && !opts.announce && opts.target.is_none() && !opts.pex &&
             engine.web_stalled(0) {
-            std.sys.Stdio.eprintln("typebt: no working HTTP web seed")
+            std.sys.Stdio.eprintln(if engine.jobs[0].web.untrusted() { "typebt: web seed certificate verification failed" }
+                else { "typebt: no working web seed" })
             status = 1
             break
         }

@@ -5,12 +5,13 @@ pub const WEBSEED_HEAD_LIMIT: u64 = 16 * 1024
 @derive(Eq)
 pub struct WebSeed {
     pub address: std.sys.SocketAddr
+    pub https: bool
     priv path: str
     priv suffix: str
 }
 
 // BEP 19 permits a byte string or a list outside info. Only retain usable,
-// distinct HTTP mirrors. Unknown schemes and unsupported authorities must
+// distinct HTTP and HTTPS mirrors. Unsupported schemes and authorities must
 // not prevent reading a torrent with peer delivery. Private torrents never
 // expose a second discovery or download path.
 priv const MIRROR_LIMIT: u64 = 64
@@ -39,20 +40,28 @@ priv fn webseed_cost(seed: WebSeed) -> u64 {
     192 + 2 * (seed.path.len() + seed.suffix.len())
 }
 
+pub fn Meta.https_mirrors(m: Meta) -> u64 {
+    let n: u64 = 0
+    for seed in m.web_seeds { if seed.https { n += 1 } }
+    n
+}
+
 /// Preserve the escaped path and query verbatim. Check the original authority
 /// separately so URL normalization cannot turn an alias into a permitted host.
 pub fn webseed(url: str) -> WebSeed fails { Error } {
-    if url.len() > 4096 || !url.starts_with("http://") { fail invalid(0, "invalid web seed URL") }
+    let https = url.starts_with("https://")
+    if url.len() > 4096 || (!https && !url.starts_with("http://")) { fail invalid(0, "invalid web seed URL") }
     let parsed = std.url.parse(url) catch { _ => fail invalid(0, "invalid web seed URL") }
-    let port = parsed.port ?? 80
+    let port = parsed.port ?? (if https { 443 } else { 80 })
+    let from: u64 = if https { 8 } else { 7 }
     let query = url.find("?") ?? url.len()
-    let slash = std.num.min(url.find_from("/", 7) ?? url.len(), query)
-    let authority = url[7..slash].clone()
+    let slash = std.num.min(url.find_from("/", from) ?? url.len(), query)
+    let authority = url[from..slash].clone()
     let extra = if parsed.port.is_some() { ":$port" } else { "" }
     if port == 0 || parsed.fragment.is_some() { fail invalid(0, "invalid web seed URL") }
     let address = if authority == "127.0.0.1$extra" { std.sys.SocketAddr.localhost(port) }
         else if authority == "[::1]$extra" { std.sys.SocketAddr.localhost_v6(port) }
-        else { fail invalid(7, "expected loopback web seed") }
+        else { fail invalid(from, "expected loopback web seed") }
     for i in slash..url.len() {
         let c = url.byte(i)
         if c == '%' {
@@ -65,7 +74,7 @@ pub fn webseed(url: str) -> WebSeed fails { Error } {
     }
     let path = if slash == query { "/" } else { url[slash..query].clone() }
     if path.starts_with("//") { fail invalid(slash, "ambiguous web seed path") }
-    WebSeed { address, path: move path, suffix: url[query..].clone() }
+    WebSeed { address, https, path: move path, suffix: url[query..].clone() }
 }
 
 priv fn webseed_end(start: u64, length: u64, total: u64) -> u64 fails { Error } {

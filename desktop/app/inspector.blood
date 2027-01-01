@@ -38,7 +38,7 @@ priv fn add_form(s: State, mut v: ui.View<Msg>) {
         if !magnet { discovery_toggle(s, mut v, "announce", "Trackers", s.announce, .Announce) }
         discovery_toggle(s, mut v, "pex", "Peer exchange", s.pex, .Pex)
         if magnet { label(mut v, "DHT and peer exchange start after verification.", 13.0, s.colors.muted) }
-        else if !s.seed { discovery_toggle(s, mut v, "web", "HTTP seeds from torrent", s.web_seed, .WebSeed) }
+        else if !s.seed { discovery_toggle(s, mut v, "web", "HTTP and HTTPS web seeds", s.web_seed, .WebSeed) }
     }
     let policy = if magnet { "Public torrents only. Tracker hints and web seeds are ignored." }
         else { "Private torrents: turn on trackers only. Leave both addresses blank." }
@@ -110,7 +110,8 @@ priv fn dht_facts(t: Transfer) -> str {
 }
 
 priv fn web_facts(t: Transfer) -> str {
-    let mirrors = if t.web_seed_mirrors == 1 { "1 mirror" } else { "${t.web_seed_mirrors} mirrors" }
+    let mirrors = if t.web_seed_https is .Some(n) && n <= t.web_seed_mirrors { "$n HTTPS · ${t.web_seed_mirrors - n} HTTP" }
+        else if t.web_seed_mirrors == 1 { "1 mirror" } else { "${t.web_seed_mirrors} mirrors" }
     let requests = if t.web_seed_requests == 1 { "1 request" } else { "${t.web_seed_requests} requests" }
     let failures = if t.web_seed_failures == 1 { "1 failure" } else { "${t.web_seed_failures} failures" }
     "$mirrors · $requests · $failures · ${bytes(t.web_seed_bytes)}"
@@ -136,7 +137,7 @@ priv fn discovery_details(s: State, t: Transfer, mut v: ui.View<Msg>) {
             rule(s, mut v, "web-line")
             let web = if !t.web_seed { "Off" } else if t.web_seed_status.is_empty() { "Enabled" } else { t.web_seed_status.clone() }
             discovery_row(s, mut v, "web", DiscoveryRow {
-                name: "HTTP web seeds", status: move web, facts: if t.web_seed { web_facts(t) } else { "" }
+                name: "Web seeds", status: move web, facts: if t.web_seed { web_facts(t) } else { "" }
             })
         }
     }

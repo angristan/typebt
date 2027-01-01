@@ -34,7 +34,7 @@ class WebSeed(DaemonHarness):
         self.content = hashlib.shake_256(b"webseed").digest(5 * 16384 + 93)
         self.dest = self.data / "example"
 
-    def metadata(self, servers, *, content=None, size=16384, private=False, name="example"):
+    def metadata(self, servers, *, content=None, size=16384, private=False, name="example", url_for=url):
         payload = self.content if content is None else content
         info = {b"name": name.encode(), b"piece length": size, b"length": len(payload),
                 b"pieces": b"".join(hashlib.sha1(payload[i:i + size]).digest()
@@ -43,7 +43,7 @@ class WebSeed(DaemonHarness):
             info[b"private"] = 1
         self.hash = hashlib.sha1(bencode(info)).hexdigest()
         self.meta.write_bytes(bencode({b"info": info, b"announce": b"http://127.0.0.1:1/announce",
-                                      b"url-list": [url(server) for server in servers]}))
+                                      b"url-list": [url_for(server) for server in servers]}))
 
     @contextmanager
     def accept(self, server, *, path="/files?key=do-not-log", timeout=4):
@@ -120,6 +120,7 @@ class WebSeed(DaemonHarness):
             self.assertEqual(self.send(servers[-1]), (0, n))
             t = self.transfer("seeding")
             self.assertEqual(t["web_seed_mirrors"], 5)
+            self.assertEqual(t["web_seed_https"], 0)
             self.assertEqual(t["web_seed_status"], "Download complete")
             self.assertEqual(t["web_seed_failures"], 4)
             self.assertEqual(t["hash_failures"], 0)

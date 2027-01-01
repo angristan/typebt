@@ -82,7 +82,8 @@ priv fn web_admit(mut e: Engine, now: u64) {
     if turns > 16 { e.web.due = std.num.min(e.web.due, now + SECOND / 20) }
 }
 
-priv fn web_abort(mut e: Engine, pos: u64, failed: bool, now: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn web_abort(mut e: Engine, pos: u64, failed: bool, now: u64, certificate: bool = false)
+    needs { std.sys.Net, std.sys.Poll, tlsio.Tls } {
     let p = e.ranges.swap_remove(pos) catch { std.NotFound {} => return }
     defer close_web(move p)
     close_range(mut p, mut e.poll, mut e.dropped)
@@ -95,12 +96,12 @@ priv fn web_abort(mut e: Engine, pos: u64, failed: bool, now: u64) needs { std.s
         // Retry this extent on the next mirror before rotating to another.
         e.jobs[i].next_piece = p.batch.first
         let count = e.jobs[i].meta.web_seeds.len()
-        web_failed(mut e.jobs[i].web, count, now, false)
+        web_failed(mut e.jobs[i].web, count, now, false, certificate)
         web_wake(mut e.web, i)
     }
 }
 
-priv fn cancel_web(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn cancel_web(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Poll, tlsio.Tls } {
     let _ = e.web.waiting.clear(index)
     if e.web.blocked == .Some(index) {
         e.web.blocked = .None
@@ -115,24 +116,40 @@ priv fn cancel_web(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Poll 
     reset_web(mut e.jobs[index].web)
 }
 
-priv fn dispatch_web(mut e: Engine, event: std.sys.PollEvent, now: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn drive_range(mut e: Engine, pos: u64, job: u64, now: u64) needs { std.sys.Net, std.sys.Poll, tlsio.Tls } {
+    let before = e.ranges[pos].batch.filled
+    let certificate = false
+    let failed = try {
+        range_io(mut e.ranges[pos], mut e.poll, mut e.dropped, now)?
+        false
+    } catch {
+        tlsio.CertificateError {} => { certificate = true; true }
+        std.sys.IoError {} => true
+    }
+    // Include a valid partial body preceding a premature authenticated
+    // close. Header bytes, handshake records and alerts are never payload.
+    let n = e.ranges[pos].batch.filled - before
+    e.jobs[job].web.received += n
+    e.jobs[job].rates.downloaded += n
+    if failed {
+        web_abort(mut e, pos, true, now, certificate)
+    } else if e.ranges[pos].phase == .RetryFile {
+        close_range(mut e.ranges[pos], mut e.poll, mut e.dropped)
+        retry_file(mut e.ranges[pos])
+    }
+}
+
+priv fn dispatch_web(mut e: Engine, event: std.sys.PollEvent, now: u64) needs { std.sys.Net, std.sys.Poll, tlsio.Tls } {
     for pos in 0..e.ranges.len() {
         if e.ranges[pos].token != event.token.raw || e.ranges[pos].phase == .Idle || e.ranges[pos].phase == .Paused { continue }
         let .Some(job) = e.find(e.ranges[pos].id) else { return }
         if e.ranges[pos].generation != e.jobs[job].generation || !e.jobs[job].active() { return }
-        let before = e.ranges[pos].batch.filled
-        if (try range_io(mut e.ranges[pos], mut e.poll, mut e.dropped, event, now)).is_err() {
+        // The socket may have become ready just as the poll timed out.
+        if now >= range_deadline(e.ranges[pos]) || event.error || (event.hangup && !event.readable) {
             web_abort(mut e, pos, true, now)
             return
         }
-        if e.ranges[pos].phase == .RetryFile {
-            close_range(mut e.ranges[pos], mut e.poll, mut e.dropped)
-            retry_file(mut e.ranges[pos])
-            return
-        }
-        let n = e.ranges[pos].batch.filled - before
-        e.jobs[job].web.received += n
-        e.jobs[job].rates.downloaded += n
+        drive_range(mut e, pos, job, now)
         return
     }
 }
@@ -150,7 +167,7 @@ priv fn web_credit(mut b: Pacer, mut p: WebPipe, bytes: u64, now: u64) -> u64 {
 }
 
 priv fn service_web(mut e: Engine, now: u64, maximum: u64) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, swarmnet.Device } fails { swarmnet.BindingError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, swarmnet.Device, tlsio.Tls } fails { swarmnet.BindingError } {
     web_admit(mut e, now)
     let wait = maximum
     if e.web.window <= now {
@@ -179,9 +196,14 @@ priv fn service_web(mut e: Engine, now: u64, maximum: u64) -> u64
             }
         }
         if e.ranges[pos].phase != .Idle {
-            let due = std.num.min(e.ranges[pos].deadline, e.ranges[pos].progress + WEB_STALL)
+            let due = range_deadline(e.ranges[pos])
             if now >= due { web_abort(mut e, pos, true, now) }
-            else { wait = std.num.min(wait, due - now) }
+            else if e.ranges[pos].buffered {
+                // A TLS record can straddle the header or credit boundary.
+                // There may be no more fd readiness until we consume it.
+                drive_range(mut e, pos, i, now)
+                wait = 0
+            } else { wait = std.num.min(wait, due - now) }
             continue
         }
         let part = web_span(mut e.ranges[pos].batch, e.jobs[i].meta) catch {
@@ -193,7 +215,8 @@ priv fn service_web(mut e: Engine, now: u64, maximum: u64) -> u64
         let .Some(span) = part else {
             if e.ranges[pos].batch.filled == e.ranges[pos].batch.total {
                 let p = e.ranges.swap_remove(pos) catch { std.NotFound {} => continue }
-                let WebPipe { fd, batch, .. } = move p
+                let WebPipe { fd, tls, batch, .. } = move p
+                tls.close()
                 if move fd is .Some(sock) { std.sys.Net.close_quiet(move sock) }
                 let _ = finish_assist(mut e, i, mut batch, false, now)
                 web_commit(mut e.pool, mut e.jobs[i], move batch)
@@ -213,7 +236,7 @@ priv fn service_web(mut e: Engine, now: u64, maximum: u64) -> u64
         e.jobs[i].web.requests += 1
         let token = WEB_BASE | e.next_token
         e.next_token += 1
-        start_range(mut e.ranges[pos], mut e.poll, e.policy, e.jobs[i], span, token, now) catch {
+        start_range(mut e.ranges[pos], mut e.poll, e.policy, mut e.tls, e.jobs[i], span, token, now) catch {
             std.sys.IoError {} => web_abort(mut e, pos, true, now)
             _ => ?
         }
