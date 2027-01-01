@@ -62,7 +62,8 @@ def wait_for(child, ready, description):
     raise TimeoutError(f"{child.args[0]}: timed out waiting for {description}")
 
 
-def client_command(name, home, root, meta, port, rpc, *, utp=False):
+def client_command(name, home, root, meta, port, rpc, *, utp=False, peer_host=HOST):
+    check(peer_host in (HOST, "::1"), "peer bind must be loopback")
     if name == "qbittorrent":
         protocol = "UTP" if utp else "TCP"
         config = home / "qBittorrent/config/qBittorrent.conf"
@@ -74,7 +75,7 @@ Session\LSDEnabled=false
 Session\Encryption=2
 Session\BTProtocol={protocol}
 Session\Interface=lo
-Session\InterfaceAddress=127.0.0.1
+Session\InterfaceAddress={peer_host}
 Session\InterfaceName=lo
 [Network]
 PortForwardingEnabled=false
@@ -84,7 +85,7 @@ Address=127.0.0.1
         return ["qbittorrent-nox", "--confirm-legal-notice", f"--profile={home}",
                 f"--webui-port={rpc}", f"--torrenting-port={port}", f"--save-path={root}",
                 "--add-stopped=false", "--skip-dialog=true", meta]
-    check(not utp, "µTP profile requires qBittorrent")
+    check(not utp and peer_host == HOST, "custom transport or bind requires qBittorrent")
     watch = home / "watch"
     watch.mkdir()
     (home / "config").mkdir()

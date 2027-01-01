@@ -25,6 +25,17 @@ whenever the harness establishes the TCP legs or forwards datagrams.
 | [HTTP web seeds](https://www.bittorrent.org/beps/bep_0019.html) | [qBittorrent baseline and TypeBT](../tests/reference_webseed.py) use the same local origin for v1, v2 and hybrid, including escaped paths and a 16 MiB plus 37-byte object. [Fault tests](../tests/test_webseed.py) cover cancellation, stall, corrupt mirrors and partial responses. | One mirror must supply a complete piece even across file boundaries. No redirect, TLS or content encoding. An HTTP 200 response is usable only for a complete file. |
 | [µTP](https://www.bittorrent.org/beps/bep_0029.html) | [Controlled UDP relay](../tests/reference_utp.py) verifies qBittorrent transfers in both directions under clean and loss profiles. [Local tests](../tests/test_utp.py) cover sequencing, delayed traffic and constrained delivery. | The 1,232-byte UDP payload cap is verified with TypeBT sending. In the libtorrent-sender baseline an oversized 1,241-byte datagram was retransmitted. The reverse capped case remains unresolved. |
 
+[Direct IPv6 TCP tests](../tests/reference_ipv6.py) pair TypeBT with
+qBittorrent over `::1` using the 229,383-byte multi-file v1 fixture.
+TypeBT requires `--interface lo` in all three cases. It downloads from
+an explicit peer, then seeds over inbound and outbound connections.
+In each seeding test a local HTTP tracker gives only the dialer the
+other peer's address via compact `peers6`. The test checks the new
+IPv6 endpoint pair in Linux `/proc/net/tcp6` and infers who dialed from
+the known listener and one-sided discovery. It compares all files with
+the source, then rechecks them with TypeBT and a fresh qBittorrent
+profile. This covers loopback TCP; VPN routing needs a separate lab.
+
 [Direct Transmission downloads](../tests/reference_transmission.py) use
 a peer learned from an earlier handshake between two empty downloaders.
 The test inspects Transmission's saved endpoint, leaves its resume file
@@ -165,10 +176,12 @@ dogrun --no-cache --packages python3,qbittorrent-nox -- \
   python3 -I -B tests/reference_dht.py build/typebt
 ```
 
-Run the direct Transmission case, then investigate the tracker-only and
+Run the IPv6 and direct Transmission cases, then investigate the tracker-only and
 reverse-MTU gaps:
 
 ```sh
+dogrun --no-cache --packages python3,qbittorrent-nox -- \
+  python3 -I -B tests/reference_ipv6.py build/typebt
 dogrun --no-cache --packages python3,transmission_4 -- \
   python3 -I -B tests/reference_transmission.py build/typebt
 dogrun --no-cache --packages python3,transmission_4 -- \
