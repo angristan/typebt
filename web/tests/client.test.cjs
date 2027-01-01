@@ -136,6 +136,49 @@ test('TypeBT local lab',async t=>{
     await $('#viewer').waitFor();
     assert.equal(api.since,null);
   },{n:2});
+  await example('title ties follow a reordered full snapshot and show fresh values after a delta',async(p,$,api)=>{
+    const [first,second,third]=api.items;
+    for(const row of api.items)Object.assign(row,{action_version:c,name:'Same title'});
+    const full={cursor:a,transfer_count:3,paused_import:true};
+    await tick(p,api,null,full);
+    await $('[data-sort=title]').click();
+    const ids=()=>$('#rows [data-row]').evaluateAll(rows=>rows.map(r=>r.dataset.row));
+    assert.deepEqual(await ids(),[first.id,second.id,third.id]);
+    const order=[second,third,first];
+    await tick(p,api,a,{...full,cursor:b,transfers:order});
+    assert.deepEqual(await ids(),order.map(r=>r.id));
+    await tick(p,api,b,{...full,cursor:c,base_cursor:b,transfers:[{...first,up_rate:17},{...second,up_rate:42}]});
+    assert.deepEqual(await ids(),order.map(r=>r.id));
+    assert.deepEqual(await $('#rows .c-up').allTextContents(),['42 B/s','—','17 B/s']);
+  },{n:3});
+  await example('row focus follows its ID across a title change, empty refresh and mobile layout',async(p,$,api)=>{
+    const [first,second,third]=api.items;
+    for(const row of api.items)row.action_version=c;
+    const full={cursor:a,transfer_count:3,paused_import:true};
+    await tick(p,api,null,full);
+    await $('[data-sort=title]').click();
+    await $(`#rows [data-row="${second.id}"] button`).click();
+    const check=async small=>{
+      const root=small?'#records':'#rows';
+      await $(`${root} [data-row="${second.id}"]${small?'':' button'}:focus`).waitFor();
+      assert.equal(await $(`${root} button[tabindex="0"]`).count(),1);
+      assert.equal(await p.evaluate(()=>selected),second.id);
+      assert.equal(await $(`${root} button:focus`).getAttribute('tabindex'),'0');
+    };
+    await check(false);
+    await tick(p,api,a,{...full,cursor:b,base_cursor:a,transfers:[{...second,name:'A.iso',up_rate:17}]});
+    await check(false);
+    assert.deepEqual(await $('#rows button span').allTextContents(),['A.iso',first.name,third.name]);
+    await tick(p,api,b,{...full,cursor:c,base_cursor:b,transfers:[]});
+    await check(false);
+    await p.setViewportSize({width:320,height:640});
+    await check(true);
+    await tick(p,api,c,{...full,cursor:a,base_cursor:c,transfers:[]});
+    await check(true);
+    await p.setViewportSize({width:1280,height:800});
+    await check(false);
+    assert.equal(await $('#name').textContent(),'A.iso');
+  },{n:3});
   await example('invalid incremental responses leave the last observation intact and force full reads',async(p,$,api)=>{
     for(const row of api.items)row.action_version=b;
     const full={cursor:a,transfer_count:2,paused_import:true};

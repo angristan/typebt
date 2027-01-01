@@ -78,6 +78,7 @@ function choose(id,focus=true){
   selected=id;
   expanded=true;
   if(narrow.matches)view=0;
+  lastWindow=null; // Selection and tab stops are patched directly below.
   for(const row of $$('#rows [data-row]')){
     const active=row.dataset.row===id;
     row.classList.toggle('selected',active);
@@ -423,6 +424,7 @@ narrow.onchange=()=>{
   $('#toggle-search').setAttribute('aria-expanded',active);
   $('#toggle-search').setAttribute('aria-label',active?'Close search':'Search transfers');
   $('#toggle-search').innerHTML=icon(active?'cross':'search');
+  lastWindow=null;
   $('#records').replaceChildren();$('#rows').replaceChildren();
   render();
   if(fromDetails&&selectedItem())renderWindow(true,true);

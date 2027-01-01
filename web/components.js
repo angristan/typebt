@@ -6,8 +6,13 @@ function setTheme(isDark){
   $('#theme').title=label;
 }
 function renderFilters(){
+  const totals={all:data.length};
+  for(const t of data){
+    const id=state(t);
+    totals[id]=(totals[id]??0)+1;
+  }
   const item=(id,title,symbol)=>{
-    const total=observed===null?'—':count(data.filter(t=>onFilter(t,id)).length);
+    const total=observed===null?'—':count(totals[id]??0);
     return `<button data-filter="${id}"${filter===id?' aria-current="true"':''}>${icon(symbol,17)}<span>${title}</span><span class="count">${total}</span></button>`;
   };
   update($('#filters'),Object.entries(views).map(([k,[label,glyph]])=>item(k,k==='issue'?'Needs attention':label,glyph)).join(''));
@@ -70,7 +75,7 @@ const rowHeight=()=>narrow.matches?74:42;
 const rowTarget=(id=selected)=>$(narrow.matches?`#records [data-row="${id}"]`:`#rows [data-row="${id}"] button`);
 let firstRendered=0,endRendered=0;
 let renderedNarrow=narrow.matches;
-let topRecord=null;
+let topRecord=null,lastWindow=null;
 function rememberPosition(){
   if(!port.clientHeight || renderedNarrow!==narrow.matches)return;
   const at=port.scrollTop/rowHeight();
@@ -103,8 +108,13 @@ function renderWindow(force=false,reveal=false){
   const end=Math.min(shown.length,start+windowSize+20);
   firstRendered=start;endRendered=end;
   const items=shown.slice(start,end);
-  const old=port.querySelector('[data-row]:focus-within')?.dataset.row;
   const current=items.some(t=>t.id===selected)?selected:shown[Math.min(first,shown.length-1)]?.id;
+  // A poll can update history and the inspector without changing any list cells.
+  if(!reveal&&lastWindow?.small===small&&lastWindow.start===start&&lastWindow.total===shown.length&&
+    lastWindow.current===current&&lastWindow.selected===selected&&lastWindow.expanded===expanded&&
+    items.length===lastWindow.items.length&&items.every((t,i)=>t===lastWindow.items[i]))return;
+  lastWindow={small,start,total:shown.length,current,selected,expanded,items};
+  const old=port.querySelector('[data-row]:focus-within')?.dataset.row;
   const before=height*start,after=height*(shown.length-end);
   if(small){
     const records=$('#records');
@@ -130,9 +140,21 @@ function renderWindow(force=false,reveal=false){
   }
   if(old) (rowTarget(old)||rowTarget(current))?.focus({preventScroll:true});
 }
+// Deltas replace rows in place and full snapshots replace the array. Reuse an
+// unfiltered title order only while every name still matches its sorted slot.
+let titleOrder=null;
+function libraryRows(){
+  const byTitle=sortKey==='title'&&filter==='all'&&!$('#q').value.trim();
+  if(byTitle&&titleOrder?.source===data&&titleOrder.dir===dir&&
+    titleOrder.indices.every((index,i)=>data[index].title===shown[i].title))
+    return titleOrder.indices.map(index=>data[index]);
+  const rows=visible();
+  titleOrder=byTitle?{source:data,dir,indices:rows.map(t=>positions.get(t.id))}:null;
+  return rows;
+}
 function renderLibrary(reveal=false){
   const key=document.activeElement.dataset?.sort;
-  shown=visible();
+  shown=libraryRows();
   if(!selectedItem())selected=shown[0]?.id??null;
   const title=filter==='all'?'Transfers':filter==='issue'?'Needs attention':views[filter]?.[0]??filter;
   $('#scope').textContent=title;
