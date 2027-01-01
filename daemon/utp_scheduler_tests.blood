@@ -19,7 +19,7 @@ priv layer DeferWritable: std.sys.Poll needs { std.sys.Poll } {
 }
 
 priv fn open_senders(mut e: session.Engine, peer: std.os.Fd, count: u64) -> Vec<u16>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.os.Libc, swarmnet.Device, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.os.Libc, swarmnet.Device, std.sys.Clock, tlsio.Tls }
     fails { std.sys.IoError, torrent.Error } {
     let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(peer)?)
     for i in 0..count {
@@ -68,7 +68,7 @@ priv fn check_udp_hello(peer: std.os.Fd, id: u16, length: u64)
 }
 
 test "udp scheduler waits for writable after a blocked fresh offer and rotates across streams" {
-    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live } {
+    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live, tlsio.Tls } {
         provide { std.sys.Clock.Test } {
             std.sys.Clock.Test.reset()
             let local = std.sys.SocketAddr.localhost(0)
@@ -99,7 +99,7 @@ test "udp scheduler waits for writable after a blocked fresh offer and rotates a
 }
 
 test "udp scheduler discards a blocked retransmission on remote reset before writable recovery" {
-    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live } {
+    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live, tlsio.Tls } {
         provide { std.sys.Clock.Test } {
             std.sys.Clock.Test.reset()
             let local = std.sys.SocketAddr.localhost(0)

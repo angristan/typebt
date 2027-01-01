@@ -1,7 +1,7 @@
 namespace session
 
 test "slow upload slots rotate busy readers in order, yield idle slots and survive a swap removal" {
-    provide { std.sys.Host, NoDevice } {
+    provide { std.sys.Host, NoDevice, tlsio.Tls } {
         let e = Engine.open(std.sys.SocketAddr.localhost(0))?
         defer { let _ = try e.close() }
         e.add(priority_job()?)?
@@ -131,7 +131,7 @@ test "a reject before a choke preserves order and prices the retry ahead of a sh
 }
 
 test "a full download pool preserves a rotating partial but expires it for a waiting piece" {
-    provide { std.sys.Host, NoDevice } {
+    provide { std.sys.Host, NoDevice, tlsio.Tls } {
         let e = Engine.open(std.sys.SocketAddr.localhost(0))?
         defer { let _ = try e.close() }
         e.add(priority_job()?)?

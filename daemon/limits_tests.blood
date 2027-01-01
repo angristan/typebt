@@ -45,7 +45,7 @@ priv fn large_request(mut out: std.bytes.Bytes, piece: u32, length: u32) {
 }
 
 test "three paced readers retain access to a deferred fill after the previous read is cancelled" {
-    provide { std.sys.Host, std.os.Libc, storage.PublishPosix, swarmnet.Device.Live } {
+    provide { std.sys.Host, std.os.Libc, storage.PublishPosix, swarmnet.Device.Live, tlsio.Tls } {
         provide { std.sys.Clock.Test } {
             std.sys.Clock.Test.reset()
             let tmp = std.r#test.TempDir.new_in("/tmp", "typebt-paced")?

@@ -63,7 +63,7 @@ test "admitted reads survive live changes without recharging or restoring obsole
 }
 
 test "an idle multi-peer upload retains one block but cannot replenish a partial allowance" {
-    provide { std.sys.Host, NoDevice } {
+    provide { std.sys.Host, NoDevice, tlsio.Tls } {
         let e = Engine.open(std.sys.SocketAddr.localhost(0))?
         defer { let _ = try e.close() }
         e.add(priority_job()?)?
@@ -148,7 +148,7 @@ test "a replacement upload cannot inherit a cancelled head's grant" {
 }
 
 test "raising the rate preserves a mirror's original turn ahead of a peer" {
-    provide { std.sys.Host, NoDevice } {
+    provide { std.sys.Host, NoDevice, tlsio.Tls } {
         let e = Engine.open(std.sys.SocketAddr.localhost(0))?
         defer { let _ = try e.close() }
         e.add(priority_job()?)?

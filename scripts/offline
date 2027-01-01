@@ -8,7 +8,7 @@ toolchain=${TYPEBT_OFFLINE_TOOLCHAIN:-"$PWD/.tools"}
   echo 'Set TYPEBT_OFFLINE_TOOLCHAIN to a Blood 0.0.28 distribution with blood, std-store and share.' >&2
   exit 1
 }
-packages=llvmPackages.clang,llvmPackages.lld,python3,git,nodejs
+packages=llvmPackages.clang,llvmPackages.lld,python3,git,nodejs,openssl
 browser=0 reference=0 slow=0
 for option in "$@"; do
   case $option in
@@ -29,7 +29,7 @@ trap 'chmod -R u+w "$stage"; rm -rf -- "$stage"' EXIT
 cp -r "$toolchain"/{blood,std-store,share} "$stage/"
 dogrun --no-cache --packages "$packages" -- bash -euo pipefail -c '
   export BLOOD_TOOLCHAIN=local BLOOD_OFFLINE=1 BLOOD_JOBS=6
-  export BLOOD_CC="$(command -v clang)" PATH="/workspace/$1:$PATH"
+  export BLOOD_CC=/workspace/scripts/openssl-cc PATH="/workspace/$1:$PATH"
   export TYPEBT_REFERENCE="$2" TYPEBT_SLOW="$3"
   bash scripts/check
 ' -- "$stage" "$reference" "$slow"
@@ -38,7 +38,7 @@ dogrun --no-cache --packages "$packages" -- bash -euo pipefail -c '
 # isolated namespace separate from reference clients, which require lo only.
 if [[ $browser == 1 ]]; then
   dogrun --no-cache --browser-group "typebt-check-$$" \
-    --packages nodejs,playwright-browsers,playwright-driver -- bash -euo pipefail -c '
+    --packages nodejs,openssl,playwright-browsers,playwright-driver -- bash -euo pipefail -c '
       paths=(/nix/store/*-playwright-core-*)
       [[ ${#paths[@]} == 1 && -d ${paths[0]} ]]
       export PLAYWRIGHT_PATH="${paths[0]}"

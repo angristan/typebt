@@ -23,7 +23,7 @@ priv fn one_byte(mut out: std.bytes.Bytes, id: u8, piece: u32, at: u32) {
 }
 
 test "upload turns cap same-piece bursts after a blocked asynchronous miss and preserve request order" {
-    provide { std.sys.Host, std.os.Libc, storage.PublishPosix, swarmnet.Device.Live } {
+    provide { std.sys.Host, std.os.Libc, storage.PublishPosix, swarmnet.Device.Live, tlsio.Tls } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "typebt-upload")?
         defer tmp.close_quiet()
         // The large piece goes through the incremental reader. The short
@@ -114,7 +114,7 @@ test "upload turns cap same-piece bursts after a blocked asynchronous miss and p
 // sixteen different pieces, so the batch holds twice the global operation
 // budget. Check peer progress after a single poll without relying on times.
 test "upload reads split the first cold batch between eight ready sockets" {
-    provide { std.sys.Host, std.os.Libc, storage.PublishPosix, swarmnet.Device.Live } {
+    provide { std.sys.Host, std.os.Libc, storage.PublishPosix, swarmnet.Device.Live, tlsio.Tls } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "typebt-reads")?
         defer tmp.close_quiet()
         let raw = std.bytes.Bytes.new()
@@ -161,7 +161,7 @@ test "upload reads split the first cold batch between eight ready sockets" {
 // The same leaf name under different roots must open against its own
 // transfer every time the ready list switches jobs.
 test "upload reads change their directory when two seeds share a poll" {
-    provide { std.sys.Host, std.os.Libc, storage.PublishPosix, swarmnet.Device.Live } {
+    provide { std.sys.Host, std.os.Libc, storage.PublishPosix, swarmnet.Device.Live, tlsio.Tls } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "typebt-roots")?
         defer tmp.close_quiet()
         let e = session.Engine.open(std.sys.SocketAddr.localhost(0))?

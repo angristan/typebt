@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
@@ -22,6 +23,7 @@ from socketserver import BaseRequestHandler, TCPServer
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 from lab import BLOCK, LEECH_ID, Wire, bencode, connect, parse_query
+from tls_lab import certificates
 
 PIECE = 16384
 SIZE = 2 * PIECE
@@ -64,11 +66,12 @@ class Announcer(BaseRequestHandler):
 
 
 class Tracker(TCPServer):
+    protocol = "http"
     request_queue_size = 64
 
     def __init__(self, tracker_ids):
         super().__init__(("127.0.0.1", 0), Announcer)
-        self.url = f"http://127.0.0.1:{self.server_address[1]}/announce".encode()
+        self.url = f"{self.protocol}://127.0.0.1:{self.server_address[1]}/announce".encode()
         self.lock = threading.Lock()
         self.failed = threading.Event()
         self.expected = set()
@@ -76,6 +79,7 @@ class Tracker(TCPServer):
         self.sessions = {}
         self.confirmed = set()
         self.last = {}
+        self.requests = {}
         self.total = 0
         self.late = 0
         self.closing = False
@@ -117,6 +121,7 @@ class Tracker(TCPServer):
             else:
                 check(event == b"started", "missing started event")
             self.last[key] = now
+            self.requests[key] = self.requests.get(key, 0) + 1
             self.total += 1
         return interval
 
@@ -136,19 +141,55 @@ class Tracker(TCPServer):
             confirmed = len(self.confirmed)
             if self.tracker_ids and end - start >= 125:
                 check(repeated == confirmed == unique, "incomplete tracker ID coverage")
-        return dict(started=unique, announces=total, idle_announces=total - initial,
+        return dict(protocol=self.protocol, started=unique, announces=total, idle_announces=total - initial,
                     idle_unique=repeated, all_reannounced=bool(unique and repeated == unique),
                     ids_confirmed=confirmed if self.tracker_ids else None,
                     id_coverage=("full" if unique and confirmed == repeated == unique else "partial")
                     if self.tracker_ids else None)
 
 
+class HTTPSTracker(Tracker):
+    protocol = "https"
+
+    def __init__(self, tracker_ids, base):
+        self.ca, self.context, _ = certificates(base)
+        super().__init__(tracker_ids)
+        # Match the daemon's exchange limit. Never handshake on the accept loop.
+        self.workers = ThreadPoolExecutor(max_workers=16)
+        self.connections = self.active = 0
+
+    def process_request(self, request, address):
+        with self.lock:
+            self.connections += 1
+            self.active += 1
+        self.workers.submit(self.serve_tls, request, address)
+
+    def serve_tls(self, request, address):
+        try:
+            with request:
+                request.settimeout(3)
+                # TLS 1.3 tickets can otherwise hold the small reply behind a delayed ACK.
+                request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                with self.context.wrap_socket(request, server_side=True) as tls:
+                    self.finish_request(tls, address)
+        except Exception:
+            self.failed.set()
+        finally:
+            with self.lock:
+                self.active -= 1
+
+    def server_close(self):
+        super().server_close()
+        if hasattr(self, "workers"):
+            self.workers.shutdown()
+
+
 @contextmanager
-def local_tracker(enabled, tracker_ids):
+def local_tracker(enabled, tracker_ids, https, base):
     if not enabled:
         yield None
         return
-    with Tracker(tracker_ids) as tracker:
+    with (HTTPSTracker(tracker_ids, base) if https else Tracker(tracker_ids)) as tracker:
         thread = threading.Thread(target=tracker.serve_forever, args=(0.05,), daemon=True)
         thread.start()
         try:
@@ -290,6 +331,9 @@ def idle(proc, seconds, tracker=None):
     fd_path = Path(os.sep, "proc", str(pid), "fd")
     samples = []
     initial = tracker.counts()[1] if tracker else 0
+    if isinstance(tracker, HTTPSTracker):
+        with tracker.lock:
+            connections, active = tracker.connections, tracker.active
     before = cpu(pid)
     start = clock()
     for at in [*range(0, seconds, 60), seconds]:
@@ -310,7 +354,12 @@ def idle(proc, seconds, tracker=None):
         samples.append(sample)
     result = dict(sample, core_pct=delta / 1e7 / elapsed, samples=samples)
     if tracker:
+        if isinstance(tracker, HTTPSTracker):
+            with tracker.lock:
+                accepted = tracker.connections - connections
         result["tracker"] = tracker.report(start, start + elapsed, initial)
+        if isinstance(tracker, HTTPSTracker):
+            result["tracker"].update(tls_active_at_start=active, tls_accepted=accepted)
     return result
 
 
@@ -597,6 +646,9 @@ def measure(proc, start, state, ids, many, options, tracker, seconds):
                   before=idle(proc, seconds, tracker))
     result["snapshots"] = [snapshot(proc.pid, state, ids, many, bool(tracker)) for _ in range(2)]
     result["after"] = idle(proc, min(seconds, 5), tracker)
+    if tracker:
+        with tracker.lock:
+            required = tracker.requests.copy()
     if options.refresh and result["snapshots"][-1]["status"] == 200:
         signal.alarm(90 + 5 * options.refresh)
         result["refresh"] = refresh(proc.pid, state, ids, many, bool(tracker), options.refresh)
@@ -609,6 +661,24 @@ def measure(proc, start, state, ids, many, options, tracker, seconds):
         check(cli.returncode == 0, "CLI status failed")
         result["cli"] = dict(seconds=elapsed, bytes=len(cli.stdout),
                              **verify(json.loads(cli.stdout), ids, many, bool(tracker)))
+    if tracker:
+        # The timed snapshots already require one success per seed. With
+        # repeats, a later success on another seed could mask a pending reply
+        # in aggregate metrics. Reconcile each seed outside all timed reads.
+        if any(n > 1 for n in required.values()):
+            until = clock() + 5
+            while True:
+                status, body, _ = get(state, "/v1/snapshot")
+                check(status == 200, "tracker snapshot unavailable")
+                data = json.loads(body)
+                verify(data, ids, many, True)
+                if all(row["tracker_success"] >= required[bytes.fromhex(row["id"])]
+                       for row in data["transfers"]):
+                    break
+                check(clock() < until, "incomplete tracker responses")
+                time.sleep(0.05)
+            check(ready(state, len(ids), many, tracker), "library changed")
+        result["confirmed_responses"] = sum(required.values())
     if options.labels and ids:
         result["labels"] = audit_labels(proc.pid, state, ids, options.labels)
     if options.after_upload and ids:
@@ -631,15 +701,18 @@ def timeout(*_):
 def trial(options, count, many):
     seconds = options.idle if count else min(options.idle, 5)
     with (tempfile.TemporaryDirectory(dir=Path(os.sep, "tmp")) as tmp,
-          local_tracker(options.announce and not many, options.tracker_ids) as tracker):
+          local_tracker(options.announce and not many, options.tracker_ids, options.https, Path(tmp)) as tracker):
         base = Path(tmp)
         state, root = base / "state", base / "data"
         signal.alarm(options.deadline)
         try:
             ids = fixture(state, root, count, many, options.images, tracker, options.labels)
             command = [options.binary, "--state", state, "--allow-root", root, "--metrics"]
+            env = None
+            if isinstance(tracker, HTTPSTracker):
+                env = dict(os.environ, SSL_CERT_FILE=str(tracker.ca))
             start = clock()
-            with subprocess.Popen(command, cwd=base, stdin=subprocess.DEVNULL,
+            with subprocess.Popen(command, cwd=base, env=env, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
                 try:
                     result = measure(proc, start, state, ids, many, options, tracker, seconds)
@@ -673,6 +746,7 @@ def main():
     profile.add_argument("--labels", choices=("empty", "max"),
                          help="audit one persisted label edit after idle with empty or eight 48-byte labels per seed")
     parser.add_argument("--announce", action="store_true", help="use a private loopback tracker")
+    parser.add_argument("--https", action="store_true", help="use TLS for the loopback tracker")
     parser.add_argument("--tracker-ids", action="store_true",
                         help="check regular announces for stable keys and tracker IDs; use --idle 125 for full coverage")
     parser.add_argument("--counts", nargs="+", type=int)
@@ -700,6 +774,8 @@ def main():
         options.counts = [1000, 10000]
     if options.labels and (options.many or options.announce or options.after_upload or not any(options.counts)):
         parser.error("--labels needs populated small seeds without announcements or uploads")
+    if options.https and not options.announce:
+        parser.error("--https needs --announce")
     if options.tracker_ids and (not options.announce or not any(options.counts)):
         parser.error("--tracker-ids needs --announce and a populated active case")
     if options.history and (not options.after_upload or 30 < options.after_upload < 65 or not any(options.counts)):
@@ -724,7 +800,7 @@ def main():
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     os.umask(0o077)
     print(json.dumps(dict(daemon_sha256=hashlib.sha256(options.binary.read_bytes()).hexdigest(),
-                          announce=options.announce, tracker_ids=options.tracker_ids,
+                          announce=options.announce, tracker_ids=options.tracker_ids, https=options.https,
                           images=options.images, deadline_s=options.deadline,
                           piece_bytes=PIECE, bytes_per_transfer=SIZE, idle_s=options.idle,
                           refresh_pairs=options.refresh, after_upload_s=options.after_upload,

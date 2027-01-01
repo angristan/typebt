@@ -37,7 +37,7 @@ test "only current explicit and authorized tracker targets can redial after repe
 }
 
 test "smaller DATA ceilings are bounded, expire and follow the exact endpoint and generation" {
-    provide { std.sys.Host, NoDevice } {
+    provide { std.sys.Host, NoDevice, tlsio.Tls } {
         let e = Engine.listen(std.sys.SocketAddr.localhost(0), .Utp)?
         defer { let _ = try e.close() }
         let p = udp_peer()?

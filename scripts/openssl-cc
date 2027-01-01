@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Offline Nix build: use the libraries belonging to the selected openssl.
+# Blood invokes LLD directly through Clang and needs an explicit runpath.
+set -euo pipefail
+case " $* " in
+  *" -lssl "*|*" -lcrypto "*)
+    modules=$(openssl info -modulesdir)
+    lib=${modules%/*}
+    [[ $lib == /nix/store/*/lib && -f $lib/libssl.so.3 && -f $lib/libcrypto.so.3 ]] || {
+      echo 'Expected OpenSSL 3 from the pinned Nix environment' >&2
+      exit 1
+    }
+    exec clang "-L$lib" "$@" "-Wl,-rpath,$lib"
+    ;;
+  *) exec clang "$@" ;;
+esac

@@ -20,6 +20,15 @@ dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
 dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
   build/typebtd --counts 10000 --announce --tracker-ids --idle 125
 
+# Compare HTTP and HTTPS with full tracker ID coverage (Bash)
+for protocol in http https; do
+  extra=()
+  if [[ $protocol == https ]]; then extra=(--https); fi
+  dogrun --no-cache --packages python3,openssl -- python3 -I -B bench/library.py \
+    build/typebtd --counts 10000 --announce --tracker-ids "${extra[@]}" \
+    --idle 125 --cli build/typebt
+done
+
 # Compare unlabelled and fully labelled libraries with a durable edit
 for profile in empty max; do
   dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
@@ -85,9 +94,17 @@ temporary session. Forced termination of the driver can bypass cleanup.
 
 `--announce` enables a private IPv4 loopback HTTP tracker for active cases.
 It returns no peers. Each info hash selects a stable 60–119 s interval;
-initial announces follow verification. One bounded handler serves requests
-serially. At 10,000 seeds expect roughly 116 regular announces per second
-on average, with bursts. The tracker shares host resources with the daemon.
+initial announces follow verification. HTTP serves requests serially.
+At 10,000 seeds expect roughly 116 regular announces per second on
+average, with bursts. The tracker shares host resources with the daemon.
+
+`--https` requires `--announce`. Use the pinned OpenSSL 3.5.9 package.
+Before launch, `tests/tls_lab.py` creates a temporary CA and certificates
+in the case's private directory. Only the daemon gets the CA path via
+`SSL_CERT_FILE`. The tracker uses one loopback listener with up to 16
+workers so a pending handshake cannot block other connections. It uses
+`TCP_NODELAY` to avoid delaying short replies behind TLS session tickets.
+The comparison includes this change in server concurrency.
 
 The tracker checks expected unique hashes, start and regular events, compact
 mode, zero bytes left and zero traffic. It rejects early repeats beyond 0.1 s
@@ -95,6 +112,20 @@ and flags missed intervals after 5 s of grace, including the final outstanding
 interval. The harness checks aggregate daemon successes against requests
 observed around each metrics read, allowing 16 in-flight exchanges. It also
 checks zero failures and timeouts and per-seed success in snapshots.
+
+After both windows the driver records the number of requests per seed.
+When any seed has reannounced, an untimed snapshot must show at least
+that many daemon successes for each seed, allowing five seconds for
+pending replies. `confirmed_responses` counts the verified requests
+through this cutoff, which can include a few arrivals just after idle.
+
+`before.tracker.protocol` and `after.tracker.protocol` identify the
+listener (`http` or `https`). For HTTPS, check `tls_active_at_start` and
+`tls_accepted` (new connections during the window) alongside
+`idle_announces`. Nonzero values mean the sample can include TLS work.
+A short quiet window after startup cannot estimate reannounce CPU.
+These counters bracket the CPU sample approximately; daemon processing
+can extend past a tracker reply.
 
 `before.tracker` reports cumulative starts and announces plus the number of
 requests and unique hashes observed during idle. Require `all_reannounced`

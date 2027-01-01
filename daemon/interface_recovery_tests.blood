@@ -37,7 +37,7 @@ priv fn held_snapshot(e: session.Engine, holds: u64 = 1) -> bool needs { std.sys
 }
 
 priv fn recovery_check(protocol: session.PeerProtocol)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.os.Libc, swarmnet.Device,
+    needs { tlsio.Tls, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.os.Libc, swarmnet.Device,
         std.sys.Clock, std.sys.Clock.TestControl }
     fails { std.sys.IoError, std.Malformed, torrent.Error } {
     std.sys.Clock.Test.reset()
@@ -132,7 +132,7 @@ priv fn recovery_check(protocol: session.PeerProtocol)
 }
 
 test "an interface hold closes swarm sockets, preserves control and rebinds the complete listener set" {
-    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live } {
+    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live, tlsio.Tls } {
         provide { std.sys.Clock.Test } {
             if std.os.linux() {
                 recovery_check(.Tcp)?
@@ -159,7 +159,7 @@ priv fn request_from(listener: std.os.Fd, expected: str) -> std.os.Fd
 }
 
 test "private transfers lose authorization until the recovered tracker approves a fresh start" {
-    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live } {
+    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live, tlsio.Tls } {
         if !std.os.linux() { assert (try swarmnet.Policy.require("lo")).is_err(); return }
         provide { std.sys.Clock.Test } {
             std.sys.Clock.Test.reset()
@@ -210,7 +210,7 @@ test "private transfers lose authorization until the recovered tracker approves 
 }
 
 priv fn interrupt_magnet(mut e: session.Engine, endpoint: std.sys.SocketAddr)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.os.Libc, swarmnet.Device,
+    needs { tlsio.Tls, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.os.Libc, swarmnet.Device,
         std.sys.Clock, std.sys.Clock.TestControl }
     fails { std.sys.IoError, std.Malformed, torrent.Error } {
     let link = torrent.parse_magnet("magnet:?xt=urn:btih:0000000000000000000000000000000000000000")?
@@ -224,7 +224,7 @@ priv fn interrupt_magnet(mut e: session.Engine, endpoint: std.sys.SocketAddr)
 }
 
 test "DHT and HTTP retry on a new binding while an interrupted magnet sends no handshake" {
-    provide { std.sys.Host, std.os.Libc, storage.PublishPosix, swarmnet.Device.Live } {
+    provide { std.sys.Host, std.os.Libc, storage.PublishPosix, swarmnet.Device.Live, tlsio.Tls } {
         if !std.os.linux() { assert (try swarmnet.Policy.require("lo")).is_err(); return }
         provide { std.sys.Clock.Test } {
             std.sys.Clock.Test.reset()

@@ -19,7 +19,7 @@ priv fn path_packet(peer: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net } fa
 }
 
 priv fn path_request(mut e: session.Engine, peer: std.os.Fd, id: u16)
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Fs, std.sys.Random, swarmnet.Device }
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Fs, std.sys.Random, swarmnet.Device, tlsio.Tls }
     fails { std.sys.IoError } {
     udp_reply(peer, e.bind, id, 33, 1, 65536)?
     e.tick(1_000_000)?
@@ -46,7 +46,7 @@ priv fn path_request(mut e: session.Engine, peer: std.os.Fd, id: u16)
 }
 
 priv fn path_seed(mut e: session.Engine, peer: std.os.Fd, tmp: std.r#test.TempDir) -> u16
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Fs, std.sys.Random, swarmnet.Device, storage.PublishPosix }
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Fs, std.sys.Random, swarmnet.Device, storage.PublishPosix, tlsio.Tls }
     fails { std.sys.IoError, torrent.Error } {
     let image = Vec.filled<u8>(16384, 37)
     std.sys.Fs.write(tmp.join("x")?, image)?
@@ -66,7 +66,7 @@ priv fn path_seed(mut e: session.Engine, peer: std.os.Fd, tmp: std.r#test.TempDi
 }
 
 test "a rejected committed DATA above the new floor retires its stream and passes 150 to the replacement" {
-    provide { std.sys.Host, std.os.Libc, storage.PublishPosix, swarmnet.Device.Live } {
+    provide { std.sys.Host, std.os.Libc, storage.PublishPosix, swarmnet.Device.Live, tlsio.Tls } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "typebt-path")?
         defer tmp.close_quiet()
         provide { std.sys.Clock.Test } {
@@ -128,7 +128,7 @@ priv layer ImmediateInput: std.sys.Poll needs { std.sys.Poll } {
 }
 
 test "a cumulative ACK already in the UDP socket at the fourth deadline preserves the stream" {
-    provide { std.sys.Host, std.os.Libc, storage.PublishPosix, swarmnet.Device.Live } {
+    provide { std.sys.Host, std.os.Libc, storage.PublishPosix, swarmnet.Device.Live, tlsio.Tls } {
         let tmp = std.r#test.TempDir.new_in("/tmp", "typebt-path")?
         defer tmp.close_quiet()
         provide { std.sys.Clock.Test } {

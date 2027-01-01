@@ -54,7 +54,7 @@ priv fn prepare_location(mut lib: Library, mut e: session.Engine, root: str, phy
 }
 
 test "a move restart selects the only durable location at each session and payload sync" {
-    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live, storage.PublishPosix } {
+    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live, storage.PublishPosix, tlsio.Tls } {
         for cut in 0..=5 {
             let base = if std.os.target() == .MacOs { "/private/tmp" } else { "/tmp" }
             let tmp = std.r#test.TempDir.new_in(base, "move-cut")?
@@ -113,7 +113,7 @@ test "a move restart selects the only durable location at each session and paylo
 }
 
 test "failed durable cancellation after file sync failure retains the intent or fences the writer" {
-    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live, storage.PublishPosix } {
+    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live, storage.PublishPosix, tlsio.Tls } {
         for retry in 3..=4 {
             let base = if std.os.target() == .MacOs { "/private/tmp" } else { "/tmp" }
             let tmp = std.r#test.TempDir.new_in(base, "move-retry")?
@@ -146,7 +146,7 @@ test "failed durable cancellation after file sync failure retains the intent or 
 }
 
 test "recovery isolates failed checkpoint and manifest syncs until publication fences all writes" {
-    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live, storage.PublishPosix } {
+    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live, storage.PublishPosix, tlsio.Tls } {
         // The first resolution syncs the checkpoint deletion, the manifest
         // file, then the state directory. Only the last failure stops startup.
         for cut in 0..3 {
@@ -210,7 +210,7 @@ test "recovery isolates failed checkpoint and manifest syncs until publication f
 }
 
 test "relink cannot change either payload and a failed session sync rolls back or fences a published root" {
-    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live, storage.PublishPosix } {
+    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live, storage.PublishPosix, tlsio.Tls } {
         for cut in 0..=2 {
             let base = if std.os.target() == .MacOs { "/private/tmp" } else { "/tmp" }
             let tmp = std.r#test.TempDir.new_in(base, "relink-cut")?

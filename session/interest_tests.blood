@@ -26,7 +26,7 @@ priv fn held_peers(mut e: Engine) needs { std.sys.Net, std.sys.Poll } fails { st
 }
 
 test "expired grace restores interest but cannot release a partial to another choked source" {
-    provide { std.sys.Host, NoDevice } {
+    provide { std.sys.Host, NoDevice, tlsio.Tls } {
         let e = Engine.open(std.sys.SocketAddr.localhost(0))?
         defer { let _ = try e.close() }
         held_peers(mut e)?
@@ -47,7 +47,7 @@ test "expired grace restores interest but cannot release a partial to another ch
 }
 
 test "a long first choke cannot make the very first slot eligible for eviction" {
-    provide { std.sys.Host, NoDevice } {
+    provide { std.sys.Host, NoDevice, tlsio.Tls } {
         let e = Engine.open(std.sys.SocketAddr.localhost(0))?
         defer { let _ = try e.close() }
         held_peers(mut e)?
@@ -74,7 +74,7 @@ test "a long first choke cannot make the very first slot eligible for eviction" 
 }
 
 test "a grace probe keeps its ticket until capacity actually frees" {
-    provide { std.sys.Host, NoDevice } {
+    provide { std.sys.Host, NoDevice, tlsio.Tls } {
         let e = Engine.open(std.sys.SocketAddr.localhost(0))?
         defer { let _ = try e.close() }
         held_peers(mut e)?
@@ -95,7 +95,7 @@ test "a grace probe keeps its ticket until capacity actually frees" {
 }
 
 test "a returning peer gets one bounded opportunity before the previous owner can refill" {
-    provide { std.sys.Host, NoDevice } {
+    provide { std.sys.Host, NoDevice, tlsio.Tls } {
         for outcome in 0..3 {
             let e = Engine.open(std.sys.SocketAddr.localhost(0))?
             defer { let _ = try e.close() }
@@ -124,7 +124,7 @@ test "a returning peer gets one bounded opportunity before the previous owner ca
 }
 
 test "a disconnected waiter cannot inherit a returning peer's grant after a slot swap" {
-    provide { std.sys.Host, NoDevice } {
+    provide { std.sys.Host, NoDevice, tlsio.Tls } {
         let e = Engine.open(std.sys.SocketAddr.localhost(0))?
         defer { let _ = try e.close() }
         held_peers(mut e)?
@@ -147,7 +147,7 @@ test "a disconnected waiter cannot inherit a returning peer's grant after a slot
 // beyond the initial grace. Displacing a blocked partial must not let
 // that same connection immediately displace the new owner in return.
 test "a discarded partial backs off only its own next eviction" {
-    provide { std.sys.Host, NoDevice } {
+    provide { std.sys.Host, NoDevice, tlsio.Tls } {
         let e = Engine.open(std.sys.SocketAddr.localhost(0))?
         defer { let _ = try e.close() }
         held_peers(mut e)?
@@ -194,7 +194,7 @@ test "a discarded partial backs off only its own next eviction" {
 }
 
 test "partial space protects a larger deferred turn and a failed early unchoke expires" {
-    provide { std.sys.Host, NoDevice } {
+    provide { std.sys.Host, NoDevice, tlsio.Tls } {
         for resume in [true, false] {
             let e = Engine.open(std.sys.SocketAddr.localhost(0))?
             defer { let _ = try e.close() }
@@ -246,7 +246,7 @@ test "partial space protects a larger deferred turn and a failed early unchoke e
 }
 
 test "a probe against an old partial does not evict a younger one" {
-    provide { std.sys.Host, NoDevice } {
+    provide { std.sys.Host, NoDevice, tlsio.Tls } {
         let e = Engine.open(std.sys.SocketAddr.localhost(0))?
         defer { let _ = try e.close() }
         held_peers(mut e)?

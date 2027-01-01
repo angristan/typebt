@@ -1,0 +1,85 @@
+namespace tlsio
+
+// Keep real loopback sockets. Limit only the next nonblocking offer.
+priv layer ShortWrite(allow: u64): std.sys.Net needs { std.sys.Net } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        if allow == 0 { fail std.sys.io(.WouldBlock, "backpressure") }
+        let n = std.num.min(tx.len() - from, allow)
+        std.sys.Net.send(fd, tx.view_range(from, from + n))?
+        n
+    }
+    ..
+}
+
+test "a blocked or partial TLS hello preserves the flight and never marks the request sent" {
+    provide { std.sys.Host, Tls } {
+        let addr = std.sys.SocketAddr.localhost(0)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let fd = std.sys.Net.connect(addr.with_port(std.sys.Net.local_port(listener)?), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let server = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.set_nonblocking(fd, true)?
+        let client = Client.new()
+        defer client.close()
+        let stream = client.open(addr.ip())?
+        defer stream.close()
+        let rx = std.bytes.Bytes.new()
+        let request = "GET /announce HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        provide { ShortWrite(0) } {
+            assert stream.advance(fd, request, mut rx, RECORD)? == .Write
+        }
+        let bytes = stream.wire.view_of().to_vec()
+        assert bytes.len() > 5 && bytes[0] == 22 && bytes[5] == 1
+        assert !stream.request_started() && stream.sent == 0
+        provide { ShortWrite(1) } {
+            assert stream.advance(fd, request, mut rx, RECORD)? == .Write
+        }
+        assert !stream.request_started() && stream.sent == 1
+        assert stream.advance(fd, request, mut rx, RECORD)? == .Read
+        assert !stream.request_started() && stream.wire.is_empty() && rx.is_empty()
+        let observed = std.bytes.Bytes.new()
+        while observed.len() < bytes.len() {
+            assert std.sys.Net.recv_upto(server, mut observed, RECORD)? != 0
+        }
+        assert std.bytes.eq(observed, bytes)
+        assert std.bytes.find(observed, 0, observed.len(), request) == observed.len()
+    }
+}
+
+test "a single application ciphertext byte handed to the socket prevents a completion replay" {
+    provide { std.sys.Host, Tls } {
+        let addr = std.sys.SocketAddr.localhost(0)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let fd = std.sys.Net.connect(addr.with_port(std.sys.Net.local_port(listener)?), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let server = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        let client = Client.new()
+        defer client.close()
+        let stream = client.open(addr.ip())?
+        defer stream.close()
+        let assert .Some(p) = stream.session
+        // Isolate the byte-commit point from the handshake. The offer
+        // is synthetic and the other end only observes socket bytes.
+        let wire = std.bytes.Bytes.new()
+        wire.push_str("abc")
+        let sent: u64 = 0
+        let started = false
+        provide { ShortWrite(0) } {
+            assert !flush(p.output, fd, mut wire, mut sent, .Response, mut started)?
+        }
+        assert !started && sent == 0
+        provide { ShortWrite(1) } {
+            assert !flush(p.output, fd, mut wire, mut sent, .Response, mut started)?
+        }
+        assert started && sent == 1
+        assert flush(p.output, fd, mut wire, mut sent, .Response, mut started)?
+        assert started && sent == 0 && wire.is_empty()
+        let rx = std.bytes.Bytes.new()
+        while rx.len() < 3 { assert std.sys.Net.recv_upto(server, mut rx, 4)? != 0 }
+        assert rx.to_str()? == "abc"
+    }
+}

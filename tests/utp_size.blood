@@ -27,7 +27,7 @@ priv layer SizeLimit(move sent: std.sync.Atomic<u64>): std.sys.Net needs { std.s
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, storage.PublishPosix, swarmnet.Device.Live } {
+    provide { std.sys.Host, std.os.Libc, storage.PublishPosix, swarmnet.Device.Live, tlsio.Tls } {
         let args = std.os.args()
         if args.is_empty() || args[0] != "seed" { return 2 }
         let sent = std.sync.Atomic.new<u64>(0)

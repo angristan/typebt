@@ -102,7 +102,10 @@ endpoints and `false` for switches:
 
 - `connect` names a numeric loopback peer. It works for outgoing seeding
   too. With `--utp`, the peer must use the address family of `--listen`.
-- `announce` enables the trackers listed in the torrent.
+- `announce` enables the torrent's HTTP, HTTPS and UDP trackers. Use a
+  canonical numeric loopback address and explicit port. The daemon checks
+  [HTTPS tracker certificates](compatibility.md#https-trackers) itself.
+  Configure its trust store on the daemon host.
 - `pex` negotiates public peer exchange with connected peers. It needs a
   first peer from another source.
 - `web_seed` enables eligible HTTP `url-list` mirrors for a public download.
@@ -575,7 +578,9 @@ requires the original address and port for TCP and, with `--utp`, UDP.
 Both listeners must be ready before transfers resume. Private transfers
 must obtain tracker authorization again. TypeBT retries an interrupted
 `completed` event only when it can prove that no announce bytes left the
-client. If the tracker might have received it, TypeBT avoids a duplicate
+client. A TLS handshake alone leaves the event pending. The first
+encrypted request byte sent to the socket counts as a possible delivery.
+If the tracker might have received it, TypeBT avoids a duplicate
 and sends a fresh `started` announce instead. Restore the device and free
 the original port if the hold persists. Standalone commands exit on a
 failed binding check.

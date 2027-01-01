@@ -63,12 +63,12 @@ priv fn hold_sources(mut j: Job, now: u64) {
 // queued datagram. Incomplete requests return their reservations. Finished
 // writes, verified cache pages and in-progress local checks remain usable.
 priv fn interface_lost(mut e: Engine, now: u64, move err: std.sys.IoError)
-    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Poll, tlsio.Tls } fails { std.sys.IoError } {
     if e.on_loss == .Exit || !e.policy.pinned() { fail err }
     enter_hold(mut e, now)
 }
 
-priv fn enter_hold(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn enter_hold(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll, tlsio.Tls } {
     e.holds += 1
     e.next_sample = now + SECOND
     close_listener(mut e.poll, mut e.dropped, std.mem.replace(mut e.listener, .None))
@@ -114,7 +114,7 @@ priv fn confirm_listeners(e: Engine) needs { swarmnet.Device } fails { std.sys.I
 }
 
 priv fn check_network(mut e: Engine, now: u64)
-    needs { std.sys.Net, std.sys.Poll, swarmnet.Device } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Poll, swarmnet.Device, tlsio.Tls } fails { std.sys.IoError } {
     if e.network_held() {
         if e.shutting_down || (try rebind(mut e)).is_err() { e.next_sample = now + SECOND }
         return

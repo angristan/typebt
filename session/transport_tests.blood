@@ -14,13 +14,19 @@ test "announce destinations are canonical loopback literals only" {
     assert local_http.path == "/announce?token=abc"
     assert parse_tracker("http://[::1]:44?x=y/z")?.path == "/?x=y/z"
     assert parse_tracker("http://127.0.0.1:42?key=%FF")?.path == "/?key=%FF"
+    let https = parse_tracker("https://[::1]:443?x=y/z")?
+    assert https.protocol == .Https && https.address == std.sys.SocketAddr.localhost_v6(443)
+    assert https.path == "/?x=y/z"
+    assert parse_tracker("https://127.0.0.1:80/")?.protocol == .Https
     let udp = parse_tracker("udp://[::1]:4000/announce")?
     assert udp.address == std.sys.SocketAddr.localhost_v6(4000)
     assert parse_tracker("udp://127.0.0.1:42")?.path == "/"
     assert parse_tracker("udp://[::1]:44?x=y/z")?.path == "?x=y/z"
     assert parse_tracker("udp://[::1]:44/announce?key=%2f")?.path == "/announce?key=%2f"
     let bad: Vec<str> = [
-        "https://127.0.0.1:80/", "http://127.0.0.1@192.0.2.1:8888/",
+        "https://localhost:443/", "https://[::2]:443/", "https://127.0.0.1:0/",
+        "https://127.0.0.1:443@127.0.0.1:443/", "https://127.0.0.1/", "https://127.1:443/",
+        "http://127.0.0.1@192.0.2.1:8888/",
         "http://127.1:9000/", "http://0.0.0.0:9000/", "http://localhost:9000/",
         "udp://[::1]:44/announce?key=%", "http://127.0.0.1:0/",
         "udp://[::1]:44?x=y#z", "udp://127.0.0.1:42//host", "udp://localhost:42/a",
@@ -28,6 +34,73 @@ test "announce destinations are canonical loopback literals only" {
         "udp://127.0.0.1:42/${std.text.repeat("x", 1124)}"
     ]
     for url in bad { assert (try parse_tracker(url)).is_err() }
+}
+
+test "a ready HTTPS exchange cannot write a hello after its deadline" {
+    provide { std.sys.Host, NoDevice, tlsio.Tls } {
+        let addr = std.sys.SocketAddr.localhost(0)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "https://127.0.0.1:${std.sys.Net.local_port(listener)?}/announce"
+        let info = "d6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:001122334455667788997:privatei1ee"
+        let meta = torrent.inspect("d8:announce${url.len()}:${url}4:info${info}e")?
+        let job = Job.new(move meta, "/", .Seed, .None)?
+        job.tracking = true
+        job.state = .Seeding
+        let e = Engine.open(addr)?
+        defer { let _ = try e.close() }
+        e.add(move job)?
+        schedule_trackers(mut e, SECOND)?
+        assert std.sys.Poll.wait(mut e.poll, mut e.events, .Some(SECOND))? == 1
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        let event = e.events[0]
+        dispatch_tracker(mut e, event, SECOND + TRACKER_TIMEOUT)?
+        assert e.exchanges.is_empty() && e.tracker_timeouts == 1
+        assert e.jobs[0].tracker_failure == 1 && !e.jobs[0].authorized
+        let wire = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(fd, mut wire, 256)? == 0
+    }
+}
+
+test "an interface hold during the TLS handshake restores a pending completion" {
+    provide { std.sys.Host, NoDevice, tlsio.Tls } {
+        let addr = std.sys.SocketAddr.localhost(0)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let url = "https://127.0.0.1:${std.sys.Net.local_port(listener)?}/announce"
+        let info = "d6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:001122334455667788997:privatei1ee"
+        let meta = torrent.inspect("d8:announce${url.len()}:${url}4:info${info}e")?
+        let job = Job.new(move meta, "/", .Seed, .None)?
+        job.tracking = true
+        job.state = .Seeding
+        job.verified_pieces = 1
+        job.verified_bytes = 1
+        tracker_success(mut job, 0, 0, 3600, std.sys.Clock.now())
+        let e = Engine.open(addr)?
+        defer { let _ = try e.close() }
+        e.add(move job)?
+        e.completed(0)
+        schedule_trackers(mut e, std.sys.Clock.now())?
+        assert std.sys.Poll.wait(mut e.poll, mut e.events, .Some(SECOND))? == 1
+        let event = e.events[0]
+        dispatch_tracker(mut e, event, std.sys.Clock.now())?
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        let hello = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(fd, mut hello, 16384)? > 5
+        assert hello.byte(0) == 22 && hello.byte(5) == 1
+        assert e.exchanges.len() == 1 && e.exchanges[0].announce.event == .Completed
+        assert !e.jobs[0].completion_pending
+        enter_hold(mut e, std.sys.Clock.now())
+        assert e.exchanges.is_empty() && e.jobs[0].completion_pending
+        assert e.network_held() && !e.jobs[0].authorized
+        hello.clear()
+        assert std.sys.Net.recv_upto(fd, mut hello, 16384)? == 0
+    }
 }
 
 test "ambiguous and too large HTTP replies are refused" {

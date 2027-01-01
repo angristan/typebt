@@ -5,7 +5,7 @@ priv const HTTP_LIMIT: u64 = 256 * 1024
 priv const HEAD_LIMIT: u64 = 16 * 1024
 
 @derive(Copy, Eq)
-priv enum Transport { Http, Udp }
+priv enum Transport { Http, Https, Udp }
 
 priv struct Tracker {
     protocol: Transport
@@ -18,17 +18,17 @@ priv fn tracker_error() -> std.sys.IoError { std.sys.io(.Invalid, "tracker respo
 // No resolver, implicit proxy, redirect or alternate representation of a
 // numeric address. Even a hostile announce-list cannot escape loopback.
 priv fn parse_tracker(url: str) -> Tracker fails { std.sys.IoError } {
-    let protocol = if url.starts_with("http://") { Transport.Http }
-        else if url.starts_with("udp://") { Transport.Udp }
+    let (protocol, from): (Transport, u64) = if url.starts_with("http://") { (Transport.Http, 7) }
+        else if url.starts_with("https://") { (Transport.Https, 8) }
+        else if url.starts_with("udp://") { (Transport.Udp, 6) }
         else { fail std.sys.io(.Denied, "tracker scheme") }
-    let from = if protocol == .Http { 7 } else { 6 }
     let start = std.num.min(url.find_from("/", from) ?? url.len(), url.find_from("?", from) ?? url.len())
     let authority = url[from..start].clone()
     let address = endpoint(authority, false)?
     if authority != address.text() { fail std.sys.io(.Invalid, "noncanonical tracker address") }
     // HTTP needs an origin-form path. BEP 41 preserves a query with no path.
     let path = if start == url.len() { "/" }
-        else if protocol == .Http && url.byte(start) == '?' { "/${url[start..]}" }
+        else if protocol != .Udp && url.byte(start) == '?' { "/${url[start..]}" }
         else { url[start..].clone() }
     if protocol == .Udp && !torrent.valid_udp_target(path) {
         fail std.sys.io(.Invalid, "invalid UDP tracker target")
@@ -41,6 +41,8 @@ priv enum PhaseTracker { Connecting, Sending, Receiving, UdpConnect, UdpAnnounce
 
 priv linear struct Exchange {
     fd: std.os.Fd
+    tls: tlsio.Stream = tlsio.Stream.off()
+    writable: bool = true
     token: u64
     generation: u64
     slot: u64
@@ -54,18 +56,17 @@ priv linear struct Exchange {
     start: u64 = 0
     framing: TrackerFraming = .Headers
     chunks: TrackerChunks = TrackerChunks {}
-    refused: bool = false
     transaction: u32 = 0
     next_transaction: u32 = 0
     udp_path: str = "/"
 }
 
-priv fn open_exchange(policy: swarmnet.Policy, t: Tracker, move announce: torrent.Announce,
+priv fn open_exchange(policy: swarmnet.Policy, mut client: tlsio.Client, t: Tracker, move announce: torrent.Announce,
     tracker_id: [u8], generation: u64, slot: u64, token: u64, now: u64)
-    -> Exchange needs { std.sys.Net, std.sys.Random, swarmnet.Device } fails { std.sys.IoError, swarmnet.BindingError } {
+    -> Exchange needs { std.sys.Net, std.sys.Random, swarmnet.Device, tlsio.Tls } fails { std.sys.IoError, swarmnet.BindingError } {
     let deadline = now + TRACKER_TIMEOUT
     let address = t.address
-    if t.protocol == .Http {
+    if t.protocol != .Udp {
         let path = torrent.announce_path(t.path, announce, tracker_id) catch { _ => fail tracker_error() }
         let tx = std.bytes.Bytes.new()
         tx.push_str("GET $path HTTP/1.1\r\nHost: ${address.text()}\r\nUser-Agent: TypeBT/0.1\r\nConnection: close\r\n\r\n")
@@ -74,8 +75,10 @@ priv fn open_exchange(policy: swarmnet.Policy, t: Tracker, move announce: torren
             .Connected { fd } => (move fd, PhaseTracker.Sending)
             .InProgress { fd } => (move fd, PhaseTracker.Connecting)
         }
+        errdefer std.sys.Net.close_quiet(move fd)
+        let tls = if t.protocol == .Https { client.open(address.ip())? } else { tlsio.Stream.off() }
         return Exchange {
-            fd: move fd, phase, generation, slot, token, deadline, address, announce: move announce, tx: move tx
+            fd: move fd, tls: move tls, phase, generation, slot, token, deadline, address, announce: move announce, tx: move tx
         }
     }
     let random = std.sys.Random.bytes(8) catch { _ => fail std.sys.io(.Invalid, "tracker randomness") }
@@ -90,23 +93,21 @@ priv fn open_exchange(policy: swarmnet.Policy, t: Tracker, move announce: torren
     }
 }
 
-priv fn close_exchange(move x: Exchange) needs { std.sys.Net } {
-    let Exchange { fd, .. } = move x
+priv fn close_exchange(move x: Exchange) needs { std.sys.Net, tlsio.Tls } {
+    let Exchange { fd, tls, .. } = move x
+    tls.close()
     std.sys.Net.close_quiet(move fd)
 }
 
-priv fn receive_http(mut x: Exchange) -> Option<torrent.TrackerReply> needs { std.sys.Net } fails { std.sys.IoError, torrent.TrackerRefusal } {
-    let previous = x.rx.len()
-    let n = std.sys.Net.recv_upto(x.fd, mut x.rx, 16384) catch {
-        std.sys.IoError { kind: .WouldBlock, .. } => return .None
-        err => fail err
-    }
+priv fn decode_http(mut x: Exchange, previous: u64, eof: bool) -> Option<torrent.TrackerReply>
+    fails { std.sys.IoError, torrent.TrackerRefusal } {
     if x.framing == .Headers {
         x.framing = tracker_heads(x.rx, previous, mut x.start)?
+        if x.framing == .Headers && eof { fail tracker_error() }
         if x.framing == .Headers { return .None }
     }
     if x.framing == .Chunked {
-        let done = feed_chunks(mut x.chunks, x.rx.view_range(x.start, x.rx.len()), n == 0)?
+        let done = feed_chunks(mut x.chunks, x.rx.view_range(x.start, x.rx.len()), eof)?
         x.rx.clear()
         x.start = 0
         if !done { return .None }
@@ -115,10 +116,27 @@ priv fn receive_http(mut x: Exchange) -> Option<torrent.TrackerReply> needs { st
     let length = x.rx.len() - x.start
     if length > HTTP_LIMIT { fail tracker_error() }
     if x.framing is .Length(expected) {
-        if length > expected || (n == 0 && length != expected) { fail tracker_error() }
+        if length > expected || (eof && length != expected) { fail tracker_error() }
         if length < expected { return .None }
-    } else if n != 0 { return .None }
+    } else if !eof { return .None }
     decoded_reply(x.rx.view_range(x.start, x.rx.len()))?
+}
+
+priv fn advance_https(mut x: Exchange, mut poll: std.sys.Poller) -> Option<torrent.TrackerReply>
+    needs { std.sys.Net, std.sys.Poll, tlsio.Tls }
+    fails { std.sys.IoError, torrent.TrackerRefusal, tlsio.CertificateError } {
+    let previous = x.rx.len()
+    // At most a pending partial record plus a single 16 KiB wire read.
+    let step = x.tls.advance(x.fd, x.tx, mut x.rx, 32769)?
+    if step == .Full { fail tracker_error() }
+    let writing = step == .Write
+    if x.writable != writing {
+        let interest = if writing { std.sys.Interest.of(.Writable) } else { interests(false) }
+        std.sys.Poll.modify_fd(mut poll, x.fd.borrow(), std.sys.Token { raw: x.token }, interest)?
+        x.writable = writing
+    }
+    if previous == x.rx.len() && step != .End { return .None }
+    decode_http(mut x, previous, step == .End)?
 }
 
 priv fn decoded_reply(body: [u8]) -> Option<torrent.TrackerReply> fails { std.sys.IoError, torrent.TrackerRefusal } {
@@ -157,12 +175,14 @@ priv fn receive_udp(mut x: Exchange) -> Option<torrent.TrackerReply> needs { std
 }
 
 priv fn advance_exchange(mut x: Exchange, mut poll: std.sys.Poller, event: std.sys.PollEvent)
-    -> Option<torrent.TrackerReply> needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, torrent.TrackerRefusal } {
+    -> Option<torrent.TrackerReply> needs { std.sys.Net, std.sys.Poll, tlsio.Tls }
+    fails { std.sys.IoError, torrent.TrackerRefusal, tlsio.CertificateError } {
     if event.error || (event.hangup && !event.readable) { fail tracker_error() }
     if x.phase == .Connecting {
         std.sys.Net.connect_finish(x.fd)?
         x.phase = .Sending
     }
+    if x.tls.enabled() { return advance_https(mut x, mut poll)? }
     if x.phase == .Sending {
         let n = std.sys.Net.send_from(x.fd, x.tx, x.sent) catch {
             std.sys.IoError { kind: .WouldBlock, .. } => return .None
@@ -176,6 +196,13 @@ priv fn advance_exchange(mut x: Exchange, mut poll: std.sys.Poller, event: std.s
         }
         return .None
     }
-    if x.phase == .Receiving { return receive_http(mut x)? }
+    if x.phase == .Receiving {
+        let previous = x.rx.len()
+        let n = std.sys.Net.recv_upto(x.fd, mut x.rx, 16384) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return .None
+            err => fail err
+        }
+        return decode_http(mut x, previous, n == 0)?
+    }
     receive_udp(mut x)?
 }

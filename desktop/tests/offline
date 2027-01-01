@@ -18,7 +18,7 @@ cp -r "$toolchain"/{blood,std-store,share} "$stage/toolchain/"
 cp -r "$cache" "$stage/cache"
 mkdir "$stage/include"
 cp -rL "$headers"/{xcb,webgpu,xkbcommon,wayland*,fontconfig,freetype*,ft2build.h,harfbuzz} "$stage/include/"
-packages=llvmPackages.clang,llvmPackages.lld,python3,git,wgpu-native,libxcb,libxkbcommon,wayland,harfbuzz,freetype,fontconfig,mesa,vulkan-loader,dejavu_fonts
+packages=llvmPackages.clang,llvmPackages.lld,python3,git,openssl,wgpu-native,libxcb,libxkbcommon,wayland,harfbuzz,freetype,fontconfig,mesa,vulkan-loader,dejavu_fonts
 dogrun --no-cache --packages "$packages" -- bash -euo pipefail -c '
   export BLOOD_TOOLCHAIN=local BLOOD_OFFLINE=1 BLOOD_JOBS=6
   export PATH="/workspace/$1/toolchain:$PATH" BLOOD_DB=/tmp/db BLOOD_PKG_CACHE=/tmp/pkgs

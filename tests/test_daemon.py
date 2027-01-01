@@ -421,8 +421,14 @@ class Daemon(DaemonHarness):
                 self.assertEqual(self.transfer("paused")["tracker_success"], 0)
 
     def test_tracker_failover_reaches_fourth_destination_in_later_tier(self):
-        with tracker() as (good, records), self.server():
-            blocked = [f"https://127.0.0.1:{port}/announce".encode() for port in (1, 2, 3)]
+        with ExitStack() as stack, tracker() as (good, records), self.server():
+            blocked = []
+            for _ in range(3):
+                # Reserve a port without listening. Each connection must
+                # fail regardless of other activity in this namespace.
+                reserved = stack.enter_context(socket.socket())
+                reserved.bind((HOST, 0))
+                blocked.append(f"https://{HOST}:{reserved.getsockname()[1]}/announce".encode())
             self.meta.write_bytes(bencode({b"info": self.f.info,
                                            b"announce-list": [blocked, [good.encode()]]}))
             self.add(announce=True)

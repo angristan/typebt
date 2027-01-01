@@ -1,7 +1,7 @@
 namespace session
 
 test "activity covers real monotonic intervals and preserves disconnected traffic" {
-    provide { std.sys.Host, NoDevice } {
+    provide { std.sys.Host, NoDevice, tlsio.Tls } {
         let e = Engine.open(std.sys.SocketAddr.localhost(0))?
         defer { let _ = try e.close() }
         e.record_activity(999_999)
@@ -37,7 +37,7 @@ test "activity covers real monotonic intervals and preserves disconnected traffi
 }
 
 test "activity records queue depth, interest, holds and wide byte counters" {
-    provide { std.sys.Host, NoDevice } {
+    provide { std.sys.Host, NoDevice, tlsio.Tls } {
         let e = Engine.open(std.sys.SocketAddr.localhost(0))?
         defer { let _ = try e.close() }
         e.add(race_fixture()?)?
@@ -62,7 +62,7 @@ test "activity records queue depth, interest, holds and wide byte counters" {
 }
 
 test "reimport and same-millisecond additions never inherit an older observation" {
-    provide { std.sys.Host, NoDevice } {
+    provide { std.sys.Host, NoDevice, tlsio.Tls } {
         let e = Engine.open(std.sys.SocketAddr.localhost(0))?
         defer { let _ = try e.close() }
         e.record_activity(0)
@@ -84,7 +84,7 @@ test "reimport and same-millisecond additions never inherit an older observation
 }
 
 test "quiet history shares sixty ticks and discards obsolete samples after a stall" {
-    provide { std.sys.Host, NoDevice } {
+    provide { std.sys.Host, NoDevice, tlsio.Tls } {
         let e = Engine.open(std.sys.SocketAddr.localhost(0))?
         defer { let _ = try e.close() }
         e.add(race_fixture()?)?
@@ -103,7 +103,7 @@ test "quiet history shares sixty ticks and discards obsolete samples after a sta
 }
 
 test "short connections to many transfers preserve every increment and release idle queues" {
-    provide { std.sys.Host, NoDevice } {
+    provide { std.sys.Host, NoDevice, tlsio.Tls } {
         let e = Engine.open(std.sys.SocketAddr.localhost(0))?
         defer { let _ = try e.close() }
         e.record_activity(0)
@@ -140,7 +140,7 @@ test "short connections to many transfers preserve every increment and release i
 }
 
 test "active history and its baseline follow a swap removal and a forced recheck" {
-    provide { std.sys.Host, NoDevice } {
+    provide { std.sys.Host, NoDevice, tlsio.Tls } {
         let e = Engine.open(std.sys.SocketAddr.localhost(0))?
         defer { let _ = try e.close() }
         e.record_activity(0)

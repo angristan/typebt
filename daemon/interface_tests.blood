@@ -124,7 +124,7 @@ priv layer FailDevice(point: Failure): swarmnet.Device needs { swarmnet.Device }
 }
 
 test "socket option failures stop setup and established sessions fail closed on loss" {
-    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live } {
+    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live, tlsio.Tls } {
         let addr = std.sys.SocketAddr.localhost(9)
         assert !swarmnet.Policy.local().pinned()
         if std.os.linux() {

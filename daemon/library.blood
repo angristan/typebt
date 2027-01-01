@@ -81,7 +81,7 @@ priv fn import_bytes(mut lib: Library, mut e: session.Engine, move args: control
 }
 
 priv fn change(mut lib: Library, mut e: session.Engine, id: str, action: str, expected: str) -> Reply
-    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, swarmnet.Device } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, swarmnet.Device, tlsio.Tls } {
     let .Some(index) = e.find(id) else { return problem(404, "Transfer no longer exists.") }
     if !control.action(action) { return problem(404, "Unknown transfer action.") }
     // Compare before saving, invalidating a checkpoint or claiming a stage.
@@ -180,7 +180,7 @@ priv fn published(mut lib: Library, mut e: session.Engine, i: u64)
 }
 
 priv fn advance(mut lib: Library, mut e: session.Engine) -> bool
-    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, storage.PublishPosix }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, storage.PublishPosix, tlsio.Tls }
     fails { std.sys.IoError } {
     let .Some(i) = e.next_check() else { return false }
     if lib.relocation is .Some(boxed) && boxed.view().admission == e.jobs[i].admission() {

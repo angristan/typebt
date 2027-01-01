@@ -1,7 +1,7 @@
 namespace session
 
 test "preparing a new seed location clears verified state and authorization before the first turn" {
-    provide { std.sys.Host, NoDevice } {
+    provide { std.sys.Host, NoDevice, tlsio.Tls } {
         let e = Engine.open(std.sys.SocketAddr.localhost(0))?
         defer { let _ = try e.close() }
         let j = priority_job()?

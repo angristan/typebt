@@ -6,7 +6,7 @@ TypeBT is a local BitTorrent client written in [Blood](https://github.com/anomal
 
 ## Build and test
 
-The main workspace pins Blood 0.0.28. Use its matching standard library, Clang and LLD, Python 3 and Node.js. The web bundle uses Node's built-in modules. The desktop has a separate workspace and [additional build inputs](desktop/README.md#reproduce-the-offline-linux-check).
+The main workspace pins Blood 0.0.28. Use its matching standard library, Clang and LLD, OpenSSL 3, Python 3 and Node.js. The CLI and daemon link to `libssl` and `libcrypto`. Tests use the `openssl` command to generate disposable certificates. The web bundle uses Node's built-in modules. The desktop has a separate workspace and [additional build inputs](desktop/README.md#reproduce-the-offline-linux-check).
 
 On NixOS with Dogrun, start with an existing trusted Blood distribution and a clean, dedicated worktree. The helper copies the toolchain into a disposable directory and runs offline. The optional switches add isolated Chromium and real-client tests.
 
@@ -19,7 +19,7 @@ For the core checks alone, run `scripts/offline` without switches. It runs Blood
 
 Add `--slow` to exercise real clients at 1 KiB/s. With `--reference`, that also runs four [paced qBittorrent transfers](bench/reference-limits.md). Allow about 40 extra minutes for both sets of slow cases in sequence.
 
-To run the underlying `scripts/check` directly, mount the checkout at `/workspace` in an isolated Linux environment with only interface `(1, "lo")`. Put the matching `blood` and compiler tools on `PATH`. Some tests check the working directory and interface list before opening sockets.
+To run the underlying `scripts/check` directly, mount the checkout at `/workspace` in an isolated Linux environment with only interface `(1, "lo")`. Put the matching `blood`, `openssl` and compiler tools on `PATH`. Make the OpenSSL 3 libraries available at link time and at runtime. In the Nix environment, `scripts/offline` sets `BLOOD_CC=/workspace/scripts/openssl-cc` to record the matching library path in each executable. Some tests check the working directory and interface list before opening sockets.
 
 The reference tests use qBittorrent and Transmission with new profiles and generated payloads. Transmission can connect directly to a listening TypeBT seed using its own saved peer list. A separate test uses a TCP relay. See [the interoperability notes](docs/compatibility.md) for what each test establishes.
 
@@ -48,7 +48,9 @@ build/typebt verify lab/data/sample.torrent lab/received --json
 
 TypeBT can upload verified pieces while it downloads the rest. A piece becomes available only after its hashes match and the staged writes have synced. The standalone downloader exits after verification and publication. Run the same command after an interruption to recheck the stage and fetch missing pieces.
 
-For outgoing seeding, start a listening downloader and specify its address with `--connect` on the seed. `--announce` explicitly enables loopback tracker discovery. Private torrents require that option and forbid manual peers.
+For outgoing seeding, start a listening downloader and specify its address with `--connect` on the seed. `--announce` enables loopback HTTP, HTTPS and UDP trackers with explicit ports. Private torrents require that option and forbid manual peers.
+
+An [HTTPS tracker](docs/compatibility.md#https-trackers) needs a certificate trusted by OpenSSL with the loopback IP in its subject alternative names. For a test CA, set `SSL_CERT_FILE` to the CA certificate in the environment of the daemon or standalone transfer. Restart that process after changing the trust store. The local browser endpoint still uses HTTP.
 
 `typebt magnet - --connect IP:PORT` reads a magnet URI from standard input and writes binary metainfo to standard output. Redirect it to a fresh file and check the exit code before importing it. Tracker hints never become part of this output.
 

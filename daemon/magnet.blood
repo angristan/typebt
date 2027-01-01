@@ -22,7 +22,7 @@ priv fn close_magnet(move m: PendingMagnet, mut e: session.Engine) needs { std.s
 
 priv fn start_magnet(mut s: Server, lib: Library, mut e: session.Engine,
     key: u64, move args: control.Import, paused: bool) -> Option<Reply>
-    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, swarmnet.Device } {
+    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, swarmnet.Device, tlsio.Tls } {
     if e.network_held() { return .Some(problem(503, MAGNET_HELD)) }
     if args.announce || args.web_seed {
         return .Some(problem(400, "Magnet links cannot supply trusted trackers or web seeds."))
@@ -83,7 +83,7 @@ priv fn awaiting_reply(fd: std.os.Fd) -> bool needs { std.sys.Net } {
 
 priv fn resolve_magnet(mut m: PendingMagnet, mut lib: Library, mut e: session.Engine,
     fd: std.os.Fd) -> Option<Reply>
-    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, swarmnet.Device } {
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, swarmnet.Device, tlsio.Tls } {
     if m.fetch.expired(std.sys.Clock.now()) { return .Some(problem(503, "Magnet peer timed out.")) }
     let result = m.fetch.advance(mut e) catch {
         std.sys.IoError {} if e.network_held() => return .Some(problem(503, MAGNET_LOST))
@@ -98,7 +98,7 @@ priv fn resolve_magnet(mut m: PendingMagnet, mut lib: Library, mut e: session.En
 }
 
 priv fn progress_magnets(mut s: Server, mut lib: Library, mut e: session.Engine)
-    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, swarmnet.Device }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, swarmnet.Device, tlsio.Tls }
     fails { std.sys.IoError } {
     let i = s.magnets.len()
     while i > 0 {

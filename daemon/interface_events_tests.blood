@@ -22,7 +22,7 @@ priv fn retryable(fd: std.os.Fd, expected: str) -> bool needs { std.sys.Net } fa
 }
 
 test "a magnet device failure cancels both control requests before the first handshake" {
-    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live } {
+    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live, tlsio.Tls } {
         if !std.os.linux() { assert (try swarmnet.Policy.require("lo")).is_err(); return }
         provide { std.sys.Clock.Test } {
             std.sys.Clock.Test.reset()
@@ -93,7 +93,7 @@ test "a magnet device failure cancels both control requests before the first han
 }
 
 priv fn private_download(url: str) -> session.Engine
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, swarmnet.Device }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, swarmnet.Device, tlsio.Tls }
     fails { std.sys.IoError, torrent.Error } {
     let info = "d6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:001122334455667788997:privatei1ee"
     let m = torrent.inspect("d8:announce${url.len()}:${url}4:info${info}e")?
@@ -106,7 +106,7 @@ priv fn private_download(url: str) -> session.Engine
     move e
 }
 
-priv fn finish_private(mut e: session.Engine) needs { std.sys.Net, std.sys.Poll } {
+priv fn finish_private(mut e: session.Engine) needs { std.sys.Net, std.sys.Poll, tlsio.Tls } {
     assert e.jobs[0].authorized
     e.jobs[0].state = .Seeding
     e.jobs[0].verified_pieces = 1
@@ -116,7 +116,7 @@ priv fn finish_private(mut e: session.Engine) needs { std.sys.Net, std.sys.Poll 
 
 priv fn udp_event(mut e: session.Engine, tracker: std.os.Fd, expected: u32, left: u64,
     interrupt: bool, refuse: bool)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.os.Libc, swarmnet.Device, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.os.Libc, swarmnet.Device, std.sys.Clock, tlsio.Tls }
     fails { std.sys.IoError } {
     let frame = std.bytes.Bytes.new()
     let from = std.sys.Net.recv_from(tracker, mut frame, 1024)?
@@ -145,7 +145,7 @@ priv fn udp_event(mut e: session.Engine, tracker: std.os.Fd, expected: u32, left
 }
 
 test "resume unsent tracker completion, avoid duplicate delivery and honor refusal" {
-    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live } {
+    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live, tlsio.Tls } {
         if !std.os.linux() { assert (try swarmnet.Policy.require("lo")).is_err(); return }
         provide { std.sys.Clock.Test } {
             std.sys.Clock.Test.reset()
@@ -187,7 +187,7 @@ test "resume unsent tracker completion, avoid duplicate delivery and honor refus
 }
 
 test "a timed-out completion after device loss retries a private start within a minute" {
-    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live } {
+    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live, tlsio.Tls } {
         if !std.os.linux() { assert (try swarmnet.Policy.require("lo")).is_err(); return }
         provide { std.sys.Clock.Test } {
             std.sys.Clock.Test.reset()
@@ -234,7 +234,7 @@ priv layer ShortRequest(sent: bool): std.sys.Net needs { std.sys.Net } {
 }
 
 test "HTTP completion retries only when the interrupted request sent no bytes" {
-    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live } {
+    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live, tlsio.Tls } {
         if !std.os.linux() { assert (try swarmnet.Policy.require("lo")).is_err(); return }
         provide { std.sys.Clock.Test } {
             for sent in [false, true] {
@@ -281,7 +281,7 @@ test "HTTP completion retries only when the interrupted request sent no bytes" {
 }
 
 test "hybrid layer reconnect fails closed on a new socket's pin failure" {
-    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live } {
+    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live, tlsio.Tls } {
         if !std.os.linux() { assert (try swarmnet.Policy.require("lo")).is_err(); return }
         let addr = std.sys.SocketAddr.localhost(0)
         let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?

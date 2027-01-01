@@ -100,16 +100,16 @@ priv fn tracker_ready(j: Job, now: u64) -> bool {
 }
 
 priv fn launch(mut e: Engine, index: u64, slot: u64, event: torrent.Event, now: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } fails { std.sys.IoError, swarmnet.BindingError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device, tlsio.Tls } fails { std.sys.IoError, swarmnet.BindingError } {
     let url = tracker_at(e.jobs[index].meta, slot)?
     let tracker = parse_tracker(url)?
     let id = tracker_id(e.jobs[index].tracker_ids, url)
     let request = counters(e.jobs[index], e.bind.port(), event)
     let token = TRACKER_BASE | e.next_token
     e.next_token += 1
-    let x = open_exchange(e.policy, tracker, move request, id, e.jobs[index].generation, slot, token, now)?
+    let x = open_exchange(e.policy, mut e.tls, tracker, move request, id, e.jobs[index].generation, slot, token, now)?
     errdefer close_exchange(move x)
-    let interest = if tracker.protocol == .Http { std.sys.Interest.of(.Writable) } else { interests(false) }
+    let interest = if tracker.protocol == .Udp { interests(false) } else { std.sys.Interest.of(.Writable) }
     std.sys.Poll.register_fd(mut e.poll, x.fd.borrow(), std.sys.Token { raw: token }, interest)?
     e.exchanges.push_linear(move x)
     if event != .Stopped {
@@ -118,33 +118,39 @@ priv fn launch(mut e: Engine, index: u64, slot: u64, event: torrent.Event, now: 
     }
 }
 
-priv fn tracker_failed(mut e: Engine, i: u64, slot: u64, event: torrent.Event, now: u64, refused: bool)
+@derive(Copy, Eq)
+priv enum TrackerFailure { Unavailable, Refused, Certificate }
+
+priv fn tracker_failed(mut e: Engine, i: u64, slot: u64, event: torrent.Event, now: u64, cause: TrackerFailure)
     needs { std.sys.Net, std.sys.Poll } {
     e.jobs[i].tracker_failure += 1
     if event == .Stopped {
         tracker_wake(mut e.trackers, i)
         return
     }
-    if event == .Started || refused { e.jobs[i].completion_pending = false }
+    let revoked = cause != .Unavailable
+    if event == .Started || revoked { e.jobs[i].completion_pending = false }
     let count = e.jobs[i].meta.tracker_count()
     let private = e.jobs[i].meta.private_torrent
-    let switching = private && count > 1 && (event != .Completed || refused)
-    // Refusal revokes authorization. A private switch, even on timeout,
-    // also invalidates the old peer set before contacting another tracker.
-    // A public primary's refusal says nothing about a working fallback.
-    if switching || (refused && (private || e.jobs[i].last_tracker == .Some(slot))) {
+    let switching = private && count > 1 && (event != .Completed || revoked)
+    // Drop private peers on refusal, a failed identity check or a tracker
+    // switch. A public primary's failure says nothing about a working fallback.
+    if switching || (revoked && (private || e.jobs[i].last_tracker == .Some(slot))) {
         e.jobs[i].authorized = false
         e.jobs[i].last_tracker = .None
         if private { drop_job_peers(mut e, i) }
     }
-    if (event == .Completed && !refused) || count == 0 {
+    if (event == .Completed && !revoked) || count == 0 {
         completion_failed(mut e.jobs[i], now)
         return
     }
     if !advance_tracker(mut e.jobs[i].tracker_order, slot, count) {
         e.jobs[i].next_announce = tracker_deadline(now, 60)
-        e.jobs[i].tracker_status = if refused { "Tracker rejected the announce; retry in 60 seconds" }
-            else { "Tracker unavailable or blocked; retry in 60 seconds" }
+        e.jobs[i].tracker_status = match cause {
+            .Refused => "Tracker rejected the announce; retry in 60 seconds"
+            .Certificate => "Tracker certificate verification failed; retry in 60 seconds"
+            .Unavailable => "Tracker unavailable or blocked; retry in 60 seconds"
+        }
     } else {
         e.jobs[i].next_announce = now
         tracker_wake(mut e.trackers, i)
@@ -152,8 +158,9 @@ priv fn tracker_failed(mut e: Engine, i: u64, slot: u64, event: torrent.Event, n
     }
 }
 
-priv fn tracker_result(mut e: Engine, pos: u64, move result: Option<torrent.TrackerReply>, now: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } fails { swarmnet.BindingError } {
+priv fn tracker_result(mut e: Engine, pos: u64, move result: Option<torrent.TrackerReply>, now: u64,
+    cause: TrackerFailure = .Unavailable)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device, tlsio.Tls } fails { swarmnet.BindingError } {
     let x = e.exchanges.swap_remove(pos) catch { std.NotFound {} => return }
     e.unwatch(x.fd)
     defer close_exchange(move x)
@@ -166,7 +173,7 @@ priv fn tracker_result(mut e: Engine, pos: u64, move result: Option<torrent.Trac
     }
     let event = x.announce.event
     let .Some(reply) = move result else {
-        tracker_failed(mut e, i, x.slot, event, now, x.refused)
+        tracker_failed(mut e, i, x.slot, event, now, cause)
         return
     }
     e.jobs[i].tracker_success += 1
@@ -193,14 +200,26 @@ priv fn tracker_result(mut e: Engine, pos: u64, move result: Option<torrent.Trac
     }
 }
 
+priv fn expire_tracker(mut e: Engine, i: u64, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device, tlsio.Tls } fails { swarmnet.BindingError } {
+    e.tracker_timeouts += 1
+    tracker_result(mut e, i, .None, now)?
+}
+
 priv fn dispatch_tracker(mut e: Engine, event: std.sys.PollEvent, now: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } fails { swarmnet.BindingError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device, tlsio.Tls } fails { swarmnet.BindingError } {
     for i in 0..e.exchanges.len() {
         if e.exchanges[i].token != event.token.raw { continue }
+        // A ready event can arrive at or after the deadline, even when
+        // the poll started earlier. Do not send a late request.
+        if e.exchanges[i].deadline <= now { return expire_tracker(mut e, i, now)? }
         let reply = advance_exchange(mut e.exchanges[i], mut e.poll, event) catch {
             torrent.TrackerRefusal {} => {
-                e.exchanges[i].refused = true
-                tracker_result(mut e, i, .None, now)?
+                tracker_result(mut e, i, .None, now, .Refused)?
+                return
+            }
+            tlsio.CertificateError {} => {
+                tracker_result(mut e, i, .None, now, .Certificate)?
                 return
             }
             std.sys.IoError { .. } => {
@@ -216,11 +235,12 @@ priv fn dispatch_tracker(mut e: Engine, event: std.sys.PollEvent, now: u64)
 // A completed announce is consumed at launch. Restore it only if no HTTP
 // bytes have gone out, or UDP was still waiting for the connect reply.
 // Replaying a possibly delivered event can double-count a completion.
-priv fn interrupt_trackers(mut e: Engine) needs { std.sys.Net, std.sys.Poll } {
+priv fn interrupt_trackers(mut e: Engine) needs { std.sys.Net, std.sys.Poll, tlsio.Tls } {
     while !e.exchanges.is_empty() {
         let x = e.exchanges.pop_linear() catch { std.NotFound {} => break }
         e.unwatch(x.fd)
-        let unsent = x.phase == .UdpConnect || (x.sent == 0 && (x.phase == .Connecting || x.phase == .Sending))
+        let unsent = if x.tls.enabled() { !x.tls.request_started() }
+            else { x.phase == .UdpConnect || (x.sent == 0 && (x.phase == .Connecting || x.phase == .Sending)) }
         if unsent && x.announce.event == .Completed {
             if e.by_id.get_cloned_str(std.enc.hex_str(x.announce.info_hash)) is .Some(i) &&
                 e.jobs[i].generation == x.generation && e.jobs[i].last_tracker == .Some(x.slot) {
@@ -231,7 +251,7 @@ priv fn interrupt_trackers(mut e: Engine) needs { std.sys.Net, std.sys.Poll } {
     }
 }
 
-priv fn cancel_tracker(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn cancel_tracker(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Poll, tlsio.Tls } {
     let i = e.exchanges.len()
     while i > 0 {
         i -= 1
@@ -246,13 +266,13 @@ priv fn cancel_tracker(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.P
 // Pausing and removing an entry are durable local operations. A device
 // failure while sending the optional stop holds the remaining transfers.
 pub fn Engine.stop_tracking(mut e: Engine, i: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, swarmnet.Device } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, swarmnet.Device, tlsio.Tls } {
     let now = std.sys.Clock.now()
     stop_announce(mut e, i, now) catch { swarmnet.BindingError {} => enter_hold(mut e, now) }
 }
 
 priv fn stop_announce(mut e: Engine, i: u64, now: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } fails { swarmnet.BindingError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device, tlsio.Tls } fails { swarmnet.BindingError } {
     if i >= e.jobs.len() || !e.jobs[i].tracking { return }
     tracker_cancel(mut e.trackers, i)
     cancel_tracker(mut e, i)
@@ -279,7 +299,7 @@ priv fn stop_announce(mut e: Engine, i: u64, now: u64)
     }
 }
 
-pub fn Engine.completed(mut e: Engine, i: u64) needs { std.sys.Net, std.sys.Poll } {
+pub fn Engine.completed(mut e: Engine, i: u64) needs { std.sys.Net, std.sys.Poll, tlsio.Tls } {
     if i >= e.jobs.len() || !e.jobs[i].tracking { return }
     // Completing a file selection does not imply completing the torrent.
     // Keep an outstanding start and the ordinary interval intact.
@@ -315,14 +335,11 @@ pub fn Engine.wake_sources(mut e: Engine, i: u64) {
 }
 
 priv fn schedule_trackers(mut e: Engine, now: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } fails { swarmnet.BindingError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device, tlsio.Tls } fails { swarmnet.BindingError } {
     let end = e.exchanges.len()
     while end > 0 {
         end -= 1
-        if e.exchanges[end].deadline <= now {
-            e.tracker_timeouts += 1
-            tracker_result(mut e, end, .None, now)?
-        }
+        if e.exchanges[end].deadline <= now { expire_tracker(mut e, end, now)? }
     }
     if e.shutting_down || e.exchanges.len() >= TRACKER_LIMIT || e.trackers.ready.is_empty() { return }
     // A failed launch can immediately enqueue the next URL. Spend at most
@@ -347,7 +364,7 @@ priv fn schedule_trackers(mut e: Engine, now: u64)
         launch(mut e, i, slot, event, now) catch {
             std.sys.IoError {} => {
                 if completed { e.jobs[i].completion_pending = false }
-                tracker_failed(mut e, i, slot, event, now, false)
+                tracker_failed(mut e, i, slot, event, now, .Unavailable)
                 continue
             }
             _ => ?
@@ -360,7 +377,7 @@ priv fn schedule_trackers(mut e: Engine, now: u64)
 /// Limit shutdown work across the whole session, including unresponsive
 /// trackers. Do not start new peer connections or accept new work while draining.
 pub fn Engine.drain(mut e: Engine, timeout_ns: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs, swarmnet.Device }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs, swarmnet.Device, tlsio.Tls }
     fails { std.sys.IoError } {
     if e.network_held() { return }
     if e.interface_required() {
@@ -400,7 +417,7 @@ pub fn Engine.drain(mut e: Engine, timeout_ns: u64)
 }
 
 pub fn Engine.wait_completion(mut e: Engine)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs, swarmnet.Device }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs, swarmnet.Device, tlsio.Tls }
     fails { std.sys.IoError } {
     let deadline = std.sys.Clock.now() + TRACKER_TIMEOUT
     while std.sys.Clock.now() < deadline {

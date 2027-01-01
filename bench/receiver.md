@@ -1,10 +1,12 @@
 # Does the receiver limit warm TCP uploads?
 
-Run from the checkout root in offline Dogrun with the pinned Blood toolchain
-on `PATH`, private loopback and an existing `build/` directory:
+Run from the checkout root in offline Dogrun with the pinned Blood toolchain,
+Clang, LLD and OpenSSL 3 on `PATH`, private loopback and an existing `build/`
+directory:
 
 ```sh
 blood --version
+export BLOOD_CC=/workspace/scripts/openssl-cc
 blood --frozen build --release typebt.main -o build/typebt
 python3 -I -B bench/receiver.py build/typebt --mib 64 --piece-kib 1024 --depth 32 --repeat 6 --python
 ```

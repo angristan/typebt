@@ -17,7 +17,7 @@ priv fn location_job(root: str, name: str, count: u64) -> session.Job
 }
 
 test "a paused candidate uses a bounded checking slot across dense removal without gaining trust" {
-    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live } {
+    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live, tlsio.Tls } {
         let base = if std.os.target() == .MacOs { "/private/tmp" } else { "/tmp" }
         let tmp = std.r#test.TempDir.new_in(base, "typebt-locations")?
         defer tmp.close_quiet()

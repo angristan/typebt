@@ -344,7 +344,7 @@ priv fn start_magnet(mut poll: std.sys.Poller, token: std.sys.Token, move link: 
 }
 
 pub fn MagnetFetch.open(mut e: Engine, key: u64, move link: torrent.Magnet, address: std.sys.SocketAddr)
-    -> MagnetFetch needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, swarmnet.Device } fails { std.sys.IoError } {
+    -> MagnetFetch needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, swarmnet.Device, tlsio.Tls } fails { std.sys.IoError } {
     if e.network_held() { fail std.sys.io(.Denied, "waiting for required interface") }
     if key >= CONTROL { fail std.sys.io(.Invalid, "control token") }
     start_magnet(mut e.poll, std.sys.Token { raw: CONTROL | key }, move link, address, e.policy, e.holds) catch {
@@ -436,7 +436,7 @@ priv fn MagnetFetch.drive(mut f: MagnetFetch, mut poll: std.sys.Poller, mut drop
 
 /// Call only on a readiness notification for this fetch's control key.
 pub fn MagnetFetch.advance(mut f: MagnetFetch, mut e: Engine)
-    -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, swarmnet.Device } fails { std.sys.IoError, torrent.Error } {
+    -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, swarmnet.Device, tlsio.Tls } fails { std.sys.IoError, torrent.Error } {
     if e.network_held() || f.generation != e.holds { fail std.sys.io(.Denied, "magnet interface lost") }
     // Another control request can add a private torrent between connect and
     // the first writable event. Recheck before every handshake write, including

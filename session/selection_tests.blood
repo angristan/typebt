@@ -33,7 +33,7 @@ test "skip omits unneeded pieces even on the final scan and under Allowed Fast" 
 }
 
 test "selection binds on activation and live order changes retain the same piece set" {
-    provide { std.sys.Host, NoDevice } {
+    provide { std.sys.Host, NoDevice, tlsio.Tls } {
         let e = Engine.open(std.sys.SocketAddr.localhost(0))?
         defer { let _ = try e.close() }
         let j = priority_job()?
