@@ -16,6 +16,10 @@ dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
 dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
   build/typebtd --images --counts 2 --announce --idle 1 --cli build/typebt
 
+# Give each seed a distinct binary ID. Wait for every seed to return it.
+dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
+  build/typebtd --counts 10000 --announce --tracker-ids --idle 125
+
 # Paused many-file stress test
 dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
   build/typebtd --counts 0 --many 1187 1189 --idle 5
@@ -90,6 +94,17 @@ checks zero failures and timeouts and per-seed success in snapshots.
 requests and unique hashes observed during idle. Require `all_reannounced`
 for the 30-minute profile. A short pilot may only exercise initial starts.
 Shutdown announces are outside the measured interval.
+
+With `--tracker-ids`, the tracker returns a 26-byte binary ID on each
+`started` reply and omits the field on every later reply. Every regular
+request must include the same eight-digit uppercase hexadecimal key,
+peer ID and correct binary `trackerid` for that info hash. `ids_confirmed`
+counts unique seeds that have echoed their ID since startup. At 125 s
+or longer the harness requires a regular request from every seed during
+idle. `id_coverage` reports `partial` until every seed in a populated case
+has reannounced during idle. The tracker stores identities in memory and
+never includes their values in output.
+Run with and without the option to measure the cost of retaining IDs.
 
 ## Other profiles
 

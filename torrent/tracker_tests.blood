@@ -20,7 +20,7 @@ priv fn sample_announce(event: Event) -> Announce {
     Announce {
         info_hash: [0, 255, ' ', '+', '&', '=', '?', '/', '#', '%', 'A', 'b', '0', '-', '_', '.', '~', 1, 2, 3],
         peer_id: b"-TB0001-123456789012",
-        port: 6881, uploaded: 7, downloaded: 4294967297, left: 13, event
+        key: 0x0012ABFF, port: 6881, uploaded: 7, downloaded: 4294967297, left: 13, event
     }
 }
 
@@ -36,13 +36,48 @@ test "announce encodes binary identities and preserves existing queries" {
     assert announce_path("/", sample_announce(.Completed))?.ends_with("event=completed")
 }
 
+test "tracker key uses the same four bytes on HTTP and UDP" {
+    let a = sample_announce(.Regular)
+    let id: [u8; 5] = [0, '&', '=', '+', 255]
+    assert announce_path("/?other=key%3D%FF", a, id)?.ends_with("&key=0012ABFF&trackerid=%00%26%3D%2B%FF")
+    let msg = udp_announce(1, 2, a)?
+    assert std.bytes.eq(msg[88..92], [0, 0x12, 0xab, 0xff])
+    a.key = 0
+    assert announce_path("/key", a)?.ends_with("&key=00000000")
+    a.key = std.u32.MAX
+    assert announce_path("/?passkey=1&nottrackerid=2", a)?.ends_with("&key=FFFFFFFF")
+}
+
+test "existing HTTP tracker fields win without changing encoded values" {
+    let a = sample_announce(.Regular)
+    let query = "/?pass=%FF&%4beY=one%20two&tracke%72id=three+four"
+    let path = announce_path(query, a, "ignored")?
+    assert path.starts_with("$query&info_hash=") && path.ends_with("&numwant=50")
+    assert announce_path("/?key&", a, "x")?.ends_with("&numwant=50&trackerid=x")
+    assert announce_path("/?trackerid=", a, "ignored")?.ends_with("&numwant=50&key=0012ABFF")
+    assert announce_path("/?field=%FF&x=key&y=trackerid", a, "x")?.ends_with("&key=0012ABFF&trackerid=x")
+}
+
+test "tracker IDs are bounded opaque byte strings on successful replies" {
+    let base = "d8:intervali1e5:peers0:10:tracker id"
+    let src = std.bytes.of_str("${base}5:")
+    src.push_bytes([0, 38, 13, 10, 255, 'e'])
+    assert std.bytes.eq(tracker_reply(src)?.tracker_id, [0, 38, 13, 10, 255])
+    assert tracker_reply("${base}512:${std.text.repeat("v", 512)}e")?.tracker_id.len() == 512
+    assert tracker_reply("${base}513:${std.text.repeat("v", 513)}e")?.tracker_id.is_empty()
+    assert tracker_reply("${base}i7ee")?.tracker_id.is_empty()
+    assert tracker_reply("${base}0:e")?.tracker_id.is_empty()
+    assert invalid_announce("d14:failure reason1:x10:tracker id1:ye", true)
+    assert (try announce_path("/", sample_announce(.Regular), std.text.repeat("x", 513))).is_err()
+}
+
 test "announce rejects request splitting and oversized targets" {
     let a = sample_announce(.Regular)
     let bad: Vec<str> = ["", "http://host", "/a\r\nX:1", "/a\n", "/a b", "/a#frag", std.text.repeat("/", 4097)]
     for s in bad { assert (try announce_path(s, a)).is_err() }
     a.port = 0
     assert (try announce_path("/", a)).is_err()
-    assert (try udp_announce(1, 2, 3, a)).is_err()
+    assert (try udp_announce(1, 2, a)).is_err()
 }
 
 test "compact tracker peers share a bound across families and skip invalid endpoints" {
@@ -90,7 +125,7 @@ test "BEP 15 connect and announce have fixed network byte order" {
     let wrong_transaction: Option<u64> = try udp_connect_reply(reply, 41)
     assert wrong_transaction.is_none()
     let a = sample_announce(.Started)
-    let msg = udp_announce(id, 17, 18, a)?
+    let msg = udp_announce(id, 17, a)?
     assert msg.len() == 98
     assert std.bytes.load_u64_be(msg, 0) == id
     assert std.bytes.load_u32_be(msg, 8) == 1 && std.bytes.load_u32_be(msg, 12) == 17
@@ -98,7 +133,7 @@ test "BEP 15 connect and announce have fixed network byte order" {
     assert std.bytes.load_u64_be(msg, 56) == a.downloaded
     assert std.bytes.load_u64_be(msg, 64) == a.left && std.bytes.load_u64_be(msg, 72) == a.uploaded
     assert std.bytes.load_u32_be(msg, 80) == 2 && std.bytes.load_u32_be(msg, 84) == 0
-    assert std.bytes.load_u32_be(msg, 88) == 18 && std.bytes.load_u32_be(msg, 92) == 50
+    assert std.bytes.load_u32_be(msg, 88) == a.key && std.bytes.load_u32_be(msg, 92) == 50
     assert std.bytes.load_u16_be(msg, 96) == a.port
 }
 
@@ -128,14 +163,14 @@ test "HTTP tracker minimum intervals apply even when interval is smaller" {
 
 test "BEP 41 preserves escaped targets and the legacy BEP 15 request" {
     let a = sample_announce(.Started)
-    let base = udp_announce(1, 2, 3, a)?
+    let base = udp_announce(1, 2, a)?
     assert base.len() == 98
-    assert std.bytes.eq(base, udp_announce(1, 2, 3, a, "/announce")?)
-    let data = udp_announce(1, 2, 3, a, "/dir?a=b&c=d")?
+    assert std.bytes.eq(base, udp_announce(1, 2, a, "/announce")?)
+    let data = udp_announce(1, 2, a, "/dir?a=b&c=d")?
     assert std.bytes.eq(data[..98], base)
     assert data[98] == 2 && data[99] == 12 && std.bytes.eq(data[100..], "/dir?a=b&c=d")
     let path = "/a%2fb:@!$&'()*+,;=-._~?key=%FF+%23/?"
-    let escaped = udp_announce(1, 2, 3, a, path)?
+    let escaped = udp_announce(1, 2, a, path)?
     assert std.bytes.eq(escaped[100..], path)
 }
 
@@ -144,7 +179,7 @@ test "BEP 41 includes every option header in the datagram budget" {
     let sizes: Vec<u64> = [255, 256, 510, 511, 1124]
     for size in sizes {
         let path = "/${std.text.repeat("x", size - 1)}"
-        let data = udp_announce(1, 2, 3, a, path)?
+        let data = udp_announce(1, 2, a, path)?
         let i: u64 = 98
         let pos: u64 = 0
         while pos < size {
@@ -160,5 +195,5 @@ test "BEP 41 includes every option header in the datagram budget" {
         "", "relative", "//host", "/a b", "/a#b", "/a\\b", "/a\r\n", "/é", "/a[b]", "/a|b",
         "/%", "/%f", "/%0g", "/?x=%z0", "/${std.text.repeat("x", 1124)}"
     ]
-    for target in bad { assert (try udp_announce(1, 2, 3, a, target)).is_err() }
+    for target in bad { assert (try udp_announce(1, 2, a, target)).is_err() }
 }

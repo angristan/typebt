@@ -164,6 +164,36 @@ dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
   build/typebtd --counts 10000 --announce --idle 1800 --cli build/typebt
 ```
 
+### Per-transfer tracker identity
+
+A loopback HTTP tracker assigned each of 10,000 small seeds a distinct
+26-byte binary ID at startup and omitted it in all subsequent replies.
+Every regular announce returned the right ID, peer ID and session key.
+Both 125-second runs used the same release daemon and 32 KiB payloads.
+
+| Tracker reply | Idle time (s) | Regular announces | CPU (% of one core) | Final PSS (KiB) | Extra MiB per 1,000 seeds |
+|---|---:|---:|---:|---:|---:|
+| No ID | 125 | 10,516 | 0.3860 | 39,973 | 3.72 |
+| Binary ID | 125 | 10,515 | 0.3540 | 41,286 | 3.84 |
+| Binary ID | 250 | 24,534 | 0.4204 | 41,287 | 3.84 |
+
+The matched pair differed by 1,313 KiB of final daemon PSS across the
+library. Each run ended with nine descriptors. The longer run covers at
+least two reannounces per seed. The short windows on a shared host do
+not isolate a CPU effect. PSS reflects the actual IDs in this fixture;
+the metadata budget reserves room for a 512-byte replacement per saved ID.
+Release daemon SHA-256:
+`2bf22ec190fd95d098a5272f31084520dd9016248fd36461b1d74852a9e1344b`.
+
+```sh
+dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
+  build/typebtd --counts 10000 --announce --idle 125
+for seconds in 125 250; do
+  dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
+    build/typebtd --counts 10000 --announce --tracker-ids --idle "$seconds"
+done
+```
+
 ### Startup experiments
 
 A separate series uses 10,000 small 32 KiB files. Readiness includes

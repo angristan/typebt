@@ -439,6 +439,7 @@ class Network(TransferFixture):
             udp.settimeout(4)
             self.meta = self.f.write(self.root, f"udp://{HOST}:{udp.getsockname()[1]}/announce")
             with process("seed", self.meta, self.root, "--announce") as (proc, port):
+                keys = []
                 for event, total in ((2, 0), (3, len(self.f.data))):
                     req, sender = udp.recvfrom(1024)
                     magic, command, tx = struct.unpack("!QII", req)
@@ -452,6 +453,7 @@ class Network(TransferFixture):
                     conn, command, tx = struct.unpack("!QII", announce[:16])
                     self.assertEqual((conn, command, len(announce)), (42, 1, 98))
                     self.assertEqual(announce[16:36], self.f.info_hash)
+                    keys.append(announce[88:92])
                     self.assertEqual(struct.unpack("!QQQI", announce[56:84]), (0, 0, total, event))
                     self.assertEqual(struct.unpack("!H", announce[-2:]), (port,))
                     peer = socket.inet_aton(HOST) + struct.pack("!H", listener.getsockname()[1])
@@ -461,6 +463,7 @@ class Network(TransferFixture):
                             Leecher(self.f).download(sock, initiator=False)
                         proc.terminate()
                 self.assertEqual(proc.wait(timeout=3), 0)
+                self.assertEqual(keys[0], keys[1])
 
     def test_download_reorders_blocks_and_announces_completion_once(self):
         with listen() as server, tracker(server.getsockname()[1]) as (url, records):
@@ -473,6 +476,8 @@ class Network(TransferFixture):
                         serve_piece(wire, self.f, i, reverse=True)
                 self.assertEqual(proc.wait(timeout=4), 0)
             self.assertEqual([r[b"event"] for r in records], [b"started", b"completed", b"stopped"])
+            self.assertRegex(records[0][b"key"], rb"^[0-9A-F]{8}$")
+            self.assertEqual(len({r[b"key"] for r in records}), 1)
             self.assertEqual(int(records[0][b"left"]), len(self.f.data))
             self.assertEqual(int(records[-1][b"left"]), 0)
             self.assertEqual(int(records[-1][b"downloaded"]), len(self.f.data))

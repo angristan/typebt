@@ -2,6 +2,7 @@ namespace torrent
 
 priv const REPLY_LIMIT: u64 = 256 * 1024
 priv const PEER_LIMIT: u64 = 512
+pub const TRACKER_ID_LIMIT: u64 = 512
 
 @derive(Copy, Eq)
 pub enum Event { Started, Stopped, Completed, Regular }
@@ -9,6 +10,7 @@ pub enum Event { Started, Stopped, Completed, Regular }
 pub struct Announce {
     pub info_hash: [u8; 20]
     pub peer_id: [u8; 20]
+    pub key: u32
     pub port: u16
     pub uploaded: u64
     pub downloaded: u64
@@ -24,11 +26,32 @@ pub struct TrackerRefusal {}
 pub struct TrackerReply {
     pub interval: u64
     pub peers: Vec<std.sys.SocketAddr>
+    pub tracker_id: Vec<u8> = []
+}
+
+// Decode field names only. A passkey or another value can contain arbitrary
+// escaped bytes, and must survive the round trip in its original spelling.
+priv fn supplied(query: str, name: str) -> bool {
+    let pos: u64 = 0
+    while pos < query.len() {
+        let end = query.find_from("&", pos) ?? query.len()
+        let field = query[pos..end]
+        let raw = field[..field.find("=") ?? field.len()]
+        if raw.len() >= name.len() && raw.len() <= 3 * name.len() {
+            let key = ""
+            if (try std.url.decode_component(raw, mut key)).is_ok() && std.text.eq_ignore_ascii_case(key, name) {
+                return true
+            }
+        }
+        pos = end + 1
+    }
+    false
 }
 
 /// Append to an already escaped origin-form target, preserving tracker passkeys.
-pub fn announce_path(path: str, a: Announce) -> str fails { Error } {
+pub fn announce_path(path: str, a: Announce, tracker_id: [u8] = []) -> str fails { Error } {
     if a.port == 0 { fail invalid(0, "invalid announce port") }
+    if tracker_id.len() > TRACKER_ID_LIMIT { fail invalid(0, "tracker ID too long") }
     if path.len() > 4096 || !path.starts_with("/") {
         fail invalid(0, "invalid announce path")
     }
@@ -39,8 +62,10 @@ pub fn announce_path(path: str, a: Announce) -> str fails { Error } {
         }
     }
     let out = path.clone()
-    if (try path.find("?")) is .Ok(pos) {
+    let pos = path.find("?") ?? path.len()
+    if pos < path.len() {
         if pos + 1 < path.len() && !path.ends_with("&") { out.push("&") }
+        pos += 1
     } else {
         out.push("?")
     }
@@ -49,6 +74,16 @@ pub fn announce_path(path: str, a: Announce) -> str fails { Error } {
     out.push("&peer_id=")
     std.url.encode_component_bytes(mut out, a.peer_id)
     out.push("&port=${a.port}&uploaded=${a.uploaded}&downloaded=${a.downloaded}&left=${a.left}&compact=1&numwant=50")
+    let query = path[pos..]
+    if !supplied(query, "key") {
+        let key: [u8; 4] = [0; 4]
+        std.bytes.store_u32_be_slice(mut key, 0, a.key)
+        out.push("&key=${std.enc.hex_str_in(key, .Upper)}")
+    }
+    if !tracker_id.is_empty() && !supplied(query, "trackerid") {
+        out.push("&trackerid=")
+        std.url.encode_component_bytes(mut out, tracker_id)
+    }
     match a.event {
         .Started => out.push("&event=started")
         .Stopped => out.push("&event=stopped")
@@ -126,6 +161,11 @@ pub fn tracker_reply(src: [u8]) -> TrackerReply fails { Error, TrackerRefusal } 
     if peers6 is .Some(i) {
         compact_peers(mut reply, string_value(tree, src, i)?, tree.tokens[i].payload.to_u64(), .V6)?
     }
+    // This optional extension must not invalidate an otherwise useful reply.
+    if lookup(tree, src, 0, "tracker id")? is .Some(i) && tree.tokens[i].kind == .String {
+        let id = string_value(tree, src, i)?
+        if id.len() <= TRACKER_ID_LIMIT { reply.tracker_id = id.to_vec() }
+    }
     reply
 }
 
@@ -173,7 +213,7 @@ pub fn valid_udp_target(path: str) -> bool {
     true
 }
 
-pub fn udp_announce(connection: u64, txid: u32, key: u32, a: Announce, path: str = "/") -> Vec<u8> fails { Error } {
+pub fn udp_announce(connection: u64, txid: u32, a: Announce, path: str = "/") -> Vec<u8> fails { Error } {
     if a.port == 0 { fail invalid(0, "invalid announce port") }
     if !valid_udp_target(path) { fail invalid(0, "invalid UDP tracker target") }
     let size = if path == "/" || path == "/announce" { 0 } else { path.len() }
@@ -193,7 +233,7 @@ pub fn udp_announce(connection: u64, txid: u32, key: u32, a: Announce, path: str
         .Stopped => 3
     })
     out.push_u32_be(0)
-    out.push_u32_be(key)
+    out.push_u32_be(a.key)
     out.push_u32_be(50)
     out.push_u16_be(a.port)
     // URLData concatenates raw bytes, even across a percent escape.

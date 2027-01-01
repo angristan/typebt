@@ -4,6 +4,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import select
 import signal
 import socket
@@ -53,7 +54,10 @@ class Announcer(BaseRequestHandler):
                 check(remaining > 0, "oversize headers")
             fields = parse_query(line.split(b"?", 1)[1].split(b" ", 1)[0].decode("ascii"))
             interval = self.server.record(fields)
-            body = bencode({b"interval": interval, b"peers": b""})
+            reply = {b"interval": interval, b"peers": b""}
+            if self.server.tracker_ids and fields.get(b"event") == b"started":
+                reply[b"tracker id"] = self.server.tag(fields[b"info_hash"])
+            body = bencode(reply)
             self.request.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
         except Exception:
             self.server.failed.set()  # Never log a request or its query string.
@@ -62,12 +66,15 @@ class Announcer(BaseRequestHandler):
 class Tracker(TCPServer):
     request_queue_size = 64
 
-    def __init__(self):
+    def __init__(self, tracker_ids):
         super().__init__(("127.0.0.1", 0), Announcer)
         self.url = f"http://127.0.0.1:{self.server_address[1]}/announce".encode()
         self.lock = threading.Lock()
         self.failed = threading.Event()
         self.expected = set()
+        self.tracker_ids = tracker_ids
+        self.sessions = {}
+        self.confirmed = set()
         self.last = {}
         self.total = 0
         self.late = 0
@@ -76,6 +83,10 @@ class Tracker(TCPServer):
     @staticmethod
     def interval(key):
         return 60 + int.from_bytes(key[:4], "big") % 60
+
+    @staticmethod
+    def tag(key):
+        return b"\x00&+=%\xff" + key
 
     def record(self, fields):
         key = fields[b"info_hash"]
@@ -89,6 +100,16 @@ class Tracker(TCPServer):
             now = clock()
             if self.closing and event == b"stopped":
                 return interval
+            if self.tracker_ids:
+                session = fields[b"peer_id"], fields.get(b"key", b"")
+                check(re.fullmatch(rb"[0-9A-F]{8}", session[1]), "bad session key")
+                if key in self.sessions:
+                    check(self.sessions[key] == session and fields.get(b"trackerid") == self.tag(key),
+                          "session or tracker ID changed")
+                    self.confirmed.add(key)
+                else:
+                    check(b"trackerid" not in fields, "unexpected initial tracker ID")
+                    self.sessions[key] = session
             if key in self.last:
                 gap = now - self.last[key]
                 check(event == b"" and gap >= interval - 0.1, "unexpected reannounce")
@@ -112,16 +133,22 @@ class Tracker(TCPServer):
             overdue = sum(end - t > self.interval(k) + 5 for k, t in self.last.items())
             check(unique == len(self.expected) and not overdue and not self.late,
                   "missing or late tracker activity")
+            confirmed = len(self.confirmed)
+            if self.tracker_ids and end - start >= 125:
+                check(repeated == confirmed == unique, "incomplete tracker ID coverage")
         return dict(started=unique, announces=total, idle_announces=total - initial,
-                    idle_unique=repeated, all_reannounced=bool(unique and repeated == unique))
+                    idle_unique=repeated, all_reannounced=bool(unique and repeated == unique),
+                    ids_confirmed=confirmed if self.tracker_ids else None,
+                    id_coverage=("full" if unique and confirmed == repeated == unique else "partial")
+                    if self.tracker_ids else None)
 
 
 @contextmanager
-def local_tracker(enabled):
+def local_tracker(enabled, tracker_ids):
     if not enabled:
         yield None
         return
-    with Tracker() as tracker:
+    with Tracker(tracker_ids) as tracker:
         thread = threading.Thread(target=tracker.serve_forever, args=(0.05,), daemon=True)
         thread.start()
         try:
@@ -532,7 +559,7 @@ def timeout(*_):
 def trial(options, count, many):
     seconds = options.idle if count else min(options.idle, 5)
     with (tempfile.TemporaryDirectory(dir=Path(os.sep, "tmp")) as tmp,
-          local_tracker(options.announce and not many) as tracker):
+          local_tracker(options.announce and not many, options.tracker_ids) as tracker):
         base = Path(tmp)
         state, root = base / "state", base / "data"
         signal.alarm(options.deadline)
@@ -572,6 +599,8 @@ def main():
     profile.add_argument("--dense", action="store_true", help="1,024 digests per 32 KiB payload")
     profile.add_argument("--images", action="store_true", help="sparse 1 GiB seeds, 1 MiB pieces")
     parser.add_argument("--announce", action="store_true", help="use a private loopback tracker")
+    parser.add_argument("--tracker-ids", action="store_true",
+                        help="check regular announces for stable keys and tracker IDs; use --idle 125 for full coverage")
     parser.add_argument("--counts", nargs="+", type=int)
     parser.add_argument("--idle", type=int, default=5, help="pre-snapshot seconds per populated case")
     parser.add_argument("--refresh", type=int, default=0, help="paired full and incremental reads after idle")
@@ -595,6 +624,8 @@ def main():
         PIECE = 32
     if options.counts is None:
         options.counts = [1000, 10000]
+    if options.tracker_ids and (not options.announce or not any(options.counts)):
+        parser.error("--tracker-ids needs --announce and a populated active case")
     if options.history and (not options.after_upload or 30 < options.after_upload < 65 or not any(options.counts)):
         parser.error("--history needs a populated case and --after-upload 3..30 or 65..180")
     if options.deadline is None:
@@ -617,7 +648,8 @@ def main():
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     os.umask(0o077)
     print(json.dumps(dict(daemon_sha256=hashlib.sha256(options.binary.read_bytes()).hexdigest(),
-                          announce=options.announce, images=options.images, deadline_s=options.deadline,
+                          announce=options.announce, tracker_ids=options.tracker_ids,
+                          images=options.images, deadline_s=options.deadline,
                           piece_bytes=PIECE, bytes_per_transfer=SIZE, idle_s=options.idle,
                           refresh_pairs=options.refresh, after_upload_s=options.after_upload,
                           history=options.history)), flush=True)

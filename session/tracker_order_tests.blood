@@ -25,6 +25,36 @@ test "a successful tracker moves to the front of its own tier" {
     assert tiers == [["b", "a"], ["e", "c", "d"], ["f"]]
 }
 
+test "admitting the same info hash again draws a fresh peer ID and session key" {
+    let meta = torrent.inspect("d8:announce1:a4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:12345678901234567890ee")?
+    provide { std.sim.SimClockStore(), std.sim.SimTapeStore() } {
+        std.sim.TapeCtrl.seed(731)
+        provide { std.sim.SimRandom, std.sim.SimClock } {
+            let a = Job.new(meta.clone(), "/", .Seed, .None)?
+            let b = Job.new(move meta, "/", .Seed, .None)?
+            assert a.peer_id != b.peer_id && a.tracker_key != b.tracker_key
+            assert counters(a, 42, .Regular).key == counters(a, 42, .Stopped).key
+            assert counters(a, 42, .Started).key != counters(b, 42, .Started).key
+        }
+    }
+}
+
+test "tracker IDs respect the session budget and survive omitted fields" {
+    let ids: Vec<TrackerId> = []
+    let a = "http://127.0.0.1:42/?x=a"
+    let b = "http://127.0.0.1:42/?x=b"
+    let cost = tracker_id_cost(a)
+    assert learn_id(mut ids, a, [1], cost - 1) == 0 && ids.is_empty()
+    assert learn_id(mut ids, a, [1], cost) == cost
+    assert learn_id(mut ids, b, [2], cost) == cost
+    assert learn_id(mut ids, a, [], cost) == 0 && ids.len() == 2
+    assert std.bytes.eq(tracker_id(ids, a), [1])
+    assert learn_id(mut ids, a, [3, 0, 255], 0) == 0 && ids.len() == 2
+    assert std.bytes.eq(tracker_id(ids, a), [3, 0, 255])
+    assert std.bytes.eq(tracker_id(ids, b), [2])
+    assert tracker_id(ids, "http://127.0.0.1:42/").is_empty()
+}
+
 test "failed private backups try each other URL once in tier order" {
     for count in 1..=16 {
         for first in 0..count {

@@ -2,19 +2,57 @@ namespace session
 
 priv fn counters(j: Job, port: u16, event: torrent.Event) -> torrent.Announce {
     torrent.Announce {
-        info_hash: j.meta.info_hash, peer_id: j.peer_id, port, event,
+        info_hash: j.meta.info_hash, peer_id: j.peer_id, key: j.tracker_key, port, event,
         uploaded: j.rates.uploaded, downloaded: j.rates.downloaded,
         left: j.meta.total - j.verified_bytes
     }
 }
 
-priv fn tracker_at(m: torrent.Meta, index: u64) -> Tracker fails { std.sys.IoError } {
+priv fn tracker_at(m: torrent.Meta, index: u64) -> view str from { m } fails { std.sys.IoError } {
     let n = index
     for tier in m.tiers {
-        if n < tier.len() { return parse_tracker(tier[n])? }
+        if n < tier.len() { return tier[n] }
         n -= tier.len()
     }
     fail std.sys.io(.Invalid, "no tracker")
+}
+
+// Exact original URLs distinguish credentials and follow BEP 12 promotions.
+// Reserve space for a replacement at the maximum length when first learning
+// an ID. Optional tracker replies cannot take us over the metadata budget.
+priv struct TrackerId {
+    url: str
+    value: Vec<u8>
+}
+
+priv fn tracker_id_cost(url: str) -> u64 { 128 + url.len() + torrent.TRACKER_ID_LIMIT }
+
+priv fn tracker_id(ids: [TrackerId], url: str) -> [u8] from { ids } {
+    for id in ids {
+        if id.url == url { return id.value.view_of() }
+    }
+    []
+}
+
+priv fn learn_id(mut ids: Vec<TrackerId>, url: view str, move value: Vec<u8>, room: u64) -> u64 {
+    if value.is_empty() || value.len() > torrent.TRACKER_ID_LIMIT { return 0 }
+    for id in mut ids {
+        if id.url == url {
+            id.value = move value
+            return 0
+        }
+    }
+    let cost = tracker_id_cost(url)
+    if cost > room { return 0 }
+    ids.push(TrackerId { url: url.to_owned(), value: move value })
+    cost
+}
+
+priv fn remember_id(mut j: Job, slot: u64, move value: Vec<u8>, room: u64) -> u64 {
+    let url = tracker_at(j.meta, slot) catch { std.sys.IoError { .. } => return 0 }
+    let extra = learn_id(mut j.tracker_ids, url, move value, room)
+    j.cost += extra
+    extra
 }
 
 priv fn drop_job_peers(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Poll } {
@@ -63,11 +101,13 @@ priv fn tracker_ready(j: Job, now: u64) -> bool {
 
 priv fn launch(mut e: Engine, index: u64, slot: u64, event: torrent.Event, now: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } fails { std.sys.IoError, swarmnet.BindingError } {
-    let tracker = tracker_at(e.jobs[index].meta, slot)?
+    let url = tracker_at(e.jobs[index].meta, slot)?
+    let tracker = parse_tracker(url)?
+    let id = tracker_id(e.jobs[index].tracker_ids, url)
     let request = counters(e.jobs[index], e.bind.port(), event)
     let token = TRACKER_BASE | e.next_token
     e.next_token += 1
-    let x = open_exchange(e.policy, tracker, move request, e.jobs[index].generation, slot, token, now)?
+    let x = open_exchange(e.policy, tracker, move request, id, e.jobs[index].generation, slot, token, now)?
     errdefer close_exchange(move x)
     let interest = if tracker.protocol == .Http { std.sys.Interest.of(.Writable) } else { interests(false) }
     std.sys.Poll.register_fd(mut e.poll, x.fd.borrow(), std.sys.Token { raw: token }, interest)?
@@ -130,6 +170,11 @@ priv fn tracker_result(mut e: Engine, pos: u64, move result: Option<torrent.Trac
         return
     }
     e.jobs[i].tracker_success += 1
+    if !reply.tracker_id.is_empty() {
+        let room = METADATA_LIMIT - e.metadata_bytes
+        let value = std.mem.replace(mut reply.tracker_id, [])
+        e.metadata_bytes += remember_id(mut e.jobs[i], x.slot, move value, room)
+    }
     if event == .Stopped {
         tracker_wake(mut e.trackers, i)
         return

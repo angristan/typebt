@@ -12,6 +12,8 @@ test "announce destinations are canonical loopback literals only" {
     let local_http = parse_tracker("http://127.0.0.1:3333/announce?token=abc")?
     assert local_http.address == std.sys.SocketAddr.localhost(3333)
     assert local_http.path == "/announce?token=abc"
+    assert parse_tracker("http://[::1]:44?x=y/z")?.path == "/?x=y/z"
+    assert parse_tracker("http://127.0.0.1:42?key=%FF")?.path == "/?key=%FF"
     let udp = parse_tracker("udp://[::1]:4000/announce")?
     assert udp.address == std.sys.SocketAddr.localhost_v6(4000)
     assert parse_tracker("udp://127.0.0.1:42")?.path == "/"

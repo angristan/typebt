@@ -303,7 +303,8 @@ priv fn MagnetFetch.connect(mut f: MagnetFetch, mut poll: std.sys.Poller)
     needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, swarmnet.Device }
     fails { std.sys.IoError, swarmnet.BindingError } {
     f.protocol.deadline = std.sys.Clock.now() + MAGNET_IO
-    f.protocol.id = random_id()?
+    let (peer_id, _) = random_identity()?
+    f.protocol.id = peer_id
     f.protocol.read = .Handshake
     f.protocol.wanted = 68
     f.protocol.tx = wire.handshake(f.protocol.swarm, f.protocol.id)

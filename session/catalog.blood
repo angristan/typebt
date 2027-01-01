@@ -62,6 +62,7 @@ pub fn Engine.compact_seed(mut e: Engine, i: u64) {
     e.jobs[i].file_choices = false
     e.jobs[i].meta.index_hashes()
     e.jobs[i].cost = e.jobs[i].meta.resident_cost() + e.jobs[i].metadata_path.len() + current_cost(e.jobs[i])
+    for id in e.jobs[i].tracker_ids { e.jobs[i].cost += tracker_id_cost(id.url) }
     e.metadata_bytes += e.jobs[i].cost
 }
 

@@ -152,6 +152,25 @@ assert the lifecycle events TypeBT sends.
   interval with `min interval`. An explicit empty `announce-list`
   suppresses `announce`. An older session entry that depended on this
   fallback can be removed without contacting the legacy tracker.
+  Each transfer gets a fresh 32-bit [session key](https://www.bittorrent.org/beps/bep_0007.html).
+  It stays fixed through pause, resume, failover and stop. HTTP sends
+  eight uppercase hexadecimal digits. [UDP](https://www.bittorrent.org/beps/bep_0015.html)
+  sends the same value in network order and draws fresh transaction IDs.
+  [Loopback tests](../tests/test_tracker_udp.py) cover an IPv4 HTTP
+  failure followed by an IPv6 UDP start and stop.
+
+  A successful HTTP `tracker id` reply can set or replace an opaque ID
+  for that transfer and exact URL. Later HTTP requests echo it as a
+  percent-encoded `trackerid`. Empty, missing, non-string or oversized
+  IDs and failed replies leave the previous ID intact. Each ID is
+  limited to 512 bytes. If the metadata budget is full, TypeBT skips
+  learning new IDs. [Tracker tests](../tests/test_trackers.py) exercise
+  promotion, completion, removal and late replies. Session keys and
+  learned IDs stay out of manifests, snapshots and metrics. Restart or
+  re-import starts a new session. Existing `key` and `trackerid` query
+  fields take precedence in HTTP URLs, including escaped or mixed-case
+  field names. The original query stays byte-for-byte intact.
+
   UDP trackers with no target, `/` or `/announce` use the 98-byte BEP 15
   request. Other targets use [BEP 41 URLData](https://www.bittorrent.org/beps/bep_0041.html).
   TypeBT preserves the escaped path and query, including a query with

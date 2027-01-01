@@ -1,17 +1,17 @@
 """Scripted HTTP tracker tiers. Run inside offline Dogrun on private loopback."""
 import hashlib
 import json
+import re
 import select
 import socket
 import sys
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
-from urllib.parse import unquote_to_bytes
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_daemon as control
-from lab import HOST, LEECH_ID, Seeder, Wire, bencode, check, connect, listen
+from lab import HOST, LEECH_ID, Seeder, Wire, bencode, check, connect, listen, parse_query
 
 
 def url(listener, name):
@@ -19,7 +19,7 @@ def url(listener, name):
 
 
 @contextmanager
-def exchange(listener, expected, event=b"started", timeout=4):
+def announce(listener, expected, event=b"started", timeout=4):
     listener.settimeout(timeout)
     with listener.accept()[0] as sock:
         sock.settimeout(3)
@@ -31,10 +31,15 @@ def exchange(listener, expected, event=b"started", timeout=4):
         method, target, _ = bytes(data).split(b"\r\n", 1)[0].split(b" ")
         check(method == b"GET", "wrong tracker method")
         path, query = target.split(b"?", 1)
-        fields = {k: unquote_to_bytes(v) for k, v in
-                  (part.split(b"=", 1) for part in query.split(b"&"))}
+        fields = parse_query(query.decode("ascii"))
         check(fields[b"info_hash"].hex() == expected, "wrong torrent")
         check(fields.get(b"event") == event, "wrong announce event")
+        yield sock, path, fields
+
+
+@contextmanager
+def exchange(listener, expected, event=b"started", timeout=4):
+    with announce(listener, expected, event, timeout) as (sock, path, fields):
         check(fields[b"key"] == b"do-not-log", "tracker query changed")
         yield sock, path
 
@@ -158,23 +163,136 @@ class TierTests(control.DaemonHarness):
 
     def test_delayed_stop_is_not_credited_to_a_readded_hash(self):
         with listen() as server, self.server("--metrics"):
-            self.metadata([[url(server, "announce")]])
+            self.metadata([[f"http://{HOST}:{server.getsockname()[1]}/announce".encode()]])
             self.add(announce=True)
-            with exchange(server, self.hash) as (sock, _):
-                reply(sock)
+            with announce(server, self.hash) as (sock, _, fields):
+                original = fields[b"peer_id"], fields[b"key"]
+                reply(sock, **{"tracker id": b"old-tag"})
             control.until(lambda: self.transfer()["tracker_success"] == 1)
             self.action("remove")
-            with exchange(server, self.hash, b"stopped") as (old, _):
+            with announce(server, self.hash, b"stopped") as (old, _, fields):
+                check((fields[b"peer_id"], fields[b"key"]) == original, "identity changed before stop")
+                self.assertEqual(fields[b"trackerid"], b"old-tag")
                 self.add(announce=True)
-                with exchange(server, self.hash) as (new, _):
-                    reply(old)
+                with announce(server, self.hash) as (new, _, fields):
+                    self.assertNotIn(b"trackerid", fields)
+                    current = fields[b"peer_id"], fields[b"key"]
+                    check(current != original, "reused removed session")
+                    reply(old, **{"tracker id": b"obsolete"})
                     control.until(lambda: b"\ntypebt_tracker_success_total 2\n" in self.request("/metrics"))
                     self.assertEqual(self.transfer()["tracker_success"], 0)
                     reply(new)
             control.until(lambda: self.transfer()["tracker_success"] == 1)
             self.action("pause")
-            with exchange(server, self.hash, b"stopped") as (sock, _):
+            with announce(server, self.hash, b"stopped") as (sock, _, fields):
+                self.assertNotIn(b"trackerid", fields)
+                check((fields[b"peer_id"], fields[b"key"]) == current, "changed re-added session")
                 reply(sock)
+            self.action("remove")
+            self.add(announce=True)
+            with announce(server, self.hash) as (sock, _, fields):
+                # Permit a chance 32-bit collision without accepting a constant
+                # per-process or per-hash key across all three admissions.
+                check(len({original[1], current[1], fields[b"key"]}) > 1, "reused key across admissions")
+                reply(sock)
+            control.until(lambda: self.transfer()["tracker_success"] == 1)
+            self.action("pause")
+            with announce(server, self.hash, b"stopped") as (sock, _, _):
+                reply(sock)
+
+    def test_tracker_id_charges_survive_publication_and_end_at_removal(self):
+        def used():
+            return int(re.search(rb"^typebt_metadata_budget_used_bytes (\d+)$",
+                                 self.request("/metrics"), re.M)[1])
+
+        with listen() as server, self.server("--metrics"):
+            self.metadata([[url(server, "announce")]])
+            self.add(announce=True)
+            with exchange(server, self.hash) as (sock, _):
+                seed_cost = used()
+                reply(sock, **{"tracker id": b"first"})
+            control.until(lambda: self.transfer()["tracker_success"] == 1)
+            extra = used() - seed_cost
+            self.assertGreaterEqual(extra, 512)
+            self.action("remove")
+            with announce(server, self.hash, b"stopped") as (sock, _, fields):
+                self.assertEqual(fields[b"trackerid"], b"first")
+                reply(sock)
+            self.assertEqual(used(), 0)
+
+            dest = self.data / "received"
+            dest.mkdir()
+            self.add(announce=True, mode="download", root=str(dest))
+            with announce(server, self.hash) as (sock, _, fields):
+                self.assertNotIn(b"trackerid", fields)
+                download_cost = used()
+                reply(sock, **{"tracker id": b"next"})
+            control.until(lambda: self.transfer()["tracker_success"] == 1)
+            self.assertEqual(used(), download_cost + extra)
+            with connect(self.peer) as peer:
+                Seeder(self.f).serve(peer, initiator=True)
+            self.transfer("seeding")
+            with announce(server, self.hash, b"completed") as (sock, _, fields):
+                self.assertEqual(fields[b"trackerid"], b"next")
+                self.assertEqual(used(), seed_cost + extra)
+                reply(sock, **{"tracker id": b"\x00" * 512})
+            control.until(lambda: self.transfer()["tracker_success"] == 2)
+            self.assertEqual(used(), seed_cost + extra)
+            self.action("remove")
+            with announce(server, self.hash, b"stopped") as (sock, _, fields):
+                check(fields[b"trackerid"] == bytes(512), "replacement ID lost")
+                reply(sock)
+            self.assertEqual(used(), 0)
+            self.f.verify(b"".join((dest / self.f.name / f[0]).read_bytes() for f in self.f.files))
+
+    def check_redaction(self, key):
+        for data in (json.dumps(self.request()).encode(), self.request("/metrics"),
+                     (self.state / "session.json").read_bytes()):
+            check(b"do-not-log" not in data and b"trackerid" not in data, "tracker ID retained outside session")
+            check(not re.search(rb'"(?:tracker_)?key"\s*:', data), "tracker key field exposed")
+            # Pure decimal keys can coincide with timestamps and counters.
+            if not key.isdigit():
+                check(key not in data, "tracker key exposed")
+
+    def test_tracker_id_follows_the_exact_url_after_failover(self):
+        first = b"\x00&=+\xff%/do-not-log\r\n"
+        second = b"other-do-not-log"
+        with listen() as server, self.server("--metrics"):
+            base = f"http://{HOST}:{server.getsockname()[1]}".encode()
+            # Same authority and path. Only the opaque query differs.
+            self.metadata([[base + b"?a=%FF"], [base + b"/?a=B"]])
+            self.add(announce=True)
+            with announce(server, self.hash) as (sock, path, fields):
+                self.assertEqual((path, fields[b"a"]), (b"/", b"\xff"))
+                self.assertNotIn(b"trackerid", fields)
+                key = fields[b"key"]
+                self.assertRegex(key, rb"^[0-9A-F]{8}$")
+                reply(sock, **{"tracker id": first})
+            control.until(lambda: self.transfer()["tracker_success"] == 1)
+            self.check_redaction(key)
+
+            def take(event, query, expected, **extra):
+                with announce(server, self.hash, event) as (sock, path, fields):
+                    self.assertEqual((path, fields[b"a"]), (b"/", query))
+                    self.assertEqual(fields[b"key"], key)
+                    check(fields.get(b"trackerid") == expected, "tracker ID missing or sent to wrong URL")
+                    reply(sock, **extra)
+
+            self.action("pause")
+            take(b"stopped", b"\xff", first)
+            self.action("resume")
+            take(b"started", b"\xff", first, **{"failure reason": b"try next", "tracker id": b"ignored"})
+            take(b"started", b"B", None, **{"tracker id": second})
+            control.until(lambda: self.transfer()["tracker_success"] == 3)
+            self.check_redaction(key)
+            self.action("pause")
+            take(b"stopped", b"B", second)
+            self.action("resume")
+            take(b"started", b"\xff", first, **{"tracker id": b"updated-do-not-log"})
+            control.until(lambda: self.transfer()["tracker_success"] == 5)
+            self.check_redaction(key)
+            self.action("pause")
+            take(b"stopped", b"\xff", b"updated-do-not-log")
 
     def test_promote_within_tier_then_restart_at_first_tier(self):
         with listen() as primary, listen() as backup, listen() as legacy, self.server():
@@ -185,16 +303,19 @@ class TierTests(control.DaemonHarness):
                 reply(sock, 503)
             with exchange(primary, self.hash) as (sock, winner):
                 self.assertEqual({failed, winner}, {b"/a", b"/b"})
-                reply(sock)
+                reply(sock, **{"tracker id": b"promoted"})
             control.until(lambda: self.transfer()["tracker_success"] == 1)
             self.action("pause")
-            with exchange(primary, self.hash, b"stopped") as (sock, last):
+            with announce(primary, self.hash, b"stopped") as (sock, last, fields):
                 self.assertEqual(last, winner)
+                self.assertEqual(fields[b"trackerid"], b"promoted")
+                self.assertEqual(fields[b"key"], b"do-not-log")
                 reply(sock)
             self.action("resume")
             for name in (winner, failed):
-                with exchange(primary, self.hash) as (sock, path):
+                with announce(primary, self.hash) as (sock, path, fields):
                     self.assertEqual(path, name)
+                    self.assertEqual(fields.get(b"trackerid"), b"promoted" if name == winner else None)
                     reply(sock, 503)
             with exchange(backup, self.hash) as (sock, path):
                 self.assertEqual(path, b"/c")

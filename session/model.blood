@@ -97,6 +97,8 @@ pub struct Job {
     pub reused_bytes: u64 = 0
     priv reused_total: u64 = 0
     priv peer_id: [u8; 20]
+    priv tracker_key: u32 = 0
+    priv tracker_ids: Vec<TrackerId> = []
     priv bitfield: Vec<u8> = []
     pub pex: bool = false
     pub pex_sent: u64 = 0
@@ -114,13 +116,14 @@ pub struct Job {
     priv retry_seconds: u64 = 1
 }
 
-priv fn random_id() -> [u8; 20] needs { std.sys.Random } fails { std.sys.IoError } {
-    let bytes = std.sys.Random.bytes(12) catch { _ => fail std.sys.io(.Invalid, "peer ID randomness") }
+// Draw the BEP 7 session key separately from the bytes exposed to peers.
+priv fn random_identity() -> ([u8; 20], u32) needs { std.sys.Random } fails { std.sys.IoError } {
+    let bytes = std.sys.Random.bytes(16) catch { _ => fail std.sys.io(.Invalid, "session identity randomness") }
     let id: [u8; 20] = [0; 20]
     let prefix = b"-TB0100-"
     for i in 0..8 { id[i] = prefix[i] }
     for i in 0..12 { id[8 + i] = bytes[i] }
-    id
+    (id, std.bytes.load_u32_be(bytes, 12))
 }
 
 priv fn full_bitmap(count: u64) -> Vec<u8> {
@@ -137,10 +140,10 @@ pub fn Job.new(move meta: torrent.Meta, root: str, mode: Mode, target: Option<st
     }
     let cost = meta.resident_cost()
     let id = meta.id()
-    let peer_id = random_id()?
+    let (peer_id, tracker_key) = random_identity()?
     let file_choices = mode == .Download && has_file_choices(meta)
     Job {
-        cost, id: move id, meta: move meta, root: root.clone(), mode, target, peer_id, file_choices,
+        cost, id: move id, meta: move meta, root: root.clone(), mode, target, peer_id, tracker_key, file_choices,
         rates: Rates { sampled: std.sys.Clock.now() }, state: .Checking
     }
 }
