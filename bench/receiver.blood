@@ -1,0 +1,158 @@
+namespace receiver
+
+priv const BLOCK: u64 = 16384
+
+priv fn invalid(reason: str) -> std.sys.IoError needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(reason)
+    std.sys.io(.Invalid, reason)
+}
+
+priv fn barrier(label: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$label\n")?
+    let token = std.bytes.Bytes.new()
+    if std.sys.Stdio.read_in(mut token)? != 1 { fail invalid("sync") }
+}
+
+priv fn exact(fd: std.os.Fd, mut frame: Vec<u8>, size: u64, pos: u64 = 0)
+    needs { std.os.Libc, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError } {
+    let at = pos
+    while at < size {
+        let dst = frame.items.slice_mut(at, size)
+        let n = fd.read(mut dst)?
+        if n == 0 { fail invalid("short frame") }
+        at += n
+    }
+}
+
+// A preloaded control for the same sequential request pipeline. Read the
+// actual request keys before answering. There is no torrent state, storage
+// or polling in this sender.
+priv fn framed(fd: std.os.Fd, piece: u64, depth: u64, data: [u8])
+    needs { std.os.Libc, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError } {
+    let blocks = data.len() / BLOCK
+    let requests = Vec.filled<u8>(17 * depth, 0)
+    let prefix: [u8; 13] = [0; 13]
+    std.bytes.store_u32_be_slice(mut prefix, 0, (BLOCK + 9).to_u32())
+    prefix[4] = 7
+    let sent: u64 = 0
+    std.sys.Stdio.write_out("ready\n")?
+    while sent < blocks {
+        let n = fd.read(mut requests.items.slice_mut(0, std.num.min(depth, blocks - sent) * 17))?
+        if n == 0 { fail invalid("short request") }
+        let count = (n + 16) / 17
+        exact(fd, mut requests, 17 * count, n)?
+        for i in 0..count {
+            let at = i * 17
+            let start = sent * BLOCK
+            if std.bytes.load_u32_be(requests, at) != 13 || requests[at + 4] != 6 ||
+                std.bytes.load_u32_be(requests, at + 5).to_u64() != start / piece ||
+                std.bytes.load_u32_be(requests, at + 9).to_u64() != start % piece ||
+                std.bytes.load_u32_be(requests, at + 13).to_u64() != BLOCK {
+                fail invalid("request")
+            }
+            std.bytes.store_u32_be_slice(mut prefix, 5, (start / piece).to_u32())
+            std.bytes.store_u32_be_slice(mut prefix, 9, (start % piece).to_u32())
+            let payload = data[start..start + BLOCK]
+            let written = std.os.send_vectored2(fd.borrow(), prefix, payload)?
+            if written < prefix.len() { std.os.send_all(fd, prefix[written..])? }
+            if written < prefix.len() + BLOCK { std.os.send_all(fd, payload[written.saturating_sub(prefix.len())..])? }
+            sent += 1
+        }
+    }
+    barrier("done")?
+}
+
+// One request per block, always issued in sequential order. A reply can
+// complete any previously issued block exactly once.
+priv fn transfer(fd: std.os.Fd, piece: u64, depth: u64, expected: [u8])
+    needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { std.os.Errno, std.sys.IoError } {
+    let bulk = piece == 0
+    let header: u64 = if bulk { 0 } else { 13 }
+    let blocks = expected.len() / BLOCK
+    let frame = Vec.filled<u8>(BLOCK + header, 0)
+    // A nonzero fill touches output pages before timing, like Python bytearray.
+    let output = Vec.filled<u8>(expected.len(), 165)
+    let seen = Vec.filled<bool>(blocks, false)
+    let batch = std.bytes.Bytes.with_capacity(depth * 17)
+    let sent: u64 = 0
+    let controls: u64 = 0
+    barrier("ready")?
+    let start = std.sys.Clock.now()
+    if bulk { std.os.send_all(fd, b"B")? }
+    for received in 0..blocks {
+        let offset = received * BLOCK
+        if !bulk && sent < blocks && sent - received <= depth / 2 {
+            batch.clear()
+            while sent < blocks && sent - received < depth {
+                let pos = sent * BLOCK
+                batch.push_u32_be(13)
+                batch.push_byte(6)
+                batch.push_u32_be((pos / piece).to_u32())
+                batch.push_u32_be((pos % piece).to_u32())
+                batch.push_u32_be(BLOCK.to_u32())
+                sent += 1
+            }
+            std.os.send_all(fd, batch)?
+        }
+        exact(fd, mut frame, BLOCK + header)?
+        if !bulk {
+            // Some real senders repeat UNCHOKE after the first request.
+            // Keep the common case at one read and reassemble across the
+            // extra frame without accepting other message types.
+            while std.bytes.load_u32_be(frame, 0) == 1 && frame[4] == 1 {
+                controls += 1
+                if controls > 64 { fail invalid("excess controls") }
+                let keep = BLOCK + header - 5
+                frame.copy_within(0, 5, keep)
+                exact(fd, mut frame, BLOCK + header, keep)?
+            }
+            if std.bytes.load_u32_be(frame, 0).to_u64() != BLOCK + 9 || frame[4] != 7 {
+                fail invalid("piece header: ${std.bytes.load_u32_be(frame, 0)} / ${frame[4]}")
+            }
+            let index = std.bytes.load_u32_be(frame, 5).to_u64()
+            let begin = std.bytes.load_u32_be(frame, 9).to_u64()
+            if index >= expected.len() / piece || begin >= piece || begin % BLOCK != 0 {
+                fail invalid("piece range")
+            }
+            offset = index * piece + begin
+            let id = offset / BLOCK
+            if id >= sent || seen[id] { fail invalid("not pending") }
+            seen[id] = true
+        }
+        output.copy_from_slice(offset, frame, header, BLOCK)
+    }
+    let elapsed = std.sys.Clock.now() - start
+    barrier("done")?
+    if !bulk && (sent != blocks || seen.contains(false)) { fail invalid("coverage") }
+    if !std.bytes.eq(output, expected) { fail invalid("payload") }
+    std.sys.Stdio.write_out("$elapsed\n")?
+}
+
+pub fn main() fails { std.sys.IoError, std.os.Errno, std.Malformed, std.Overflow } {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        let fd = std.os.from_raw(std.num.parse_u64(args[0])?.to_i32())
+        defer std.os.close_quiet(move fd)
+        let image = std.sys.Fs.read(args[1])?
+        if args[2] == "send" {
+            let trigger = Vec.filled<u8>(1, 0)
+            std.sys.Stdio.write_out("ready\n")?
+            exact(fd, mut trigger, 1)?
+            if trigger[0] != 66 { fail invalid("bulk trigger") }
+            std.os.send_all(fd, image)?
+            barrier("done")?
+        } else {
+            let piece = std.num.parse_u64(args[2])?
+            let depth = std.num.parse_u64(args[3])?
+            if depth < 1 || depth > 64 || image.len() == 0 || image.len() % BLOCK != 0 ||
+                piece % BLOCK != 0 || (piece != 0 && image.len() % piece != 0) {
+                fail invalid("geometry")
+            }
+            if piece > 0 && args.len() == 5 && args[4] == "framed" {
+                framed(fd, piece, depth, image)?
+            } else {
+                transfer(fd, piece, depth, image)?
+            }
+        }
+    }
+}

@@ -378,3 +378,19 @@ For the tiny replay workload throughput fell 12.6% and CPU rose 7.0%.
 Time waiting on the run queue varied substantially, including a median
 1.7 → 14.5 ms on that workload. These trials support the improvement in
 initial service for small pieces. They do not establish a general speedup.
+
+### Receiver cost on a warm seed
+
+Switching the receiver from Python to Blood increased TypeBT's median
+replay throughput from 1,833 to 3,880 MiB/s in [12 repetitions with
+1 MiB pieces](receiver.md#saturated-64-mib-image). Replay receiver CPU
+fell from 0.512 to 0.204 seconds/GiB. Sender CPU changed little. With
+the native receiver, TypeBT delivered 97.2% of the preloaded framed
+sender's throughput in the median pair. That ratio fell to 92.5% with
+64 KiB pieces and 89.3% with 16 KiB pieces. The bulk control was slower
+than framed memory. The sustained TCP ceiling remains open.
+
+The same native receiver measured 717 MiB/s on TypeBT's first pass,
+587 MiB/s from qBittorrent 5.3.1 and 137 MiB/s from Transmission 4.1.4.
+Both references used less sender CPU per byte than TypeBT on that pass.
+See the linked experiment for timing, cache differences and limitations.

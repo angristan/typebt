@@ -101,7 +101,8 @@ the driver reports this as a failed trial.
 
 [Development scorecard](scorecard.md) · [Library scale](library.md) ·
 [Merkle proof replay](proofs.md) · [Concurrent TCP uploads](fanout.md) ·
-[Resident block costs](requests.md) · [Daemon churn](churn.md)
+[Resident block costs](requests.md) · [Native TCP receiver](receiver.md) ·
+[Daemon churn](churn.md)
 
 ## Sustained cache turnover
 
