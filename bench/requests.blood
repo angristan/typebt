@@ -1,0 +1,133 @@
+namespace session
+
+// Installed only in the probe's disposable workspace. The sink validates
+// the framing and both ends of each block, accepting one complete write.
+priv layer Drain(piece: u64): std.sys.Net needs { std.sys.Net } {
+    fn send_vectored2(_fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        if a.len() != 13 || b.len() != 16384 || a[4] != 7 || std.bytes.load_u32_be(a, 0) != 16393 {
+            fail std.sys.io(.Invalid, "PIECE header")
+        }
+        let offset = std.bytes.load_u32_be(a, 5).to_u64() * piece + std.bytes.load_u32_be(a, 9).to_u64()
+        if std.bytes.load_u32_be(a, 9).to_u64() >= piece || offset % 16384 != 0 || offset >= 1048576 ||
+            b[0] != (offset / 16384).to_u8() || b[16383] != (255 - offset / 16384).to_u8() {
+            fail std.sys.io(.Invalid, "PIECE range")
+        }
+        a.len() + b.len()
+    }
+    ..
+}
+
+// Record only the piece/offset pairs for an untimed pass. The inner
+// sink still checks each payload against the key it actually received.
+priv layer RecordKeys: std.sys.Net needs { std.sys.Net } {
+    fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.send_vectored2(fd, a, b)?
+        std.sys.Net.send(fd, a[5..])?
+        n
+    }
+    ..
+}
+
+priv fn request_pass(mut peer: Peer, mut job: Job, mut pool: Pool, batch: std.bytes.Bytes, depth: u64)
+    needs { std.sys.Net, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { std.sys.IoError } {
+    for chunk in 0..(64 / depth) {
+        let start = chunk * depth
+        for i in start..(start + depth) {
+            let at = i * 17
+            if !accept_message(mut peer.data, mut job, batch.view_range(at + 4, at + 17), mut pool, 2)? {
+                fail std.sys.io(.Invalid, "request admission")
+            }
+        }
+        for _ in 0..((depth + 15) / 16) {
+            begin_read_turn(mut pool)
+            send_ready(mut peer, mut job, mut pool, 2)?
+        }
+        if wants_write(peer) { fail std.sys.io(.Invalid, "turn budget") }
+    }
+}
+
+priv fn request_probe(piece: u64, depth: u64, passes: u64)
+    needs { std.sys.Net, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, torrent.Error } {
+    let count = 1048576 / piece
+    let info = std.bytes.Bytes.new()
+    info.push_str("d4:infod6:lengthi1048576e4:name1:x12:piece lengthi${piece}e6:pieces${20 * count}:")
+    let pool = Pool {}
+    let batch = std.bytes.Bytes.new()
+    for i in 0..count {
+        let page = std.bytes.Bytes.zeroed(piece)
+        for k in 0..(piece / 16384) {
+            let pos = k * 16384
+            let id = (i * piece + pos) / 16384
+            let block = page.slice_mut(pos, pos + 16384)
+            block[0] = id.to_u8()
+            block[16383] = (255 - id).to_u8()
+            batch.push_bytes(wire.encode(.Request(wire.Block { index: i.to_u32(), begin: pos.to_u32(), length: 16384 })))
+        }
+        info.push_bytes(std.crypto.sha1(page))
+        insert_page(mut pool, (1 << 32) | i, move page, .None)
+    }
+    info.push_str("ee")
+    let job = Job {
+        id: "local", generation: 1, cost: 0, root: "/", meta: torrent.inspect(info)?,
+        mode: .Seed, state: .Seeding, peer_id: [0; 20], rates: Rates { sampled: 1 }
+    }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    let receiver = std.sys.Net.accept(listener) catch {
+        err => {
+            std.sys.Net.close_quiet(move fd)
+            fail err
+        }
+    }
+    defer std.sys.Net.close_quiet(move receiver)
+    let p = Peer {
+        stream: .Tcp(move fd), addr: std.sys.SocketAddr.localhost(9), job: .Some(0),
+        token: 1, direction: .Inbound, phase: .Ready,
+        data: ChannelState { rates: Rates { sampled: 1 }, interested: true, unchoked: true },
+        opened: 1, last_rx: 1, last_tx: 1
+    }
+    defer close_peer(move p)
+    provide { Drain(piece) } {
+        provide { RecordKeys } { request_pass(mut p, mut job, mut pool, batch, depth)? }
+        let keys = std.bytes.Bytes.new()
+        while keys.len() < 64 * 8 {
+            if std.sys.Net.recv_upto(receiver, mut keys, 64 * 8)? == 0 {
+                fail std.sys.io(.UnexpectedEof, "missing reply keys")
+            }
+        }
+        if keys.len() != 64 * 8 || job.requests != 64 || job.rates.uploaded != 1048576 {
+            fail std.sys.io(.Invalid, "reply count")
+        }
+        for i in 0..64 {
+            if !std.bytes.eq(keys.view_range(i * 8, i * 8 + 8), batch.view_range(i * 17 + 5, i * 17 + 13)) {
+                fail std.sys.io(.Invalid, "reply order")
+            }
+        }
+        for _ in 1..64 { request_pass(mut p, mut job, mut pool, batch, depth)? }
+        let allocations = std.perf.heap_allocs()
+        let copied = std.perf.buffer_copies()
+        let started = std.perf.now_ns()
+        for _ in 0..passes { request_pass(mut p, mut job, mut pool, batch, depth)? }
+        let elapsed = std.perf.now_ns() - started
+        let allocs = std.perf.heap_allocs() - allocations
+        let copies = std.perf.buffer_copies() - copied
+        let total = 64 * (64 + passes)
+        if job.requests != total || job.cache_hits != total || job.rates.uploaded != total * 16384 ||
+            p.data.rates.uploaded != job.rates.uploaded || job.cache_misses != 0 {
+            fail std.sys.io(.Invalid, "accounting")
+        }
+        std.sys.Stdio.write_out("$piece $depth ${64 * passes} $elapsed $allocs $copies\n")?
+    }
+}
+
+pub fn main() fails { std.sys.IoError, torrent.Error } {
+    provide { std.sys.Host, std.os.Libc } {
+        let sizes: [u64; 3] = [16384, 65536, 1048576]
+        let depths: [u64; 3] = [1, 16, 32]
+        for piece in sizes {
+            for depth in depths { request_probe(piece, depth, 4096)? }
+        }
+    }
+}

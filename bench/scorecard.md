@@ -321,3 +321,39 @@ dogrun --no-cache --packages python3 -- python3 -I -B bench/turnover.py \
 ```
 
 Repeat with `--piece-kib 64` and `--piece-kib 1024` on both revisions.
+
+### Serving resident requests
+
+The [in-process probe](requests.md) found that a circular queue, borrowing
+one verified page across adjacent requests and a fixed-size PIECE prefix
+eliminated one allocation per request. At depth 32 with 64 KiB pieces,
+median time per block fell from 82.9 to 65.9 ns. With one request in
+flight it rose from 82.9 to 90.1 ns. On real TCP, the results are mixed.
+
+Twelve paired trials alternated two release CLIs and rotated four workloads.
+Each turnover trial used `--turnovers 2` and a 32-request pipeline. All
+288 timed intervals verified every block. Logical reads equaled payload
+on fill and replacement and were zero on replay. The table shows medians
+and the median percentage change calculated **within** each pair.
+
+| Piece | Replay CPU s/GiB, before → after | Paired CPU change | Pairs with lower CPU | Replay MiB/s, before → after |
+| --- | ---: | ---: | ---: | ---: |
+| 16 KiB | 0.440 → 0.421 | −0.9% | 6/12 | 901 → 881 |
+| 64 KiB | 0.406 → 0.408 | −9.8% | 8/12 | 900 → 883 |
+| 1 MiB | 0.406 → 0.390 | +0.3% | 6/12 | 916 → 897 |
+
+Paired replacement CPU changed by −1.9%, +1.3% and +5.9% respectively.
+For 1 MiB pieces, median replacement throughput fell from 533 to 485 MiB/s
+as median time waiting for CPU rose from 21 to 55 ms. Other tests ran on
+the same host. These runs show no consistent gain in full-block TCP speed.
+
+The fourth workload used `fanout.py --peers 4 --depth 32 --mib 32
+--piece-kib 1024 --tiny`. All 48 phases delivered 8,192 verified bytes
+one byte at a time across four sockets. Each fill read 32 MiB and each
+replay read zero. Paired sender CPU fell by 3.6% on fill and 4.8% on
+replay, with lower CPU in 10 of 12 pairs for both phases.
+
+Release CLI SHA-256:
+
+- Before: `14087544d3a9664bddc6944046d429d4a9b054cdb55f07f162c7ae183e8a7f8b`
+- After: `ccd4c0672f6d526defdb41fd53e8e8d4453a057d76243aedefee8111de7389b9`
