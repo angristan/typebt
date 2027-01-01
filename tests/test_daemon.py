@@ -47,9 +47,9 @@ class DaemonHarness(unittest.TestCase):
         self.hash = self.f.info_hash.hex()
 
     @contextmanager
-    def server(self, *args, killed=False):
+    def server(self, *args, killed=False, restore_signals=True):
         with subprocess.Popen([*self.args, *args], stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, bufsize=0) as proc:
+                              stderr=subprocess.PIPE, bufsize=0, restore_signals=restore_signals) as proc:
             try:
                 if not select.select([proc.stdout], [], [], 5)[0]:
                     raise TimeoutError("daemon startup blocked")
@@ -198,6 +198,31 @@ class Daemon(DaemonHarness):
         with self.server():
             self.transfer("error")
             self.assertFalse(list(self.data.glob(".typebt-*")))
+
+    def test_full_publication_recovery_requires_physical_rename_directories(self):
+        with self.server():
+            self.add()
+            self.transfer("seeding")
+        manifest = self.state / "session.json"
+        saved = json.loads(manifest.read_bytes())
+        saved["transfers"][0].update(mode="download", publishing=True)
+        manifest.write_text(json.dumps(saved))
+        stage = self.data / (".typebt-" + hashlib.sha256(bencode(self.f.info)).hexdigest())
+        stage.symlink_to(self.data)
+        with self.server("--trust-stat"):
+            row = self.transfer("error")
+            self.assertIn("publication", row["reason"])
+            self.assertTrue(json.loads(manifest.read_bytes())["transfers"][0]["publishing"])
+            self.assertEqual(stage.readlink(), self.data)
+            stage.unlink()
+            stage.mkdir(mode=0o700)
+            leftover = stage / "keep"
+            leftover.write_bytes(b"untouched")
+            self.action("recheck")
+            self.assertEqual(self.transfer("seeding")["reused_bytes"], 0)
+            item = json.loads(manifest.read_bytes())["transfers"][0]
+            self.assertEqual((item["mode"], item["publishing"]), ("seed", False))
+            self.assertEqual(leftover.read_bytes(), b"untouched")
 
     def test_publishing_never_replaces_missing_or_incomplete_stage(self):
         dest = self.data / "receiver"

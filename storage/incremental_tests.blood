@@ -54,6 +54,7 @@ test "wide download stages, hashes, confirms and publishes in bounded batches" {
                 assert ticks < n
                 let before = check.report().bytes_read
                 let done = check.step(m, root)?
+                assert check.check.stamps.len() <= ticks * 4
                 let report = check.report()
                 assert report.bytes_read - before <= FILE_BATCH
                 if report.bytes_read < n {

@@ -1,0 +1,238 @@
+namespace storage
+
+// The fixture's leaf size distinguishes it from the marker. Leave the
+// actual files, offsets and directory operations on the host filesystem.
+priv layer FailedSync(length: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if std.sys.Fs.stat_fd(fd)?.len == length {
+            assert how is .Stable
+            fail std.sys.io(.Other { code: std.os.ENOSPC }, "payload")
+        }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+priv layer ShortWrite(length: u64, limit: u64, zero: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if std.sys.Fs.stat_fd(fd)?.len != length { return std.sys.Fs.write_at(fd, at, bytes)? }
+        if at >= limit {
+            if zero { return 0 }
+            fail std.sys.io(.Other { code: std.os.ENOSPC }, "payload")
+        }
+        std.sys.Fs.write_at(fd, at, bytes[..1])?
+    }
+    ..
+}
+
+test "short writes retain the last committed piece and cannot grant a partial buffer" {
+    provide { std.sys.Host, std.os.Libc, PublishPosix } {
+        for zero in [false, true] {
+            let tmp = fixture_dir()?
+            defer tmp.close_quiet()
+            let root = tmp.path()
+            let m = download_meta("abcd", false)?
+            assert prepare_download(m, root)?[0] == 0
+            assert commit_piece(m, root, 1, "ef")?
+            let assert .Some(w) = PieceWrite.begin(m, 0, piece_bytes("abcd"))
+            provide { ShortWrite(6, 2, zero) } {
+                let assert .Err(err) = try w.advance(m, root)
+                if zero { assert err.kind is .Invalid }
+                else { assert err.kind is .Other { code } && code == std.os.ENOSPC }
+            }
+            assert (try w.advance(m, root)).is_err()
+            assert (try w.into_cache()).is_err()
+            assert std.sys.Fs.read_text("$root/${stage_name(m)}/X")? == "ab\x00\x00ef"
+            assert prepare_download(m, root)?[0] == 64
+            assert (try finish_download(m, root)).is_err() && !std.sys.Fs.exists("$root/X")?
+            provide { ShortWrite(6, 4, false) } {
+                assert commit_piece(m, root, 0, "abcd")?
+            }
+            assert prepare_download(m, root)?[0] == 192
+            finish_download(m, root)?
+            assert std.sys.Fs.read_text("$root/X")? == "abcdef"
+        }
+    }
+}
+
+test "a short write in a skipped leaf preserves the verified opposite edge" {
+    provide { std.sys.Host, std.os.Libc, PublishPosix } {
+        let tmp = fixture_dir()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let m = selection_meta()?
+        let s = Selection.excluding(m, [1])?
+        let _ = checked_selection(m, root, .Resume, s)?
+        assert commit_piece(m, root, 4, "Ccdd", s)?
+        provide { ShortWrite(4, 1, false) } {
+            let assert .Err(err) = try commit_piece(m, root, 0, "aabB", s)
+            assert err.kind is .Other { code } && code == std.os.ENOSPC
+        }
+        let stage = "$root/${stage_name(m)}"
+        assert std.sys.Fs.read_text("$stage/X/A")? == "aa"
+        assert std.sys.Fs.read_text("$stage/.typebt-edge-1")? == "b\x00Cc"
+        let check = checked_selection(m, root, .Resume, s)?
+        assert check.bitmap()?[0] == 8 && check.report().failed == 1
+        assert (try checked_selection(m, root, .Publish, s)).is_err()
+        assert !std.sys.Fs.exists("$root/X")?
+        assert commit_piece(m, root, 0, "aabB", s)?
+        let _ = checked_selection(m, root, .Publish, s)?
+        assert std.sys.Fs.read_text("$stage/.typebt-edge-1")? == "bBCc"
+    }
+}
+
+test "a failed payload sync cannot grant a cache page or a resumed bitfield" {
+    provide { std.sys.Host, std.os.Libc, PublishPosix } {
+        let tmp = fixture_dir()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let m = download_meta("abcd", false)?
+        assert prepare_download(m, root)?[0] == 0
+        let assert .Some(w) = PieceWrite.begin(m, 0, piece_bytes("abcd"))
+        provide { FailedSync(6) } {
+            let assert .Err(err) = try w.advance(m, root)
+            assert err.kind is .Other { code } && code == std.os.ENOSPC
+            assert (try w.into_cache()).is_err()
+            // The new data can still be readable in the OS page cache.
+            // A retry must sync it before relying on its hash for sharing.
+            assert std.sys.Fs.read_text("$root/${stage_name(m)}/X")? == "abcd\x00\x00"
+            let c = DownloadCheck.start(m, root, .Resume)?
+            assert (try verify_resident(mut c, m, root)).is_err()
+            assert c.report().verified == 0 && (try c.bitmap()).is_err()
+        }
+        assert prepare_download(m, root)?[0] == 128
+        assert commit_piece(m, root, 1, "ef")?
+        provide { FailedSync(6) } {
+            assert (try finish_download(m, root)).is_err() && !std.sys.Fs.exists("$root/X")?
+            let c = DownloadCheck.recover(m, root)?
+            assert (try c.step(m, root)).is_err() && (try c.bitmap()).is_err()
+        }
+        finish_download(m, root)?
+        assert std.sys.Fs.read_text("$root/X")? == "abcdef"
+    }
+}
+
+test "a failed skipped-file edge sync blocks both sharing and publication" {
+    provide { std.sys.Host, std.os.Libc, PublishPosix } {
+        let tmp = fixture_dir()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let m = selection_meta()?
+        let s = Selection.excluding(m, [1])?
+        let fresh = checked_selection(m, root, .Resume, s)?
+        assert fresh.bitmap()?[0] == 0
+        assert commit_piece(m, root, 4, "Ccdd", s)?
+        provide { FailedSync(4) } {
+            assert (try commit_piece(m, root, 0, "aabB", s)).is_err()
+            assert (try checked_selection(m, root, .Resume, s)).is_err()
+            assert (try checked_selection(m, root, .Publish, s)).is_err()
+        }
+        assert !std.sys.Fs.exists("$root/X")?
+        let c = checked_selection(m, root, .Resume, s)?
+        assert c.bitmap()?[0] == 136
+        let _ = checked_selection(m, root, .Publish, s)?
+        assert std.sys.Fs.read_text("$root/X/A")? == "aa"
+        assert std.sys.Fs.read_text("$root/X/C")? == "dd"
+        assert !std.sys.Fs.exists("$root/X/B")?
+    }
+}
+
+// Check the target as well as the order. The first and last barriers must
+// sync the destination parent, the middle two the private source directory.
+priv layer DirectorySync.Cut(parent: u64, cut: u64): DirectorySync needs { std.os.Libc } {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn sync(dir: std.os.DirFd) fails { std.os.Errno } {
+        let n = calls.fetch_add(1, .Relaxed)
+        let st = std.sys.stat_meta(dir.fstatat_bytes(".", std.os.AT_SYMLINK_NOFOLLOW)?)
+        assert (st.inode == parent) == (n == 0 || n == 3)
+        if n == cut { fail std.os.Errno { code: std.os.EIO } }
+        dir.sync()?
+    }
+}
+
+priv fn interrupt_directory(m: torrent.Meta, root: str, mode: DownloadMode, selection: Selection, cut: u64)
+    needs { std.sys.Fs, std.os.Libc, PublishPosix } fails { std.sys.IoError } {
+    let c = DownloadCheck.start(m, root, mode, selection)?
+    let parent = std.sys.Fs.stat(root)?.inode
+    provide { DirectorySync.Cut(parent, cut) } {
+        for _ in 0..32 {
+            let done = advance_download(mut c, m, root, selection) catch {
+                std.os.Errno { code } => {
+                    assert code == std.os.EIO && !c.done && (try c.bitmap()).is_err()
+                    return
+                }
+                err => fail err
+            }
+            assert !done
+        }
+        assert false
+    }
+}
+
+test "a visible stage requires a successful parent sync even on retry" {
+    provide { std.sys.Host, std.os.Libc, PublishPosix } {
+        let tmp = fixture_dir()?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let m = download_meta("abcd", false)?
+        interrupt_directory(m, root, .Resume, Selection.all(), 0)?
+        assert std.sys.Fs.exists("$root/${stage_name(m)}/X")?
+        interrupt_directory(m, root, .Resume, Selection.all(), 0)?
+        assert prepare_download(m, root)?[0] == 0
+    }
+}
+
+test "full publication recovers at each rename and cleanup barrier" {
+    provide { std.sys.Host, std.os.Libc, PublishPosix } {
+        let m = download_meta("abcd", false)?
+        for cut in 0..4 {
+            let tmp = fixture_dir()?
+            defer tmp.close_quiet()
+            let root = tmp.path()
+            let stage = "$root/${stage_name(m)}"
+            assert prepare_download(m, root)?[0] == 0
+            assert commit_piece(m, root, 0, "abcd")? && commit_piece(m, root, 1, "ef")?
+            interrupt_directory(m, root, .Publish, Selection.all(), cut)?
+            assert std.sys.Fs.read_text("$root/X")? == "abcdef"
+            assert std.sys.Fs.exists(stage)? == (cut < 3)
+            assert std.sys.Fs.exists("$stage/${marker_name(m)}")? == (cut < 2)
+            let dir = open_root(root)?
+            defer dir.close_quiet()
+            let parent = std.sys.Fs.stat(root)?.inode
+            for retry in 0..2 {
+                if retry == 1 && cut == 3 { break }
+                provide { DirectorySync.Cut(parent, retry) } {
+                    sync_rename(m, dir) catch {
+                        std.os.Errno { code } => { assert code == std.os.EIO; continue }
+                        err => fail err
+                    }
+                    assert false
+                }
+            }
+            confirm_publication(m, dir)?
+            assert std.sys.Fs.exists(stage)? == (cut < 3)
+            assert std.sys.Fs.read_text("$root/X")? == "abcdef"
+        }
+    }
+}
+
+test "published subsets cannot share until both rename barriers succeed" {
+    provide { std.sys.Host, std.os.Libc, PublishPosix } {
+        let m = selection_meta()?
+        let s = Selection.excluding(m, [1])?
+        for cut in 0..2 {
+            let tmp = fixture_dir()?
+            defer tmp.close_quiet()
+            let root = tmp.path()
+            let _ = checked_selection(m, root, .Resume, s)?
+            assert commit_piece(m, root, 0, "aabB", s)? && commit_piece(m, root, 4, "Ccdd", s)?
+            interrupt_directory(m, root, .Publish, s, cut)?
+            for retry in 0..2 { interrupt_directory(m, root, .Published, s, retry)? }
+            let check = checked_selection(m, root, .Published, s)?
+            assert check.bitmap()?[0] == 136
+            assert std.sys.Fs.read_text("$root/X/A")? == "aa"
+            assert !std.sys.Fs.exists("$root/X/B")?
+            assert std.sys.Fs.read_text("$root/${stage_name(m)}/.typebt-edge-1")? == "bBCc"
+        }
+    }
+}

@@ -193,6 +193,7 @@ pub fn Job.step_verify(mut j: Job) needs { std.sys.Fs, std.os.Libc, storage.Publ
         j.checking = .Some(Box.new(move check))
         return
     }
+    if j.recovering { storage.confirm_publication(j.meta, dir)? }
     j.meta.release_hashes()
     j.bitfield = full_bitmap(j.meta.piece_count())
     j.state = .Seeding

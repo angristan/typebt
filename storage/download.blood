@@ -7,6 +7,16 @@ pub extern service PublishPosix {
     @target(os: "macos") fn mac(src: i32, from_name: std.ffi.CStr, dst: i32, to_name: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renameatx_np";
 }
 
+// Keep directory barriers anchored to the descriptors used for the rename.
+// Tests can interrupt each barrier while keeping the real filesystem.
+priv service DirectorySync {
+    fn sync(dir: std.os.DirFd) fails { std.os.Errno };
+}
+
+priv layer DirectorySync.Live: DirectorySync needs { std.os.Libc } {
+    fn sync(dir: std.os.DirFd) fails { std.os.Errno } { dir.sync()? }
+}
+
 priv fn stage_name(m: torrent.Meta) -> str { ".typebt-${std.enc.hex_str(m.layout_hash)}" }
 
 priv fn marker_name(m: torrent.Meta) -> str {
@@ -302,14 +312,15 @@ pub fn DownloadCheck.bitmap(c: DownloadCheck) -> Vec<u8> fails { std.sys.IoError
     c.check.bits.clone()
 }
 
-// Create or validate a small batch. Sync existing files before publication
-// hashing in case a previous writer stopped between write_at and sync.
+// A previous writer may have stopped between write_at and sync. The
+// bytes can still hash correctly in the page cache. Resume grants upload
+// rights, so it needs the same sync as the final publication check.
 priv fn stage_batch(mut c: DownloadCheck, m: torrent.Meta, base: std.os.DirFd, marker: std.os.Fd, selection: Selection)
     needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
     let fresh = !c.scratch.is_empty()
     let first = c.check.stamps.len()
     let creating = fresh && first >= c.prefix
-    let limit: u64 = if fresh || c.mode == .Publish { 4 } else { FILE_BATCH }
+    let limit: u64 = if c.mode == .Published { FILE_BATCH } else { 4 }
     let end = batch_end(m, first, if first < c.prefix { std.num.min(limit, c.prefix - first) } else { limit })
     let records = std.bytes.Bytes.new()
     for i in first..end {
@@ -333,7 +344,7 @@ priv fn stage_batch(mut c: DownloadCheck, m: torrent.Meta, base: std.os.DirFd, m
             let access = if published { StageAccess.Read } else { StageAccess.Write }
             let fd = staged_file(m, base, marker, i, access, place, published)?
             defer std.sys.Fs.close_quiet(move fd)
-            if c.mode == .Publish { std.sys.Fs.sync(fd, .Stable)? }
+            if !fresh && !published { std.sys.Fs.sync(fd, .Stable)? }
             c.check.stamps.push(std.sys.Fs.stat_fd(fd)?)
         }
     }
@@ -426,7 +437,7 @@ priv fn check_stage(mut c: DownloadCheck, m: torrent.Meta, stage: std.os.DirFd, 
 }
 
 priv fn advance_download(mut c: DownloadCheck, m: torrent.Meta, root: str, selection: Selection) -> bool
-    needs { std.os.Libc, std.sys.Fs, PublishPosix } fails { std.os.Errno, std.sys.IoError } {
+    needs { std.os.Libc, std.sys.Fs, PublishPosix, DirectorySync } fails { std.os.Errno, std.sys.IoError } {
     if c.layout != selection_id(selection, m)? { fail std.sys.io(.Invalid, "download layout changed") }
     if c.done { return true }
     let published = c.mode == .Published
@@ -447,14 +458,17 @@ priv fn advance_download(mut c: DownloadCheck, m: torrent.Meta, root: str, selec
     } else if !check_stage(mut c, m, stage, stage, marker, selection)? { return false }
     if fresh {
         publish_exclusive(dir, name, dir, stage_name(m))?
-        dir.sync()?
+    }
+    if c.mode == .Resume {
+        // Also finish a prior scratch rename interrupted before its sync.
+        DirectorySync.sync(dir)?
     } else if c.mode == .Publish {
         publish_stage(m, dir, stage, selection.partial())?
     } else if published {
         // The process may have stopped between the exclusive rename and
         // either directory sync. Finish both before recording publication.
-        dir.sync()?
-        stage.sync()?
+        DirectorySync.sync(dir)?
+        DirectorySync.sync(stage)?
     }
     c.done = true
     true
@@ -465,9 +479,11 @@ priv fn advance_download(mut c: DownloadCheck, m: torrent.Meta, root: str, selec
 /// the last one holds that lock through the exclusive rename.
 pub fn DownloadCheck.step(mut c: DownloadCheck, m: torrent.Meta, root: str, selection: Selection = Selection.all()) -> bool
     needs { std.os.Libc, std.sys.Fs, PublishPosix } fails { std.sys.IoError } {
-    advance_download(mut c, m, root, selection) catch {
-        std.os.Errno { code } => fail std.sys.io(.Other { code }, root)
-        e => fail e
+    provide { DirectorySync.Live } {
+        advance_download(mut c, m, root, selection) catch {
+            std.os.Errno { code } => fail std.sys.io(.Other { code }, root)
+            e => fail e
+        }
     }
 }
 
@@ -503,17 +519,46 @@ priv fn publish_exclusive(src: std.os.DirFd, old: str, dst: std.os.DirFd, name: 
 }
 
 priv fn publish_stage(m: torrent.Meta, dir: std.os.DirFd, stage: std.os.DirFd, retain: bool)
-    needs { std.os.Libc, PublishPosix } fails { std.os.Errno, std.sys.IoError } {
+    needs { std.os.Libc, PublishPosix, DirectorySync } fails { std.os.Errno, std.sys.IoError } {
     publish_exclusive(stage, m.name, dir, m.name)?
-    dir.sync()?
-    stage.sync()?
+    DirectorySync.sync(dir)?
+    DirectorySync.sync(stage)?
     // A selected download retains its identity table and exactly the
     // boundary fragments needed to recheck and serve whole pieces.
     if retain { return }
     stage.unlink_at(marker_name(m), 0)?
-    stage.sync()?
+    DirectorySync.sync(stage)?
     dir.unlink_at(stage_name(m), std.os.AT_REMOVEDIR)?
-    dir.sync()?
+    DirectorySync.sync(dir)?
+}
+
+// A complete download recovers as a seed if its destination exists.
+// The rename may be visible before either directory has been synced.
+// Cleanup could also have finished. Never recreate or remove a stage.
+priv fn sync_rename(m: torrent.Meta, dir: std.os.DirFd)
+    needs { std.os.Libc, DirectorySync } fails { std.os.Errno, std.sys.IoError } {
+    DirectorySync.sync(dir)?
+    let name = stage_name(m)
+    let stage = dir.open_dir_at_nofollow(name) catch {
+        e => {
+            if e.code == std.os.ENOENT { return }
+            fail e
+        }
+    }
+    defer stage.close_quiet()
+    require_owner(stage.fstatat_bytes(".", std.os.AT_SYMLINK_NOFOLLOW)?, name)?
+    DirectorySync.sync(stage)?
+}
+
+/// Confirm an interrupted full publication after rehashing the destination.
+pub fn confirm_publication(m: torrent.Meta, dir: std.os.DirFd)
+    needs { std.os.Libc } fails { std.sys.IoError } {
+    provide { DirectorySync.Live } {
+        sync_rename(m, dir) catch {
+            std.os.Errno { code } => fail std.sys.io(.Other { code }, "publication directories")
+            e => fail e
+        }
+    }
 }
 
 /// A sync or cleanup failure after publication leaves the verified destination

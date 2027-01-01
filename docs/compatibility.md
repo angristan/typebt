@@ -135,6 +135,15 @@ assert the lifecycle events TypeBT sends.
   of an identical v2 file. On publication the daemon keeps readers
   connected, drops idle complete sources and updates its PEX upload flag.
   The standalone downloader exits after publication.
+- **Storage failures:** [native tests](../storage/failure_tests.blood)
+  interrupt writes and syncs on real staged files, including the two ends
+  of a skipped file. They inject an error at each directory sync after
+  a rename and check the next recovery attempt. A [Linux daemon test](../tests/test_swarm.py)
+  uses a file-size limit to force a kernel short write and `EFBIG`. The
+  reader sees no new `HAVE`; the download resumes from the first committed
+  piece and finishes with the expected bytes. These tests cover
+  [process recovery](control.md#interrupted-downloads). They do not
+  simulate a power cut or test a drive's persistent write cache.
 - **Trackers:** [BEP 12](https://www.bittorrent.org/beps/bep_0012.html)
   tiers shuffle once at admission. A working endpoint moves to the front
   of its tier. Public rounds start at the highest-priority tier. Private

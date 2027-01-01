@@ -563,6 +563,31 @@ reads finish but `buffered_bytes` stays positive, a payload frame is
 waiting on transport capacity. A µTP stream can also hold accepted bytes
 for retransmission. Those bytes are already included in `uploaded`.
 
+### Interrupted downloads
+
+If a piece write or sync fails, the transfer stops with an error. Check
+the storage device, permissions and available space, then choose
+**Recheck**. If the transfer stays paused, choose **Resume**. Keep the
+private `.typebt-…` directory and the destination together. A partially
+written piece can be readable in the OS cache.
+The daemon syncs existing staged files, including skipped-file boundary
+fragments, before hashing the required pieces. It advertises nothing
+until the check finishes and the staging directory entry is synced.
+With an intact stage, valid pieces survive the retry and the downloader
+requests pieces that fail verification. A missing, truncated or replaced
+staged file stops the check. The payload counter includes bytes received
+on the failed attempt until the daemon restarts.
+
+Publication has a separate recovery path. The daemon records `publishing`
+before the final check and exclusive rename. After an interruption it
+rehashes the required pieces wherever the rename left them. If the
+destination exists, the daemon confirms the destination directory and
+any remaining source directory with a sync before recording success.
+It preserves leftover files. A missing or incomplete stage with no
+destination requires inspection; the daemon won't create a new stage
+over an unresolved publication. These guarantees rely on the filesystem
+and device honoring successful syncs.
+
 ### Seed checkpoints
 
 `--trust-stat` is a daemon startup option. It applies to all ordinary seed

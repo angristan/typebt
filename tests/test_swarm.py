@@ -1,6 +1,8 @@
 """Loopback uploads from incomplete downloads: test_swarm.py DAEMON CLI INDEX."""
 
 import hashlib
+import resource
+import signal
 import sys
 import unittest
 from contextlib import contextmanager
@@ -398,6 +400,49 @@ class Swarm(control.DaemonHarness):
                 self.expect(reader, answer, pack("!BII", 7, 1, 0) + self.f.pieces[1][:BLOCK])
                 row = self.transfer()
                 self.assertEqual((row["cache_misses"], row["seed_read_bytes"]), (1, self.f.size))
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux prlimit")
+    def test_short_piece_write_preserves_committed_data_and_can_resume(self):
+        # Inherit Python's ignored SIGXFSZ so the daemon observes the
+        # kernel's short write followed by EFBIG. No disk is filled.
+        self.assertEqual(signal.getsignal(signal.SIGXFSZ), signal.SIG_IGN)
+        with self.server("--metrics", restore_signals=False) as proc:
+            self.start("v1")
+            stage, = self.final.parent.glob(".typebt-*")
+            with self.remote(flags=4) as reader, self.remote(offer=0xc0) as source:
+                list(self.feed(source, 0))
+                self.expect(reader, pack("!BI", 4, 0), b"\x01")
+                self.block(reader, 0, BLOCK)
+                ceiling = self.f.size + 13
+                old = resource.prlimit(proc.pid, resource.RLIMIT_FSIZE)
+                resource.prlimit(proc.pid, resource.RLIMIT_FSIZE, (ceiling, old[1]))
+                try:
+                    list(self.feed(source, 1))
+                    row = self.transfer("error")
+                    self.assertEqual((row["verified_pieces"], row["verified_bytes"]), (1, self.f.size))
+                    self.assertEqual(row["hash_failures"], 0)
+                    self.assertIn("piece 1", row["reason"])
+                    self.assertIn("file too large", row["reason"].lower())
+                    self.assertEqual(reader.sock.recv(1), b"", "a failed write must never generate HAVE")
+                finally:
+                    if proc.poll() is None:
+                        resource.prlimit(proc.pid, resource.RLIMIT_FSIZE, old)
+            self.assert_no_payload_handles(proc)
+            self.assertFalse(self.final.exists())
+            actual = (stage / self.f.name / "A").read_bytes()
+            self.assertEqual(actual, self.f.data[:ceiling] + bytes(len(actual) - ceiling))
+            self.assertIn(b"typebt_download_reserved_bytes 0\n", self.request("/metrics"))
+            self.assertIn(b"typebt_storage_commit_duration_seconds_count 1\n", self.request("/metrics"))
+            self.action("resume")
+            self.assertEqual(self.transfer("downloading")["verified_pieces"], 1)
+            with self.remote(present=0x80, offer=0x70) as source:
+                for piece in (1, 2, 3):
+                    list(self.feed(source, piece))
+            row = self.transfer("seeding")
+            self.assertEqual(row["verified_bytes"], len(self.f.data))
+            self.assertEqual(row["downloaded"], len(self.f.data) + self.f.size)
+            self.f.verify(b"".join((self.final / f[0]).read_bytes() for f in self.f.files))
+            self.assertFalse(stage.exists())
 
     def test_cold_upload_rechecks_the_whole_staged_piece(self):
         with self.server("--metrics"):
