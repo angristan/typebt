@@ -9,6 +9,7 @@ priv struct Peer {
     protocol: str = ""
     unchoked: Option<bool> = .None
     pending: Option<u64> = .None
+    pending_bytes: Option<u64> = .None
     utp_rtt_us: Option<u64> = .None
     utp_window: Option<u64> = .None
     retransmissions: Option<u64> = .None
@@ -25,6 +26,22 @@ priv struct Entry {
     length: u64
     offset: u64
     padding: bool
+}
+
+@derive(std.Json)
+priv struct TransferIO {
+    pending_bytes: u64
+    buffered_bytes: u64
+    pending_proofs: u64
+    reads: u64
+    unread_bytes: u64
+    writes: u64
+    uncommitted_bytes: u64
+    request_age_ms: Option<u64> = .None
+    upload_age_ms: Option<u64> = .None
+    read_age_ms: Option<u64> = .None
+    oldest_read_ms: Option<u64> = .None
+    oldest_write_ms: Option<u64> = .None
 }
 
 @derive(std.Json)
@@ -48,6 +65,7 @@ priv struct Transfer {
     outstanding: u64 = 0
     connecting: u64 = 0
     pending: u64
+    io: Option<TransferIO> = .None
     read_bytes: u64
     cache_hits: u64
     cache_misses: u64
@@ -120,6 +138,7 @@ priv fn decode(body: str) -> Option<Snapshot> {
     let ids = Set.new<str>()
     for t in snap.transfers {
         if t.files_deferred && !t.files.is_empty() { return .None }
+        if t.io is .Some(io) && io.buffered_bytes > io.pending_bytes { return .None }
         if t.reused_pieces.is_some() != t.reused_bytes.is_some() { return .None }
         if t.reused_pieces is .Some(n) && t.reused_bytes is .Some(size) {
             if n > t.verified_pieces || size > t.verified_bytes || (n == 0) != (size == 0) { return .None }
@@ -160,6 +179,16 @@ priv fn progress(t: Transfer) -> str {
 }
 
 priv fn diagnosis(t: Transfer) -> str {
+    if t.io is .Some(io) && (t.state == "downloading" || t.state == "seeding") {
+        if t.state == "downloading" && t.web_seed && (t.web_seed_status == "Fetching a range" ||
+            t.web_seed_status == "Verifying pieces" || (t.peers == 0 && io.writes == 0)) { return "HTTP web seeds" }
+        if t.state == "downloading" && io.writes > 0 { return "Saving pieces" }
+        if t.peers > 0 && t.up_rate == 0 {
+            if io.reads > 0 { return "Reading for upload" }
+            if io.buffered_bytes > 0 { return "Waiting for transport" }
+            if io.pending_proofs > 0 && t.pending == 0 { return "Preparing proofs" }
+        }
+    }
     match t.state {
         "error" => "Transfer error"
         "paused" => "Transfer paused"
@@ -169,6 +198,7 @@ priv fn diagnosis(t: Transfer) -> str {
         "downloading" => {
             if t.down_rate > 0 { return "Receiving data" }
             if t.outstanding > 0 { return "Awaiting data" }
+            if t.peers > 0 && t.io.is_some() && t.up_rate > 0 { return "Uploading verified pieces" }
             if t.connecting > 0 && t.peers == 0 { return "Connecting" }
             "Waiting to download"
         }

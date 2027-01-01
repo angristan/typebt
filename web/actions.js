@@ -141,6 +141,13 @@ function showDialog(title,content){
 const stamp=()=>observed===null?'No observations':new Date(observed).toLocaleTimeString();
 function storageSummary(){
   const total=key=>sum(data,t=>t[key]);
+  const queued=key=>sum(data,t=>t.io?.[key]??0);
+  const queues=data.some(t=>t.io)?`
+    <dt>Upload queue</dt><dd>${bytes(queued('pending_bytes'))}</dd>
+    <dt>Buffered for transport</dt><dd>${bytes(queued('buffered_bytes'))}</dd>
+    <dt>Proof requests</dt><dd>${count(queued('pending_proofs'))}</dd>
+    <dt>Pending reads</dt><dd>${count(queued('reads'))} · ${bytes(queued('unread_bytes'))} left</dd>
+    <dt>Pending writes</dt><dd>${count(queued('writes'))} · ${bytes(queued('uncommitted_bytes'))}</dd>`:'';
   showDialog('Storage activity',`<div class="storage-summary">
     <p>All transfers · Snapshot at ${esc(stamp())}</p>
     <dl><dt>Uploaded</dt><dd>${bytes(total('uploaded'))}</dd>
@@ -148,7 +155,7 @@ function storageSummary(){
     <dt>Bytes read</dt><dd>${bytes(total('read_bytes'))}</dd>
     <dt>Cache hits</dt><dd>${count(total('cache_hits'))}</dd>
     <dt>Cache misses</dt><dd>${count(total('cache_misses'))}</dd>
-    <dt>Reads for uploads</dt><dd>${bytes(total('seed_read_bytes'))}</dd>
+    <dt>Reads for uploads</dt><dd>${bytes(total('seed_read_bytes'))}</dd>${queues}
     <dt>Pending uploads</dt><dd>${count(total('pending'))}</dd>
     <dt>Outstanding downloads</dt><dd>${count(total('outstanding'))}</dd></dl>
     <p>Totals include only transfers in this session. File reads may be served by the operating system’s cache.</p>

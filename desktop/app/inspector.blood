@@ -138,27 +138,28 @@ priv fn value(p: Point, lane: u64) -> u64 {
     }
 }
 
-priv fn chart(s: State, t: Transfer, mut v: ui.View<Msg>) {
+priv fn chart(s: State, t: Transfer, compact: bool, mut v: ui.View<Msg>) {
     let labels: [str; 4] = ["Peers", "Interested", "Down", "Up"]
     let colors: [u32; 4] = [s.colors.track, s.colors.want, s.colors.down, s.colors.up]
     let readings: [u64; 4] = [t.peers, t.interested, t.down_rate, t.up_rate]
     let width = std.f32.max(90.0, v.width() - 838.0)
-    v.col("history", ui.Box { gap: 7.0 }) { mut v =>
+    let height: f32 = if compact { 21.0 } else { 24.0 }
+    v.col("history", ui.Box { gap: if compact { 3.0 } else { 7.0 } }) { mut v =>
         for i in 0..4 {
             let peak: u64 = 1
             for p in s.history { peak = std.num.max(peak, value(p, i)) }
             v.row(labels[i], ui.Box { gap: 10.0, align: .Center }) { mut v =>
                 cell(mut v, "label", labels[i], 78.0, s.colors.muted)
-                v.canvas("plot", ui.Size { w: width, h: 24.0 }) { mut c, _time =>
+                v.canvas("plot", ui.Size { w: width, h: height }) { mut c, _time =>
                     let line = ui.canvas.StrokeStyle { width: 1.0, ink: rgb(s.colors.line) }
-                    c.line(pt(0.0, 23.0), pt(width, 23.0), line)
+                    c.line(pt(0.0, height - 1.0), pt(width, height - 1.0), line)
                     let dx = width / 60.0
                     for p in s.history {
                         let age = s.data.observed_ms / 1000 - p.at / 1000
                         if age >= 60 || value(p, i) == 0 { continue }
                         let x = width - (age.to_f32() + 0.5) * dx
-                        let h = 21.0 * value(p, i).to_f32() / peak.to_f32()
-                        c.line(pt(x, 23.0), pt(x, 22.0 - h), ui.canvas.StrokeStyle { width: dx * 0.8, ink: rgb(colors[i]) })
+                        let h = (height - 3.0) * value(p, i).to_f32() / peak.to_f32()
+                        c.line(pt(x, height - 1.0), pt(x, height - 2.0 - h), ui.canvas.StrokeStyle { width: dx * 0.8, ink: rgb(colors[i]) })
                     }
                 }
                 label(mut v, if i < 2 { "${readings[i]}" } else { rate(readings[i]) }, 13.0, if i >= 2 && readings[i] == 0 { s.colors.muted } else { s.colors.ink }, true)
@@ -171,9 +172,57 @@ priv fn chart(s: State, t: Transfer, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn age(ms: u64) -> str {
+    if ms < 1000 { return "$ms ms" }
+    if ms < 60000 { return "${ms / 1000} s" }
+    if ms < 3600000 { return "${ms / 60000} min" }
+    if ms < 86400000 { return "${ms / 3600000} h" }
+    "${ms / 86400000} d"
+}
+
+priv fn work_summary(io: TransferIO) -> str {
+    let parts: Vec<str> = []
+    if io.reads > 0 {
+        let unit = if io.reads == 1 { "read" } else { "reads" }
+        parts.push("${io.reads} $unit · ${bytes(io.unread_bytes)} left")
+    }
+    if io.writes > 0 {
+        let unit = if io.writes == 1 { "write" } else { "writes" }
+        parts.push("${io.writes} $unit · ${bytes(io.uncommitted_bytes)} to commit")
+    }
+    if io.pending_bytes > 0 {
+        let payload = "Upload queue: ${bytes(io.pending_bytes)}"
+        if io.buffered_bytes > 0 { payload.push(" (${bytes(io.buffered_bytes)} buffered)") }
+        parts.push(move payload)
+    }
+    if io.pending_proofs > 0 {
+        let unit = if io.pending_proofs == 1 { "proof" } else { "proofs" }
+        parts.push("${io.pending_proofs} $unit")
+    }
+    std.text.join(parts, " / ")
+}
+
+priv fn snapshot_ages(io: TransferIO, reason: str) -> str {
+    let parts: Vec<str> = []
+    let text = std.text.ascii_lower_str(reason)
+    if io.reads > 0 && !text.contains("oldest read") && io.oldest_read_ms is .Some(ms) { parts.push("oldest read ${age(ms)}") }
+    if io.writes > 0 && io.oldest_write_ms is .Some(ms) { parts.push("oldest write ${age(ms)}") }
+    if io.request_age_ms is .Some(ms) {
+        if !text.contains("last request") && !text.contains("last upload request") { parts.push("request ${age(ms)}") }
+    }
+    if io.upload_age_ms is .Some(ms) { parts.push("upload ${age(ms)}") }
+    if io.read_age_ms is .Some(ms) { parts.push("verified read ${age(ms)}") }
+    if parts.is_empty() { return "" }
+    let summary = std.text.join(parts, " · ")
+    "Snapshot ages · $summary"
+}
+
 priv fn activity(s: State, t: Transfer, mut v: ui.View<Msg>) {
+    let work = if t.io is .Some(io) { work_summary(io) } else { "" }
+    let ages = if t.io is .Some(io) { snapshot_ages(io, t.reason) } else { "" }
+    let compact = !work.is_empty() || !ages.is_empty()
     v.row("activity", ui.Box { gap: 30.0 }) { mut v =>
-        v.col("diagnosis", ui.Box { w: .fixed(336.0), gap: 8.0 }) { mut v =>
+        v.col("diagnosis", ui.Box { w: .fixed(336.0), gap: if compact { 3.0 } else { 8.0 } }) { mut v =>
             label(mut v, diagnosis(t), 20.0, s.colors.ink, true)
             if !t.reason.is_empty() {
                 let reason = v.style(ui.Style { color: .Some(rgb(s.colors.muted)), font: font(13.0, false) })
@@ -188,7 +237,15 @@ priv fn activity(s: State, t: Transfer, mut v: ui.View<Msg>) {
             label(mut v, "Received ${bytes(t.downloaded)} · Sent ${bytes(t.uploaded)}", 13.0, s.colors.muted)
             label(mut v, "Cache: ${t.cache_hits} hits · ${t.cache_misses} misses", 13.0, s.colors.muted)
         }
-        chart(s, t, mut v)
+        chart(s, t, compact, mut v)
+    }
+    if !work.is_empty() {
+        let style = v.style(ui.Style { color: .Some(rgb(s.colors.ink)), font: font(12.0, true) })
+        v.text_box("work", work, .Fill, .Hug, style)
+    }
+    if !ages.is_empty() {
+        let style = v.style(ui.Style { color: .Some(rgb(s.colors.muted)), font: font(12.0, false) })
+        v.text_box("ages", ages, .Fill, .Hug, style)
     }
 }
 
@@ -228,7 +285,7 @@ priv fn detail(s: State, t: Transfer, mut v: ui.View<Msg>) {
         tab(s, mut v, "Files", s.panel is .Files, .Files)
     }
     if s.panel is .Files { file_header(s, t, mut v) }
-    let gap: f32 = if s.panel is .Files { if writable(s) { 7.0 } else { 11.0 } } else { 8.0 }
+    let gap: f32 = if s.panel is .Files { if writable(s) { 7.0 } else { 11.0 } } else if s.panel is .Activity && t.io.is_some() { 3.0 } else { 8.0 }
     // File and peer lists scroll independently, even on the first page.
     let scroll = if s.panel is .Peers { "peers-${t.id}" }
         else if s.panel is .Trackers { "trackers-${t.id}" }
@@ -247,7 +304,11 @@ priv fn detail(s: State, t: Transfer, mut v: ui.View<Msg>) {
 priv fn inspector(s: State, mut v: ui.View<Msg>) {
     if s.selected.is_empty() && !(s.panel is .AddForm) { return }
     rule(s, mut v, "split")
-    v.col("inspector", ui.Box { h: .fixed(if s.panel is .AddForm { 326.0 } else { 306.0 }), pad: ui.Insets.xy(24.0, 18.0), gap: if s.panel is .AddForm { 9.0 } else { 16.0 } }) { mut v =>
+    let gap: f32 = if s.panel is .AddForm { 9.0 } else { 16.0 }
+    if s.panel is .Activity {
+        for t in s.data.transfers { if t.id == s.selected && t.io.is_some() { gap = 10.0; break } }
+    }
+    v.col("inspector", ui.Box { h: .fixed(if s.panel is .AddForm { 326.0 } else { 306.0 }), pad: ui.Insets.xy(24.0, 18.0), gap }) { mut v =>
         if s.panel is .AddForm { add_form(s, mut v) }
         else {
             for t in s.data.transfers { if t.id == s.selected { detail(s, t, mut v) } }
@@ -324,6 +385,10 @@ priv fn peer_slot(p: Peer) -> str {
 }
 
 priv fn peer_queue(p: Peer) -> str {
+    if p.pending_bytes is .Some(size) && size > 0 {
+        if p.pending is .Some(n) { return "$n pending · ${bytes(size)}" }
+        return "${bytes(size)} pending"
+    }
     let .Some(n) = p.pending else { return "Pending —" }
     "$n pending"
 }
@@ -347,6 +412,9 @@ priv fn peer_rows(s: State, t: Transfer, mut v: ui.View<Msg>) {
         return
     }
     let narrow = v.width() < 1140.0
+    if !narrow && v.width() < 1220.0 {
+        for p in t.peer_list { if p.pending_bytes.is_some() { narrow = true; break } }
+    }
     for i in 0..t.peer_list.len() {
         let p = t.peer_list[i]
         if i > 0 { rule(s, mut v, "separator-$i") }
@@ -380,5 +448,6 @@ priv fn peer_rows(s: State, t: Transfer, mut v: ui.View<Msg>) {
 priv fn peer_demand(s: State, p: Peer, mut v: ui.View<Msg>) {
     cell(mut v, "interest", if p.interested { "Interested" } else { "Not interested" }, 108.0, s.colors.muted)
     cell(mut v, "slot", peer_slot(p), 94.0, s.colors.muted)
-    cell(mut v, "pending", peer_queue(p), 86.0, s.colors.muted)
+    let waiting = p.pending_bytes is .Some(size) && size > 0
+    cell(mut v, "pending", peer_queue(p), if p.pending_bytes.is_some() { 166.0 } else { 86.0 }, if waiting { s.colors.up } else { s.colors.muted })
 }

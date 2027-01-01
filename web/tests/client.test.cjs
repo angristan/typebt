@@ -400,11 +400,14 @@ test('TypeBT local lab',async t=>{
     assert.ok(await $('#viewer').isHidden());
   });
   await example('download waiting for an unchoke is independent of upload interest',async(p,$,api)=>{
-    Object.assign(api.items[1],{down_rate:0,up_rate:0,interested:0,reason:'Waiting for a peer with a missing piece to unchoke us.'});
+    Object.assign(api.items[1],{down_rate:0,up_rate:1024,interested:0,reason:'Waiting for a peer with a missing piece to unchoke us.'});
     await $('#rows button').nth(1).click();
     await p.getByText('Waiting to download',{exact:true}).waitFor();
     assert.equal(await $('.finding p').innerText(),api.items[1].reason);
     assert.equal(await $('.finding p').count(),1);
+    Object.assign(api.items[1],{reason:'Uploading verified pieces while waiting for more data.',
+      io:{pending_bytes:0,buffered_bytes:0,pending_proofs:0,reads:0,unread_bytes:0,writes:0,uncommitted_bytes:0}});
+    await p.getByText('Uploading verified pieces',{exact:true}).waitFor();
   });
   await example('a late viewer rejection cannot clear the new operator session',async(p,$,api)=>{
     // Delay the old response even if the request has been canceled. The session
@@ -435,10 +438,60 @@ test('TypeBT local lab',async t=>{
     assert.ok(await $('#add').isEnabled());
     assert.ok(await $('#dialog').isHidden());
   });
+  await example('upload demand, storage waits and transport progress across widths',async(p,$,api)=>{
+    const row=api.items[0];
+    assert.ok(await $('.io-observation').isHidden());
+    const io={pending_bytes:49152,buffered_bytes:0,pending_proofs:1,reads:1,unread_bytes:262144,
+      writes:0,uncommitted_bytes:0,request_age_ms:0,oldest_read_ms:57,upload_age_ms:null};
+    Object.assign(row,{io,pending:3,up_rate:0,reason:'Reading and checking data for upload.'});
+    Object.assign(row.peer_list[0],{pending:3,pending_bytes:49152,up_rate:0});
+    const details=$('.io-observation');
+    await p.getByText('Reading for upload',{exact:true}).waitFor();
+    assert.match(await details.innerText(),/1 read, 256 KiB left · 48.0 KiB queued · 1 proof/);
+    assert.match(await details.innerText(),/oldest read 57 ms ago · request 0 ms ago/);
+    assert.doesNotMatch(await details.innerText(),/upload .* ago|verified read/);
+    await $('#storage').click();
+    assert.match(await $('#dialog').innerText(),/Upload queue\s+48.0 KiB/);
+    assert.match(await $('#dialog').innerText(),/Pending reads\s+1 · 256 KiB left/);
+    await p.keyboard.press('Escape');
+    for(const [width,height] of [[1280,800],[820,1180],[761,740],[320,640]]){
+      await p.setViewportSize({width,height});
+      if(width===320){
+        await $('#theme').evaluate(b=>b.click());
+        await $('.record').first().click();
+      }
+      await details.waitFor();
+      assert.ok(await $('#panel').evaluate(el=>el.scrollWidth===el.clientWidth));
+      if(process.env.REVIEW)await $('#inspector').screenshot({path:`build/web-review/io-${width}.png`});
+    }
+    const jump=$('.finding button');
+    await jump.focus();
+    Object.assign(io,{buffered_bytes:8192,reads:0,unread_bytes:0,read_age_ms:72234,upload_age_ms:2500});
+    row.reason='Waiting for the local transport to accept more upload data.';
+    await p.getByText('Waiting for transport',{exact:true}).waitFor();
+    assert.match(await details.innerText(),/48.0 KiB queued \(8.0 KiB buffered\)/);
+    assert.match(await details.innerText(),/upload 2 s ago · verified read 1 min ago/);
+    assert.doesNotMatch(await details.innerText(),/oldest read/);
+    assert.ok(await jump.evaluate(el=>el===document.activeElement));
+    await p.keyboard.press('Enter');
+    await $('.peer-list').getByText(/3 pending \(48.0 KiB\)/).waitFor();
+    await $('#tab0').click();
+    Object.assign(row,{state:'downloading',pending:0,peers:0,peer_list:[],private_torrent:false,web_seed:true,
+      web_seed_status:'All mirrors failed verification',web_seed_requests:1,web_seed_failures:1,web_seed_mirrors:1,web_seed_bytes:0,
+      reason:'Checking and saving received pieces before sharing them.'});
+    Object.assign(io,{writes:2,uncommitted_bytes:2097152,oldest_write_ms:918,buffered_bytes:0,pending_bytes:0,pending_proofs:0});
+    await p.getByText('Saving pieces',{exact:true}).waitFor();
+    assert.equal(await jump.getAttribute('data-jump'),'3');
+    assert.match(await details.innerText(),/2 writes, 2.0 MiB to commit/);
+    assert.match(await details.innerText(),/oldest write 918 ms/);
+    io.buffered_bytes=49;
+    await $('#connection').getByText(/Cannot read daemon snapshot/).waitFor();
+    assert.ok(await $('#act').isDisabled());
+  });
   await example('peer transports, observations and missing samples across widths',async(p,$,api)=>{
     const row=api.items[0],older=row.peer_list[0];
     const utp={...older,transport:'utp',protocol:'v2',utp_rtt_us:18700,utp_window:24576,
-      retransmissions:1,address:'[::1]:49101',pending:3,up_rate:7654321};
+      retransmissions:1,address:'[::1]:49101',pending:3,pending_bytes:49152,up_rate:7654321};
     const tcp={...older,transport:'tcp',protocol:'v1',direction:'outbound',source:'dht',
       address:'127.0.0.1:49102',retransmissions:0,utp_rtt_us:0};
     row.private_torrent=false;
@@ -448,6 +501,7 @@ test('TypeBT local lab',async t=>{
     await $('#tab1').click();
     await $('.subtable').getByText('18.7 ms RTT · 1 retry').waitFor();
     assert.match(await $('.subtable tbody tr').first().innerText(),/µTP · v2/);
+    assert.match(await $('.subtable tbody tr').first().innerText(),/48.0 KiB/);
     assert.equal(await $('.subtable [title="Congestion window: 24.0 KiB"]').count(),1);
     assert.match(await $('.subtable tbody tr').nth(1).innerText(),/TCP · v1/);
     assert.match(await $('.subtable tbody tr').nth(1).innerText(),/outbound · DHT/);

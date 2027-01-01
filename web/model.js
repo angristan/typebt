@@ -53,6 +53,11 @@ function integers(obj,keys){
 function validFiles(files){
   return Array.isArray(files)&&files.every(f=>typeof f.path==='string'&&typeof f.padding==='boolean'&&integers(f,['offset','length']));
 }
+function validIO(io){
+  return io&&integers(io,['pending_bytes','buffered_bytes','pending_proofs','reads','unread_bytes','writes','uncommitted_bytes'])&&
+    io.buffered_bytes<=io.pending_bytes&&
+    ['request_age_ms','upload_age_ms','read_age_ms','oldest_read_ms','oldest_write_ms'].every(k=>io[k]==null||integers(io,[k]));
+}
 function transfer(t){
   if(!/^[a-f0-9]+$/i.test(t.id)||typeof t.id!=='string'||!states.has(t.state)||
     !['name','reason','tracker_status'].every(k=>typeof t[k]==='string')||
@@ -71,12 +76,12 @@ function transfer(t){
     ((t.reused_pieces!==undefined||t.reused_bytes!==undefined)&&
       (!integers(t,['reused_pieces','reused_bytes'])||t.reused_pieces>t.verified_pieces||
        t.reused_bytes>t.verified_bytes||(!t.reused_pieces)!==(!t.reused_bytes)))||
-    t.verified_bytes>t.size||t.verified_pieces>t.pieces||
+    t.verified_bytes>t.size||t.verified_pieces>t.pieces||(t.io!==undefined&&!validIO(t.io))||
     !t.peer_list.every(p=>typeof p.address==='string'&&['inbound','outbound'].includes(p.direction)&&
       (p.source===undefined||['direct','tracker','dht','pex','inbound'].includes(p.source))&&
       (p.transport===undefined||['tcp','utp'].includes(p.transport))&&
       (p.protocol===undefined||['v1','v2'].includes(p.protocol))&&
-      ['utp_rtt_us','utp_window','retransmissions'].every(k=>p[k]===undefined||integers(p,[k]))&&
+      ['utp_rtt_us','utp_window','retransmissions','pending_bytes'].every(k=>p[k]===undefined||integers(p,[k]))&&
       typeof p.interested==='boolean'&&typeof p.unchoked==='boolean'&&integers(p,['pending','up_rate','down_rate','uploaded','downloaded']))||
     !validFiles(t.files)||t.files.length!==(t.files_deferred===true?0:Math.min(t.file_count,128)))
     throw Error('Invalid transfer');
@@ -131,14 +136,23 @@ function explain(t){
     case 'queued':return files('Transfer queued');
     case 'complete':return files('Transfer complete');
   }
-  if(t.state==='downloading'&&t.web_seed&&(!t.peers||t.web_seed_status==='Fetching a range'||t.web_seed_status==='Verifying pieces'))
-    return ['HTTP web seeds','Inspect sources',2];
+  if(t.state==='downloading'){
+    const activeMirror=t.web_seed_status==='Fetching a range'||t.web_seed_status==='Verifying pieces';
+    if(t.web_seed&&(activeMirror||(!t.peers&&!t.io?.writes)))return ['HTTP web seeds','Inspect sources',2];
+    if(t.io?.writes)return files('Saving pieces');
+  }
   if(!t.peers){
     if(t.connecting)return peers('Connecting');
     return [t.private_torrent?'Private tracker discovery':'Peer discovery','Inspect sources',2];
   }
+  if(!t.up&&t.io){
+    if(t.io.reads)return peers('Reading for upload');
+    if(t.io.buffered_bytes)return peers('Waiting for transport');
+    if(t.io.pending_proofs&&!t.pending)return peers('Preparing proofs');
+  }
   if(t.state==='downloading'){
     if(t.down)return peers('Receiving data');
+    if(t.io&&!t.outstanding&&t.up)return peers('Uploading verified pieces');
     return peers(t.outstanding?'Awaiting data':'Waiting to download');
   }
   if(t.up)return peers('Uploading');

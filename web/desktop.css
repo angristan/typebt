@@ -168,6 +168,10 @@ th[aria-sort]{color:var(--ink)}
 .finding h3,.blank h3,.tracker h3{font-size:var(--heading);line-height:1.26;margin:0 0 8px}
 .finding,.tracker p{max-width:440px}
 .finding button{margin-top:9px}
+.io-observation:empty{display:none}
+.io-observation{grid-column:1;font-size:var(--sm);line-height:1.55;margin-top:8px;font-variant-numeric:tabular-nums}
+.io-observation span{display:inline-block}
+.io-observation small{display:block;color:var(--muted);font-size:var(--xs)}
 .trace{min-width:0;font-size:var(--xs);--row:25px;--gap:5px}
 .trace-head{display:flex;align-items:baseline;justify-content:space-between;margin-bottom:9px}
 .trace-head b{font-size:var(--sm)}

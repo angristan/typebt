@@ -157,10 +157,35 @@ function mobileRate(t){
   const active=running(t)||t.up>0;
   return `<span class="${active&&t.up?'up':'inactive'}">${icon('up',14)}<span class="sr">Upload </span>${active?rate(t.up||0):'—'}</span>`;
 }
+function elapsed(ms){
+  if(ms<1000)return `${ms} ms`;
+  if(ms<60000)return `${Math.floor(ms/1000)} s`;
+  if(ms<3600000)return `${Math.floor(ms/60000)} min`;
+  if(ms<86400000)return `${Math.floor(ms/3600000)} h`;
+  return `${Math.floor(ms/86400000)} d`;
+}
+function workDetails(t){
+  const io=t.io;
+  if(!io)return '';
+  const work=[],ages=[];
+  if(io.reads)work.push(`${count(io.reads)} ${io.reads===1?'read':'reads'}, ${bytes(io.unread_bytes)} left`);
+  if(io.writes)work.push(`${count(io.writes)} ${io.writes===1?'write':'writes'}, ${bytes(io.uncommitted_bytes)} to commit`);
+  if(io.pending_bytes)work.push(`${bytes(io.pending_bytes)} queued${io.buffered_bytes?` (${bytes(io.buffered_bytes)} buffered)`:''}`);
+  if(io.pending_proofs)work.push(`${count(io.pending_proofs)} ${io.pending_proofs===1?'proof':'proofs'}`);
+  if(io.reads&&io.oldest_read_ms!=null&&!/oldest read/i.test(t.reason))ages.push(['Oldest read',io.oldest_read_ms]);
+  if(io.writes&&io.oldest_write_ms!=null)ages.push(['Oldest write',io.oldest_write_ms]);
+  if(io.request_age_ms!=null&&!/last upload request/i.test(t.reason))ages.push(['Request',io.request_age_ms]);
+  if(io.upload_age_ms!=null)ages.push(['Upload',io.upload_age_ms]);
+  if(io.read_age_ms!=null)ages.push(['Verified read',io.read_age_ms]);
+  const queue=work.length?`<div>${work.map(item=>`<span>${item}</span>`).join(' · ')}</div>`:'';
+  const times=ages.length?`<small>At last sample: ${ages.map(([label,ms])=>`<span>${label.toLowerCase()} ${elapsed(ms)} ago</span>`).join(' · ')}</small>`:'';
+  return queue+times;
+}
 function reasonBody(t){
   const [title,action,target]=explain(t);
   return `<div class="finding"><h3>${title}</h3>
     <p>${esc(t.reason)||`${count(t.verified_pieces)} of ${count(t.pieces)} pieces verified.`}</p>
+    <div class="io-observation">${workDetails(t)}</div>
     <button class="link with-icon" data-jump="${target}">${action}${icon('right',15)}</button></div>`;
 }
 function filesBody(t){
@@ -212,13 +237,13 @@ function peersBody(t){
   return `<table class="subtable"><caption class="sr">Connected peers</caption><thead><tr>${headers.map(h=>`<th scope="col">${h}</th>`).join('')}</tr></thead><tbody>${peers.map(p=>`<tr>
     <td><bdi>${esc(p.address)}</bdi><small>${peerRoute(p)}</small></td>
     <td title="${windowText(p)}">${peerTransport(p)}<small>${peerTiming(p)}</small></td>
-    <td>${p.interested?'Yes':'No'}</td><td>${p.unchoked?'Open':'Closed'}</td><td>${count(p.pending)}</td>
+    <td>${p.interested?'Yes':'No'}</td><td>${p.unchoked?'Open':'Closed'}</td><td>${count(p.pending)}${p.pending_bytes?`<small>${bytes(p.pending_bytes)}</small>`:''}</td>
     <td>${rate(p.down_rate)}<small>${bytes(p.downloaded)} total</small></td>
     <td>${rate(p.up_rate)}<small>${bytes(p.uploaded)} total</small></td></tr>`).join('')}</tbody></table>
     <div class="peer-list">${peers.map(p=>`<div>
       <bdi>${esc(p.address)}</bdi> · ${peerRoute(p)}<br>${peerTransport(p)}${peerTiming(p)?` · ${peerTiming(p)}`:''}
       ${windowText(p)?`<br>${windowText(p)}`:''}
-      <br>${p.interested?'Interested':'Not interested'} · Slot ${p.unchoked?'open':'closed'} · ${count(p.pending)} pending
+      <br>${p.interested?'Interested':'Not interested'} · Slot ${p.unchoked?'open':'closed'} · ${count(p.pending)} pending${p.pending_bytes?` (${bytes(p.pending_bytes)})`:''}
       <br>↓ ${rate(p.down_rate)} · ${bytes(p.downloaded)} downloaded
       <br>↑ ${rate(p.up_rate)} · ${bytes(p.uploaded)} uploaded</div>`).join('')}</div>`;
 }

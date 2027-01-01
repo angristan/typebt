@@ -331,4 +331,19 @@ test('real daemon: cancel a pending magnet, then verify a fresh download',async 
   assert.ok(!await page.evaluate(()=>JSON.stringify(sessionStorage).includes('magnet:')));
   source.verify();
   source.verify(copy);
+  const viewer=await browser.newPage({viewport:{width:1280,height:800}});
+  viewer.setDefaultTimeout(7500);
+  await viewer.goto(seed.origin);
+  try{
+    await viewer.locator('#auth input').fill(fs.readFileSync(`${original}/state/viewer-token`,'utf8').trim());
+    await viewer.locator('#auth .primary').click();
+    await viewer.locator('#viewer').waitFor();
+  }catch{throw Error('Local viewer credential entry failed')}
+  await viewer.locator('#rows button').first().click();
+  const details=viewer.locator('.io-observation');
+  await details.getByText(/verified read .* ago/).waitFor();
+  assert.match(await details.innerText(),/upload .* ago/);
+  assert.equal((await viewer.locator('.finding').innerText()).match(/request [^·\n]*? ago/gi)?.length,1);
+  assert.ok(await viewer.locator('#act').isDisabled());
+  if(process.env.REVIEW)await viewer.locator('#inspector').screenshot({path:'build/web-live/served.png'});
 });

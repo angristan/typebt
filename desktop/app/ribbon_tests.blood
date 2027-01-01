@@ -300,6 +300,68 @@ test "previous file requests cannot overwrite a reopened inspector" {
     assert s.page.is_none() && s.page_error.is_empty() && need_page(s)
 }
 
+test "snapshot work separates remaining reads, whole commits and buffered upload payload" {
+    let extra = r#""io":{"pending_bytes":32768,"buffered_bytes":2048,"pending_proofs":1,"reads":2,"unread_bytes":128,"writes":1,"uncommitted_bytes":1048576,"oldest_read_ms":23,"oldest_write_ms":1000,"request_age_ms":60000,"upload_age_ms":0,"read_age_ms":3600000},"pending":0"#
+    let body = example().replace("Receiving blocks", "Receiving blocks while peers request verified pieces.").replace(r#""pending":0"#, extra).replace(r#""interested":false"#, r#""interested":false,"pending_bytes":32768"#)
+    assert decode(body.replace(r#""buffered_bytes":2048"#, r#""buffered_bytes":32769"#)).is_none()
+    let .Some(snap) = decode(body) else { assert false; return }
+    let t = snap.transfers[0].clone()
+    let .Some(io) = t.io else { assert false; return }
+    let p = t.peer_list[0].clone()
+    assert peer_queue(p) == "32.0 KiB pending"
+    p.pending = .Some(2)
+    assert peer_queue(p) == "2 pending · 32.0 KiB"
+    assert diagnosis(t) == "Saving pieces"
+    t.web_seed = true
+    t.peers = 0
+    t.web_seed_status = "All mirrors failed verification"
+    assert diagnosis(t) == "Saving pieces"
+    t.web_seed_status = "Fetching a range"
+    assert diagnosis(t) == "HTTP web seeds"
+    t.web_seed = false
+    t.peers = 1
+    t.state = "seeding"
+    assert diagnosis(t) == "Reading for upload"
+    assert !snapshot_ages(io, "Oldest read started 1 s ago.").contains("oldest read")
+    let waiting = io.clone()
+    waiting.reads = 0
+    t.io = .Some(move waiting)
+    assert diagnosis(t) == "Waiting for transport"
+    t.state = "paused"
+    assert diagnosis(t) == "Transfer paused"
+    let work = work_summary(io)
+    assert work.contains("2 reads · 128 B left") && work.contains("1 write · 1.0 MiB to commit")
+    assert work.contains("Upload queue: 32.0 KiB (2.0 KiB buffered)") && work.contains("1 proof")
+    let ages = snapshot_ages(io, t.reason)
+    assert ages.starts_with("Snapshot ages") && ages.contains("oldest read 23 ms") && ages.contains("oldest write 1 s")
+    assert ages.contains("request 1 min") && ages.contains("upload 0 ms") && ages.contains("verified read 1 h")
+    let s = State {}
+    accept(mut s, move snap, 10)
+    let scene = ui.Scene.open<Msg>(256, 960.0, 640.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let details = ui.key("root").child("main").child("inspector").child("details-${t.id}-0")
+    let .Some(area) = scene.rect_of(details) else { assert false; return }
+    let .Some(work_box) = scene.rect_of(details.child("work")) else { assert false; return }
+    let .Some(times) = scene.rect_of(details.child("ages")) else { assert false; return }
+    assert work_box.y + work_box.h <= times.y && times.x + times.w <= 960.0
+    assert times.y + times.h <= area.y + area.h
+}
+
+test "missing observations stay absent and the daemon's last request is only shown once" {
+    assert fixture().data.transfers[0].io.is_none()
+    let extra = r#""io":{"pending_bytes":0,"buffered_bytes":0,"pending_proofs":0,"reads":0,"unread_bytes":0,"writes":0,"uncommitted_bytes":0,"request_age_ms":1200,"read_age_ms":null},"pending":0"#
+    let .Some(snap) = decode(example().replace(r#""pending":0"#, extra)) else { assert false; return }
+    let .Some(io) = snap.transfers[0].io else { assert false; return }
+    assert work_summary(io).is_empty() && io.upload_age_ms.is_none() && io.read_age_ms.is_none()
+    let active = snap.transfers[0].clone()
+    active.down_rate = 0
+    active.up_rate = 1024
+    assert diagnosis(active) == "Uploading verified pieces"
+    assert snapshot_ages(io, "No connected peer currently wants pieces. Last upload request 1 s ago.").is_empty()
+    assert snapshot_ages(io, "") == "Snapshot ages · request 1 s"
+}
+
 test "download diagnosis follows incoming blocks and preserves the daemon reason" {
     let s = fixture()
     let t = s.data.transfers[0].clone()
@@ -430,6 +492,7 @@ test "mixed peer rows fit both densities and arrow keys still select transfers" 
     p.transport = "utp"
     p.protocol = "v2"
     p.address = "[::1]:65535"
+    p.pending_bytes = .Some(8192)
     p.utp_rtt_us = .Some(38500)
     p.retransmissions = .Some(2)
     p.utp_window = .Some(16384)
@@ -440,7 +503,7 @@ test "mixed peer rows fit both densities and arrow keys still select transfers" 
     let id = second.id.clone()
     s.data.transfers.push(move second)
     update(mut s, .Open(.Peers))
-    for width in [960.0f32, 1140.0, 1320.0] {
+    for width in [960.0f32, 1140.0, 1220.0, 1320.0] {
         let scene = ui.Scene.open<Msg>(256, width, 640.0)
         let shell = ui.FakeShell {}
         let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
@@ -451,7 +514,7 @@ test "mixed peer rows fit both densities and arrow keys still select transfers" 
         let .Some(signal) = scene.rect_of(peer.child("metrics").child("signal")) else { assert false; return }
         assert signal.y + signal.h <= 640.0
         assert address.w >= 125.0 && up.x + up.w <= width && signal.w >= 290.0
-        assert scene.rect_of(peer.child("demand")).is_some() == (width < 1140.0)
+        assert scene.rect_of(peer.child("demand")).is_some() == (width < 1220.0)
     }
     update(mut s, .Step(true))
     assert s.selected == id && s.panel is .Activity

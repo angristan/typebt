@@ -485,7 +485,13 @@ def exercise(client, lab, port, directory, peer_binary):
         check(page["offset"] == offset and len(page["files"]) == size and page["file_count"] == 129,
               "wrong file page")
     with reader(port, first):
-        lab.wait(lambda rows: rows[0]["up_rate"] > 0 and rows[0]["interested"] == 1)
+        rows = lab.wait(lambda rows: rows[0]["up_rate"] > 0 and rows[0]["interested"] == 1)
+        io = rows[0]["io"]
+        check(all(isinstance(io.get(key), int) and io[key] >= 0
+                  for key in ("request_age_ms", "upload_age_ms", "read_age_ms")),
+              "incomplete live upload timing")
+        check(io["pending_bytes"] == rows[0]["peer_list"][0]["pending_bytes"],
+              "peer upload queue differs from transfer")
         for name in ("activity", "dark", "files"):
             render(client, lab, directory, name)
     lab.wait(lambda rows: not rows[0]["peer_list"])
