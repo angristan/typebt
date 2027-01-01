@@ -4,7 +4,7 @@ namespace session
 // peer must see the remainder, HAVE and unchoke in that order. Only payload
 // bytes count, even when a write covers the end of one frame and the next.
 priv fn have_after_prefix(payload: bool, sent: u64)
-    needs { std.sys.Net } fails { std.sys.IoError, torrent.Error } {
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, torrent.Error } {
     let (a, b) = std.sim.SimNet.pair()?
     defer std.sys.Net.close_quiet(move b)
     let p = Peer {

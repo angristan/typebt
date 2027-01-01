@@ -70,6 +70,7 @@ pub struct Job {
     pub cache_misses: u64 = 0
     pub canceled: u64 = 0
     pub requests: u64 = 0
+    priv activity_times: ActivityTimes = ActivityTimes {}
     pub tracker_status: str = "Discovery off"
     pub tracker_success: u64 = 0
     pub tracker_failure: u64 = 0

@@ -144,6 +144,11 @@ class Swarm(control.DaemonHarness):
                 self.block(reader, 1, 2 * BLOCK)
                 row = self.transfer()
                 self.assertEqual((row["seed_read_bytes"], row["cache_hits"]), (0, 1))
+                self.assertIsNone(row["io"].get("read_age_ms"), "handoff must not masquerade as a disk read")
+                self.assertGreaterEqual(row["io"]["upload_age_ms"], 0)
+                self.assertGreaterEqual(row["io"]["request_age_ms"], 0)
+                self.assertIn(b"typebt_storage_commit_duration_seconds_count 1\n", self.request("/metrics"))
+                self.assertIn(b"typebt_storage_read_duration_seconds_count 0\n", self.request("/metrics"))
                 self.assertIn(f"typebt_pool_bytes {self.f.size}\n".encode(), self.request("/metrics"))
                 self.assertIn(b"typebt_download_reserved_bytes 0\n", self.request("/metrics"))
                 if proofs:
@@ -182,6 +187,8 @@ class Swarm(control.DaemonHarness):
                 if proofs:
                     self.proof(resumed, 1)
                 self.assertEqual(self.transfer()["seed_read_bytes"], self.f.size)
+                self.assertIsNotNone(self.transfer()["io"]["read_age_ms"])
+                self.assertIn(b"typebt_storage_read_duration_seconds_count 1\n", self.request("/metrics"))
                 self.assertFalse(self.final.exists())
 
     def test_reader_keeps_the_same_connection_through_publication(self):

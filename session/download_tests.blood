@@ -76,29 +76,36 @@ test "Allowed Fast grants keep requests live through a choke and remain bounded"
 
 
 test "queued Fast cancels and duplicate requests each answer exactly once" {
-    let src = "d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:xxxxxxxxxxxxxxxxxxxxee"
-    let job = Job {
-        id: "local", generation: 1, cost: 0, root: "/", meta: torrent.inspect(src)?,
-        mode: .Seed, state: .Seeding, peer_id: [0; 20], rates: Rates { sampled: 1 }
+    provide { std.sys.Clock.Test } {
+        let src = "d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:xxxxxxxxxxxxxxxxxxxxee"
+        let job = Job {
+            id: "local", generation: 1, cost: 0, root: "/", meta: torrent.inspect(src)?,
+            mode: .Seed, state: .Seeding, peer_id: [0; 20], rates: Rates { sampled: 1 }
+        }
+        let b = wire.Block { index: 0, begin: 0, length: 1 }
+        let request = wire.encode(.Request(b))
+        let cancel = wire.encode(.Cancel(b))
+        let reject = wire.encode(.Reject(b))
+        let pool = Pool {}
+        let c = ChannelState { rates: Rates { sampled: 1 }, fast: true, interested: true, unchoked: true }
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        assert ordinary_message(mut c, mut job, request.view_range(4, request.len()), mut pool, 1)?
+        assert job.activity_times.request == .Some(2 * SECOND)
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert ordinary_message(mut c, mut job, request.view_range(4, request.len()), mut pool, 1)?
+        assert job.activity_times.request == .Some(2 * SECOND)
+        assert std.bytes.eq(c.tx, reject)
+        assert c.blocks.len() == 1
+        c.tx.clear()
+        assert ordinary_message(mut c, mut job, cancel.view_range(4, cancel.len()), mut pool, 1)?
+        assert ordinary_message(mut c, mut job, cancel.view_range(4, cancel.len()), mut pool, 1)?
+        assert std.bytes.eq(c.tx, reject)
+        assert c.blocks.is_empty() && job.canceled == 1
+        c.tx.clear()
+        assert ordinary_message(mut c, mut job, request.view_range(4, request.len()), mut pool, 1)?
+        assert ordinary_message(mut c, mut job, [3], mut pool, 2)?
+        assert std.bytes.eq(c.tx, reject)
+        assert c.blocks.is_empty() && !c.interested
     }
-    let b = wire.Block { index: 0, begin: 0, length: 1 }
-    let request = wire.encode(.Request(b))
-    let cancel = wire.encode(.Cancel(b))
-    let reject = wire.encode(.Reject(b))
-    let pool = Pool {}
-    let c = ChannelState { rates: Rates { sampled: 1 }, fast: true, interested: true, unchoked: true }
-    assert ordinary_message(mut c, mut job, request.view_range(4, request.len()), mut pool, 1)?
-    assert ordinary_message(mut c, mut job, request.view_range(4, request.len()), mut pool, 1)?
-    assert std.bytes.eq(c.tx, reject)
-    assert c.blocks.len() == 1
-    c.tx.clear()
-    assert ordinary_message(mut c, mut job, cancel.view_range(4, cancel.len()), mut pool, 1)?
-    assert ordinary_message(mut c, mut job, cancel.view_range(4, cancel.len()), mut pool, 1)?
-    assert std.bytes.eq(c.tx, reject)
-    assert c.blocks.is_empty() && job.canceled == 1
-    c.tx.clear()
-    assert ordinary_message(mut c, mut job, request.view_range(4, request.len()), mut pool, 1)?
-    assert ordinary_message(mut c, mut job, [3], mut pool, 2)?
-    assert std.bytes.eq(c.tx, reject)
-    assert c.blocks.is_empty() && !c.interested
 }

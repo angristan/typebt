@@ -166,7 +166,7 @@ priv fn request_more(mut c: ChannelState, job: Job, now: u64) {
 }
 
 priv fn receive_piece(mut c: ChannelState, mut job: Job, mut pool: Pool, block: wire.Block,
-    payload: [u8], now: u64) fails { std.sys.IoError } {
+    payload: [u8], now: u64) needs { std.sys.Clock } fails { std.sys.IoError } {
     let index = block.index.to_u64()
     if job.state != .Downloading || (c.fetch.index != .Some(index) && c.fetch.racing.is_none()) ||
         !c.fetch.pending.contains(block) || unsent(c.fetch, block) {

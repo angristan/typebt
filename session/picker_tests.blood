@@ -84,33 +84,35 @@ test "an exhausted search cannot evict another download for a nominally large pi
 }
 
 test "full queue of disconnected senders applies backpressure before another request" {
-    let count = PEER_LIMIT + 1
-    let hashes = std.text.repeat("x", count * 20)
-    let src = "d4:infod6:lengthi${count}e4:name1:x12:piece lengthi1e6:pieces${hashes.len()}:${hashes}ee"
-    let job = Job {
-        id: "local", generation: 1, cost: 0, root: "/", meta: torrent.inspect(src)?,
-        mode: .Download, state: .Downloading, peer_id: [0; 20], rates: Rates { sampled: 1 },
-        bitfield: Vec.filled((count + 7) / 8, 0), reserved: Vec.filled((count + 7) / 8, 0)
+    provide { std.sys.Clock.Fixed } {
+        let count = PEER_LIMIT + 1
+        let hashes = std.text.repeat("x", count * 20)
+        let src = "d4:infod6:lengthi${count}e4:name1:x12:piece lengthi1e6:pieces${hashes.len()}:${hashes}ee"
+        let job = Job {
+            id: "local", generation: 1, cost: 0, root: "/", meta: torrent.inspect(src)?,
+            mode: .Download, state: .Downloading, peer_id: [0; 20], rates: Rates { sampled: 1 },
+            bitfield: Vec.filled((count + 7) / 8, 0), reserved: Vec.filled((count + 7) / 8, 0)
+        }
+        let pool = Pool {}
+        for i in 0..PEER_LIMIT {
+            let c = ChannelState { token: i + 1, rates: Rates { sampled: 1 } }
+            c.fetch.available = full_bitmap(count)
+            c.fetch.choked = false
+            assert assign(mut c, mut job, mut pool, 12) == .Assigned
+            assert c.fetch.index == .Some(i)
+            let .Some(block) = c.fetch.pending.front() else { assert false; return }
+            c.fetch.tx.clear() // The request has left the local transport.
+            receive_piece(mut c, mut job, mut pool, block, b"x", 14)?
+            // End of connection; the write still owns its slot.
+            release_fetch(mut c.fetch, mut job, mut pool)
+        }
+        let replacement = ChannelState { token: PEER_LIMIT + 1, rates: Rates { sampled: 20 } }
+        replacement.fetch.available = full_bitmap(count)
+        replacement.fetch.choked = false
+        assert pool.writes.len() == PEER_LIMIT && pool.slots == PEER_LIMIT
+        assert assign(mut replacement, mut job, mut pool, 21) == .Full
+        assert replacement.fetch.tx.is_empty()
+        forget(mut pool, 1)
+        assert pool.writes.is_empty() && pool.reserved == 0 && pool.slots == 0
     }
-    let pool = Pool {}
-    for i in 0..PEER_LIMIT {
-        let c = ChannelState { token: i + 1, rates: Rates { sampled: 1 } }
-        c.fetch.available = full_bitmap(count)
-        c.fetch.choked = false
-        assert assign(mut c, mut job, mut pool, 12) == .Assigned
-        assert c.fetch.index == .Some(i)
-        let .Some(block) = c.fetch.pending.front() else { assert false; return }
-        c.fetch.tx.clear() // The request has left the local transport.
-        receive_piece(mut c, mut job, mut pool, block, b"x", 14)?
-        // End of connection; the write still owns its slot.
-        release_fetch(mut c.fetch, mut job, mut pool)
-    }
-    let replacement = ChannelState { token: PEER_LIMIT + 1, rates: Rates { sampled: 20 } }
-    replacement.fetch.available = full_bitmap(count)
-    replacement.fetch.choked = false
-    assert pool.writes.len() == PEER_LIMIT && pool.slots == PEER_LIMIT
-    assert assign(mut replacement, mut job, mut pool, 21) == .Full
-    assert replacement.fetch.tx.is_empty()
-    forget(mut pool, 1)
-    assert pool.writes.is_empty() && pool.reserved == 0 && pool.slots == 0
 }

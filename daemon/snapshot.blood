@@ -25,6 +25,10 @@ priv fn row(mut out: std.bytes.Bytes, j: session.Job, a: session.Activity, port:
     out.push_str(",\"uploaded\":${j.rates.uploaded},\"downloaded\":${j.rates.downloaded}")
     out.push_str(",\"peers\":${a.peers.len()},\"interested\":${a.interested},\"unchoked\":${a.unchoked}")
     out.push_str(",\"pending\":${a.pending},\"outstanding\":${a.outstanding},\"connecting\":${a.connecting}")
+    if a.io.observed() || !a.peers.is_empty() {
+        out.push_str(",\"io\":")
+        out.push_str(std.json.encode(a.io))
+    }
     out.push_str(",\"read_bytes\":${j.read_bytes},\"seed_read_bytes\":${j.seed_read_bytes}")
     if j.checkpoint_enabled() {
         out.push_str(",\"reused_pieces\":${j.reused_pieces},\"reused_bytes\":${j.reused_bytes}")
@@ -62,12 +66,12 @@ priv fn row(mut out: std.bytes.Bytes, j: session.Job, a: session.Activity, port:
     out.push_byte('}')
 }
 
-priv fn snapshot(e: session.Engine, access: Access, sequence: u64, observed_ms: u64) -> Reply {
+priv fn snapshot(e: session.Engine, access: Access, sequence: u64, observed_ms: u64, now: u64) -> Reply {
     let body = std.bytes.Bytes.with_capacity(128 + 768 * e.jobs.len())
     body.push_str("{\"sequence\":$sequence,\"observed_ms\":$observed_ms,\"read_only\":${access == .Viewer},\"transfers\":[")
     for i in 0..e.jobs.len() {
         if i != 0 { body.push_byte(',') }
-        row(mut body, e.jobs[i], e.activity(i), e.bind.port(), e.jobs.len() <= 64)
+        row(mut body, e.jobs[i], e.activity(i, now), e.bind.port(), e.jobs.len() <= 64)
         if body.len() >= RESPONSE_LIMIT { return problem(503, "Snapshot size limit exceeded.") }
     }
     body.push_str("]}")

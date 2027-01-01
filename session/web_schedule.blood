@@ -117,7 +117,7 @@ priv fn dispatch_web(mut e: Engine, event: std.sys.PollEvent, now: u64) needs { 
     }
 }
 
-priv fn service_web(mut e: Engine, now: u64, maximum: u64) -> u64 needs { std.sys.Net, std.sys.Poll } {
+priv fn service_web(mut e: Engine, now: u64, maximum: u64) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     web_admit(mut e, now)
     let wait = maximum
     if e.web.window <= now {

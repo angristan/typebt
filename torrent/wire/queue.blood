@@ -12,6 +12,14 @@ pub fn Queue.new() -> Queue {
 
 pub fn Queue.len(q: Queue) -> u64 { q.count }
 
+/// Payload only. Summing the bounded queue on observation keeps enqueue,
+/// cancellation and endgame handoff free of extra accounting.
+pub fn Queue.payload_bytes(q: Queue) -> u64 {
+    let total: u64 = 0
+    for i in 0..q.count { total += q.slots[i].length.to_u64() }
+    total
+}
+
 pub fn Queue.is_empty(q: Queue) -> bool { q.count == 0 }
 
 pub fn Queue.contains(q: Queue, block: Block) -> bool {

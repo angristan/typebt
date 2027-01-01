@@ -6,6 +6,7 @@ namespace session
 priv struct Commit {
     id: str
     key: u64
+    started: u64
     size: u64
     source: Contributor
     cursor: storage.PieceWrite
@@ -17,16 +18,18 @@ priv enum Contributor {
     Web { mirror: u64 }
 }
 
-priv fn enqueue_piece(mut pool: Pool, j: Job, index: u64, move bytes: std.bytes.Bytes, source: Contributor) -> bool {
+priv fn enqueue_piece(mut pool: Pool, j: Job, index: u64, move bytes: std.bytes.Bytes, source: Contributor) -> bool
+    needs { std.sys.Clock } {
     let size = bytes.len()
     let .Some(cursor) = storage.PieceWrite.begin(j.meta, index, move bytes) else { return false }
     pool.writes.push(Commit {
-        id: j.id.clone(), key: cache_key(j, index), size, source, cursor: move cursor
+        id: j.id.clone(), key: cache_key(j, index), size, source, started: std.sys.Clock.now(), cursor: move cursor
     })
     true
 }
 
-priv fn queue_write(mut c: ChannelState, j: Job, mut pool: Pool, index: u64) fails { std.sys.IoError } {
+priv fn queue_write(mut c: ChannelState, j: Job, mut pool: Pool, index: u64)
+    needs { std.sys.Clock } fails { std.sys.IoError } {
     let bytes = std.mem.replace(mut c.fetch.bytes, std.bytes.Bytes.new())
     let source = Contributor.Peer { token: c.token, mixed: c.fetch.mixed }
     if !enqueue_piece(mut pool, j, index, move bytes, source) { fail protocol_error() }
@@ -37,7 +40,7 @@ priv fn queue_write(mut c: ChannelState, j: Job, mut pool: Pool, index: u64) fai
 }
 
 priv fn advance_write(mut e: Engine)
-    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if e.pool.writes.is_empty() { return }
     let pos = e.pool.next_write % e.pool.writes.len()
     e.pool.next_write = pos + 1
@@ -63,6 +66,7 @@ priv fn advance_write(mut e: Engine)
     set_bit(mut e.jobs[job].reserved, index, false)
     let source = item.source
     if step == .Committed {
+        observe_duration(mut e.pool.commit_times, item.started, std.sys.Clock.now())
         set_bit(mut e.jobs[job].bitfield, index, true)
         e.jobs[job].verified_pieces += 1
         e.jobs[job].verified_bytes += item.size

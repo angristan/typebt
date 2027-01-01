@@ -749,8 +749,33 @@ class Daemon(DaemonHarness):
 
         def during(metric):
             for _ in range(60):
-                if f"typebt_storage_{metric}_pending 1\n".encode() in self.request("/metrics"):
+                row = self.transfer()
+                io = row.get("io", {})
+                if io.get(metric) != 1:
+                    continue
+                self.assertIsInstance(io[f"oldest_{metric[:-1]}_ms"], int)
+                if metric == "writes":
+                    self.assertEqual(io["uncommitted_bytes"], count)
+                    self.assertIn("saving", row["reason"])
+                else:
+                    self.assertGreater(io["unread_bytes"], 0)
+                    self.assertLessEqual(io["unread_bytes"], count)
+                    self.assertIn("checking data for upload", row["reason"])
+                    self.assertEqual(io["pending_bytes"], count)
+                    self.assertEqual(row["peer_list"][0]["pending_bytes"], count)
+                    self.assertEqual(io["buffered_bytes"], 0)
+                    self.assertIsNone(io.get("read_age_ms"))
+                stats = self.request("/metrics")
+                # The operation can finish between these independent samples.
+                if f"typebt_storage_{metric}_pending 1\n".encode() not in stats:
+                    operation = "commit" if metric == "writes" else "read"
+                    self.assertIn(f"typebt_storage_{operation}_duration_seconds_count 1\n".encode(), stats)
                     return
+                if metric == "writes":
+                    self.assertIn(f"typebt_storage_uncommitted_bytes {count}\n".encode(), stats)
+                else:
+                    self.assertIn(f"typebt_upload_pending_bytes {count}\n".encode(), stats)
+                return
             self.fail(f"control was unable to observe an in-progress {metric} batch")
 
         with self.server("--metrics"):
@@ -778,7 +803,12 @@ class Daemon(DaemonHarness):
                 self.assertEqual(wire.receive(), b"\x07" + bytes(8) + data)
             self.assertEqual(self.transfer()["seed_read_bytes"], count)
             self.action("pause")
-            self.assertIn(b"typebt_pool_bytes 0\n", self.request("/metrics"))
+            stats = self.request("/metrics")
+            for name in ("pool_bytes", "storage_unread_bytes", "storage_uncommitted_bytes",
+                         "upload_pending_bytes", "upload_buffered_bytes"):
+                self.assertIn(f"typebt_{name} 0\n".encode(), stats)
+            for operation in ("commit", "read"):
+                self.assertIn(f"typebt_storage_{operation}_duration_seconds_count 1\n".encode(), stats)
 
     def test_utp_fin_releases_partial_work_and_excludes_new_assignments(self):
         from test_utp import DATA, FIN, STATE, SYN, packet
@@ -994,6 +1024,7 @@ class Daemon(DaemonHarness):
             self.assertEqual((row["peers"], row["verified_bytes"], row["seed_read_bytes"]), (0, len(self.f.data), 0))
             self.assertEqual(row["file_count"], 3)
             self.assertIn("unknown", row["reason"])
+            self.assertNotIn("io", row)
             with connect(self.peer) as sock:
                 wire = Wire(sock)
                 wire.handshake(self.f.info_hash, LEECH_ID, True)
@@ -1005,6 +1036,10 @@ class Daemon(DaemonHarness):
                 self.assertEqual((row["peers"], row["interested"], row["unchoked"]), (1, 1, 1))
                 self.assertEqual(row["peer_list"][0]["direction"], "inbound")
                 self.assertIn("no requests", row["reason"])
+                self.assertIsNone(row["io"].get("request_age_ms"))
+                self.assertIsNone(row["io"].get("upload_age_ms"))
+                self.assertIsNone(row["io"].get("read_age_ms"))
+                self.assertNotIn("Last upload request", row["reason"])
                 for begin in (0, 16384, 0):
                     wire.message(struct.pack("!BIII", 6, 0, begin, 16384))
                     self.assertEqual(wire.receive()[9:], self.f.data[begin:begin + 16384])
@@ -1013,10 +1048,22 @@ class Daemon(DaemonHarness):
                 self.assertEqual(row["seed_read_bytes"], len(self.f.pieces[0]))
                 self.assertEqual(row["uploaded"], 49152)
                 self.assertEqual(row["peer_list"][0]["uploaded"], 49152)
+                self.assertEqual(row["io"]["pending_bytes"], 0)
+                self.assertEqual(row["peer_list"][0]["pending_bytes"], 0)
+                for key in ("request_age_ms", "upload_age_ms", "read_age_ms"):
+                    self.assertGreaterEqual(row["io"][key], 0)
+                self.assertGreaterEqual(row["io"]["read_age_ms"], row["io"]["upload_age_ms"])
                 # The connection and torrent have different sample start
                 # times. Their first full second can fall on adjacent ticks.
                 until(lambda: self.transfer()["up_rate"] > 0)
                 until(lambda: self.transfer()["peer_list"][0]["up_rate"] > 0)
+                wire.message(b"\x03")
+                until(lambda: (row := self.transfer())["up_rate"] == 0 and not row["interested"])
+                row = self.transfer()
+                self.assertIn("Last upload request", row["reason"])
+                self.assertIn("currently wants", row["reason"])
+                self.assertGreaterEqual(row["io"]["request_age_ms"], 1000)
+                self.assertIn(b"Last upload request", self.cli("status", "--viewer"))
                 self.action("pause")
                 self.assertEqual(sock.recv(1), b"")
             self.assertEqual(self.transfer("paused")["peers"], 0)
@@ -1025,6 +1072,16 @@ class Daemon(DaemonHarness):
             text = self.request("/metrics", role="viewer-token").decode()
             self.assertIn("typebt_uploaded_bytes_total 49152\n", text)
             self.assertIn("typebt_cache_hits_total 2\n", text)
+            self.assertIn("# TYPE typebt_storage_read_duration_seconds histogram\n", text)
+            self.assertIn("typebt_storage_read_duration_seconds_count 1\n", text)
+            self.assertIn("typebt_storage_commit_duration_seconds_count 0\n", text)
+            samples = [line.rsplit(" ", 1) for line in text.splitlines() if not line.startswith("#")]
+            self.assertEqual(len(samples), len(dict(samples)), "duplicate metric series")
+            values = [int(value) for name, value in samples if name.startswith("typebt_storage_read_duration_seconds_bucket{")]
+            self.assertEqual(len(values), 7)
+            self.assertEqual(values, sorted(values))
+            self.assertEqual(values[-1], 1)
+            self.assertGreater(float(dict(samples)["typebt_storage_read_duration_seconds_sum"]), 0)
             self.assertIn("typebt_pool_bytes 0\n", text)
             for private in [self.hash, self.f.name, "127.0.0.1", "do-not-log", str(self.data)]:
                 self.assertNotIn(private, text)

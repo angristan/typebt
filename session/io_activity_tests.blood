@@ -1,0 +1,84 @@
+namespace session
+
+test "queue ages distinguish missing samples, fresh events and a clock reversal" {
+    assert age_ms(1000, .None).is_none()
+    assert age_ms(0, .Some(0)) == .Some(0)
+    assert age_ms(SECOND, .Some(SECOND + 1)).is_none()
+    assert age_ms(3 * SECOND, .Some(1)) == .Some(2999)
+    assert older(SECOND, 0, .Some(501)) == .Some(1000)
+    assert older(SECOND, SECOND, .Some(501)) == .Some(501)
+    let io = IoActivity {}
+    assert !io.observed()
+    assert idle_reason("Idle.", io) == "Idle."
+    io.request_age_ms = .Some(24_123)
+    assert io.observed() && idle_reason("Idle.", io) == "Idle. Last upload request 24 s ago."
+    assert duration(0) == "under 1 s" && duration(999) == "under 1 s" && duration(1000) == "1 s"
+    assert duration(60_000) == "1 min" && duration(3_600_000) == "1 h" && duration(86_400_000) == "1 d"
+}
+
+test "upload queue includes only payload still waiting for the local transport" {
+    let c = ChannelState { rates: Rates { sampled: 1 }, payload_start: 13, payload_end: 20 }
+    let a = wire.Block { index: 0, begin: 0, length: 16_384 }
+    let b = wire.Block { index: 1, begin: 0, length: 3 }
+    assert c.blocks.push(a) && c.blocks.push(b) && !c.blocks.push(a)
+    let io = IoActivity {}
+    for i in 0..28 {
+        c.sent = i
+        let tail = if i < 13 { 7 } else if i < 20 { 20 - i } else { 0 }
+        assert buffered_payload(c) == tail
+    }
+    c.sent = 18
+    assert peer_queue(mut io, c) == 16_389
+    assert c.blocks.cancel(a) && !c.blocks.cancel(a)
+    assert peer_queue(mut io, c) == 5
+    assert io.buffered_bytes == 4 && io.pending_bytes == 16_394
+    assert c.blocks.pop() == .Some(b) && c.blocks.payload_bytes() == 0
+}
+
+test "queued writes and fills are attributed by generation before publication" {
+    let j = race_fixture()?
+    let pool = Pool {}
+    let source = Contributor.Peer { token: 1, mixed: false }
+    assert reserve_download(mut pool, 7)
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.reset()
+        assert enqueue_piece(mut pool, j, 0, std.bytes.Bytes.zeroed(7), source)
+    }
+    for i in 1..=2 {
+        pool.reads.push(Fill {
+            id: "local", key: i << 32, started: i * SECOND, size: 7,
+            cursor: storage.PieceRead.start(j.meta, 0)
+        })
+        pool.reading += 7
+    }
+    let io = storage_activity(pool, .Some(1), 3 * SECOND)
+    assert io.reads == 1 && io.unread_bytes == 7 && io.oldest_read_ms == .Some(2000)
+    assert io.writes == 1 && io.uncommitted_bytes == 7 && io.oldest_write_ms == .Some(3000)
+    let all = storage_activity(pool, .None, 3 * SECOND)
+    assert all.reads == 2 && all.unread_bytes == 14 && all.oldest_read_ms == .Some(2000)
+    forget(mut pool, 1)
+    assert !storage_activity(pool, .Some(1), 4 * SECOND).observed()
+    let live = storage_activity(pool, .None, 4 * SECOND)
+    assert live.oldest_write_ms.is_none() && live.writes == 0 && live.oldest_read_ms == .Some(2000)
+}
+
+test "storage histogram has inclusive bounds, cumulative counts and a seconds sum" {
+    let d = Durations {}
+    observe_duration(mut d, 1, 0)
+    observe_duration(mut d, 0, 0)
+    observe_duration(mut d, 7, 100_007)
+    observe_duration(mut d, 0, 100_001)
+    observe_duration(mut d, 0, 10 * SECOND)
+    observe_duration(mut d, 0, 10 * SECOND + 1)
+    let bytes = std.bytes.Bytes.new()
+    histogram(mut bytes, "read", "Successful reads.", d)
+    age_gauge(mut bytes, "write", .Some(1321))
+    let text = bytes.to_str()?
+    assert text.contains("typebt_storage_read_duration_seconds_bucket{le=\"0.0001\"} 2\n")
+    assert text.contains("typebt_storage_read_duration_seconds_bucket{le=\"0.0010\"} 3\n")
+    assert text.contains("typebt_storage_read_duration_seconds_bucket{le=\"10.0000\"} 4\n")
+    assert text.contains("typebt_storage_read_duration_seconds_bucket{le=\"+Inf\"} 5\n")
+    assert text.contains("typebt_storage_read_duration_seconds_count 5\n")
+    assert text.contains("typebt_storage_read_duration_seconds_sum 20.000200002\n")
+    assert text.ends_with("typebt_storage_oldest_write_seconds 1.321\n")
+}

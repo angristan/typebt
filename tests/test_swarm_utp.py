@@ -20,6 +20,7 @@ class Peer(Wire):
         super().__init__(sock, 8)
         sock.connect((HOST, port))
         self.pending = bytearray()
+        self.window = 65536
         self.seq, self.ack = 1, 0
         self.emit(SYN)
         kind, cid, first, ack, _ = packet(sock.recv(65535))
@@ -30,7 +31,7 @@ class Peer(Wire):
         self.arm()
         stamp = (time.monotonic_ns() // 1000) & 0xffffffff
         self.sock.send(pack("!BBHIIIHH", kind * 16 + 1, 0, 60 if kind == SYN else 61,
-                            stamp, 0, 65536, self.seq, self.ack) + body)
+                            stamp, 0, self.window, self.seq, self.ack) + body)
         if kind != STATE:
             self.seq += 1
 
@@ -57,6 +58,45 @@ class SwarmUTP(control.DaemonHarness):
     expect = test_swarm.Swarm.expect
     feed = test_swarm.Swarm.feed
     block = test_swarm.Swarm.block
+
+    def test_upload_queue_recovers_after_a_zero_receive_window(self):
+        with self.server("--utp", "--metrics"), endpoint() as sock:
+            self.add()
+            self.transfer("seeding")
+            reader = Peer(sock, self.peer)
+            reader.handshake(self.f.info_hash, LEECH_ID, True)
+            self.expect(reader, b"\x05\xf0")
+            reader.message(b"\x02")
+            self.expect(reader, b"\x01")
+            # The fourth 16 KiB block will straddle the transport buffer:
+            # each wire prefix consumes another 13 bytes there.
+            blocks = list(self.f.requests())[:6]
+            reader.window = 0
+            reader.send(b"".join(pack("!IBIII", 13, 6, *key) for key in blocks))
+            control.until(lambda: self.transfer().get("io", {}).get("buffered_bytes", 0) > 0)
+            row = self.transfer()
+            io = row["io"]
+            suffix = 4 * 13
+            waiting = 2 * BLOCK + suffix
+            self.assertEqual((row["pending"], io["buffered_bytes"], io["pending_bytes"]), (3, suffix, waiting))
+            self.assertEqual(row["peer_list"][0]["pending_bytes"], waiting)
+            self.assertEqual(row["uploaded"] + waiting, 6 * BLOCK)
+            stats = self.request("/metrics")
+            self.assertIn(b"typebt_utp_buffered_bytes 65536\n", stats)
+            self.assertIn(f"typebt_upload_pending_bytes {waiting}\n".encode(), stats)
+            self.assertIn(f"typebt_upload_buffered_bytes {suffix}\n".encode(), stats)
+            control.until(lambda: "local transport" in self.transfer()["reason"])
+            status = self.cli("status", "--viewer")
+            self.assertIn(f"Upload queue: {waiting} B".encode(), status)
+            self.assertIn(f"{suffix} B buffered".encode(), status)
+            reader.window = 65536
+            reader.emit(STATE)
+            for index, begin, length in blocks:
+                body = self.f.pieces[index][begin:begin + length]
+                self.assertEqual(reader.receive(), pack("!BII", 7, index, begin) + body)
+            row = self.transfer()
+            self.assertEqual((row["pending"], row["io"]["buffered_bytes"], row["io"]["pending_bytes"]), (0, 0, 0))
+            self.assertEqual(row["uploaded"], 6 * BLOCK)
 
     def test_upload_while_next_piece_is_in_flight(self):
         with self.server("--utp", "--metrics"), endpoint() as a, endpoint() as b:

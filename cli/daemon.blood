@@ -68,6 +68,25 @@ priv fn command(args: [str]) -> Command needs { std.sys.Fs, std.sys.Stdio } fail
     cmd
 }
 
+priv fn queue_status(io: session.IoActivity) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let items: Vec<str> = []
+    if io.pending_bytes > 0 { items.push("Upload queue: ${io.pending_bytes} B") }
+    if io.buffered_bytes > 0 { items.push("${io.buffered_bytes} B buffered") }
+    if io.pending_proofs > 0 { items.push("Proofs: ${io.pending_proofs}") }
+    if io.reads > 0 {
+        items.push("Reads: ${io.reads} (${io.unread_bytes} B left)")
+        if io.oldest_read_ms is .Some(ms) { items.push("Oldest read: $ms ms") }
+    }
+    if io.writes > 0 {
+        items.push("Writes: ${io.writes} (${io.uncommitted_bytes} B uncommitted)")
+        if io.oldest_write_ms is .Some(ms) { items.push("Oldest write: $ms ms") }
+    }
+    if !items.is_empty() {
+        let line = std.text.join(items, " · ")
+        std.sys.Stdio.write_out("  $line\n")?
+    }
+}
+
 priv fn status(body: [u8]) needs { std.sys.Stdio } fails { std.json.Bad, std.sys.IoError } {
     let root = std.json.Cursor.new(body)
     let observed = root.field("observed_ms")?.as_u64()?
@@ -85,6 +104,7 @@ priv fn status(body: [u8]) needs { std.sys.Stdio } fails { std.json.Bad, std.sys
         let down = row.field("down_rate")?.as_u64()?
         let reason = row.field("reason")?.as_str()?
         std.sys.Stdio.write_out("$id  $state  ${std.json.encode(name)}\n  $verified/$size bytes · $peers peers · ↓ $down B/s · ↑ $up B/s\n  $reason\n")?
+        if row.opt_field("io")? is .Some(io) { queue_status(io.decode<session.IoActivity>()?)? }
         count += 1
     }
     if count == 0 { std.sys.Stdio.write_out("No transfers.\n")? }

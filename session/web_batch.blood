@@ -197,7 +197,7 @@ priv fn web_copy(mut b: WebBatch, payload: [u8]) fails { std.sys.IoError } {
     }
 }
 
-priv fn web_commit(mut pool: Pool, mut j: Job, move b: WebBatch) {
+priv fn web_commit(mut pool: Pool, mut j: Job, move b: WebBatch) needs { std.sys.Clock } {
     let source = Contributor.Web { mirror: j.web.mirror }
     j.web.phase = .Verifying
     let index = b.first

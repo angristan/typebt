@@ -189,6 +189,37 @@ available.
   Each file gives `path`, byte `offset`, `length` and `padding`. A padding
   entry represents virtual zeros. Stop if the transfer disappears.
 
+### Why is the upload idle?
+
+Check `reason` and the peer counts first. With no peers, demand is
+unknown. An interested peer may still be waiting for a slot. Once a slot
+opens, the peer chooses when to request blocks. A low rate by itself
+doesn't establish whether a peer is waiting on this client.
+
+The optional `io` object reports current work and recent events. It appears
+when a peer is connected, work is pending or the daemon has an upload
+observation for this transfer. Older daemons omit it. Ages are elapsed
+milliseconds on the daemon's monotonic clock at the time of the snapshot.
+Zero means less than a millisecond. A missing or null age means there is
+no observation. These times reset on restart.
+
+| `io` field | What it measures |
+| --- | --- |
+| `pending_bytes` | Requested payload still waiting for the local TCP or µTP transport. Each connected peer has its own `pending_bytes` too. |
+| `buffered_bytes` | The part of `pending_bytes` in partially sent frames. Headers and control messages are excluded. |
+| `pending_proofs` | Queued requests for v2 Merkle proofs. These can need reads even without a block request. |
+| `reads`, `unread_bytes`, `oldest_read_ms` | In-progress cache fills, logical bytes left to read, and age of the oldest fill. Several peers may share one fill. |
+| `writes`, `uncommitted_bytes`, `oldest_write_ms` | Received pieces queued for verification and storage, their full payload, and the oldest queue age. A write retains its buffer until sync completes. |
+| `request_age_ms` | Time since the daemon accepted an upload block request, even if the peer later canceled it. |
+| `upload_age_ms` | Time since the local transport last accepted upload payload. The remote peer may still be awaiting delivery. |
+| `read_age_ms` | Time since a verified cache fill completed. Cache hits and direct handoffs from a successful download commit do not reset this age. |
+
+For example, growing `oldest_read_ms` with `unread_bytes` unchanged
+indicates that an upload read has made no observable progress. If the
+reads finish but `buffered_bytes` stays positive, a payload frame is
+waiting on transport capacity. A µTP stream can also hold accepted bytes
+for retransmission. Those bytes are already included in `uploaded`.
+
 ### Seed checkpoints
 
 `--trust-stat` is a daemon startup option. It applies to all ordinary seed
@@ -266,13 +297,31 @@ per-peer observations stay in the authenticated API.
 
 | Question | Measurements |
 | --- | --- |
-| Are peers requesting data? | `typebt_peers`, `typebt_interested_peers`, `typebt_requests_total`, `typebt_upload_pending` |
-| Are reads keeping up? | `typebt_storage_reads_pending`, `typebt_seed_read_bytes_total`, `typebt_cache_hits_total`, `typebt_cache_misses_total` |
+| Are peers requesting data? | `typebt_peers`, `typebt_interested_peers`, `typebt_requests_total`, `typebt_upload_pending`, `typebt_proofs_pending` |
+| How much payload is waiting for transport capacity? | `typebt_upload_pending_bytes` includes `typebt_upload_buffered_bytes`. `typebt_utp_buffered_bytes` counts data already accepted by µTP, including framing. |
+| Are reads keeping up? | `typebt_storage_reads_pending`, `typebt_storage_unread_bytes`, `typebt_storage_oldest_read_seconds`, `typebt_seed_read_bytes_total`, `typebt_cache_hits_total`, `typebt_cache_misses_total` |
 | How much verification work did restarts save? | `typebt_reused_bytes_total`, `typebt_read_bytes_total` |
 | How much payload memory is in use? | `typebt_pool_bytes`, `typebt_pool_limit_bytes`, `typebt_download_reserved_bytes`, `typebt_download_slots` |
-| Is the download waiting for storage? | `typebt_download_pending`, `typebt_storage_writes_pending`, `typebt_corrupt_pieces_total` |
+| Is the download waiting for storage? | `typebt_download_pending`, `typebt_storage_writes_pending`, `typebt_storage_uncommitted_bytes`, `typebt_storage_oldest_write_seconds`, `typebt_corrupt_pieces_total` |
 | Are DHT peers waiting for a dial? | `typebt_dht_dial_batches` counts deferred lists; `typebt_dht_lookups` counts active lookups |
 | Are discovery attempts succeeding? | `typebt_tracker_success_total`, `typebt_tracker_failures_total`, `typebt_dht_replies_total`, `typebt_dht_timeouts_total`, `typebt_pex_dials_total` |
+
+The two `oldest` gauges are zero for an empty queue. The histograms
+`typebt_storage_read_duration_seconds` and
+`typebt_storage_commit_duration_seconds` count successful operations.
+The first spans admission of an upload cache miss through verified
+insertion. The second runs from admission of a complete piece to the
+write queue through verification and sync. Both include queueing and
+time spent on other transfers. Compare these with the current queue
+ages: work that stalls indefinitely never enters a completion histogram.
+
+For example, to estimate the 95th percentile of successful cache fill
+times by daemon over five minutes, use:
+
+```promql
+histogram_quantile(0.95,
+  sum by (instance, le) (rate(typebt_storage_read_duration_seconds_bucket[5m])))
+```
 
 For a steady seeding workload, divide the increase in
 `typebt_seed_read_bytes_total` by the increase in `typebt_uploaded_bytes_total`

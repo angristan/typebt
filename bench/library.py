@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
+from decimal import Decimal
 from pathlib import Path
 from socketserver import BaseRequestHandler, TCPServer
 
@@ -198,7 +199,8 @@ def ready(state, count, many, tracker):
     for line in body.decode().splitlines():
         if line.startswith("typebt_"):
             key, value = line.split()
-            values[key] = int(value)
+            # Durations use decimal seconds. Keep byte counters exact.
+            values[key] = Decimal(value)
     for field in ("uploaded_bytes_total", "downloaded_bytes_total", "requests_total",
                   'peers{direction="inbound"}', 'peers{direction="outbound"}'):
         check(values["typebt_" + field] == 0, "unexpected peer activity")

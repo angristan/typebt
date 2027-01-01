@@ -1,0 +1,123 @@
+namespace session
+
+// Monotonic observations live only for this process. A missing event
+// differs from an event observed during the current millisecond.
+@derive(Copy)
+priv struct ActivityTimes {
+    request: Option<u64> = .None
+    upload: Option<u64> = .None
+    read: Option<u64> = .None
+}
+
+@derive(std.Json)
+pub struct IoActivity {
+    pub pending_bytes: u64 = 0
+    pub buffered_bytes: u64 = 0
+    pub pending_proofs: u64 = 0
+    pub reads: u64 = 0
+    pub unread_bytes: u64 = 0
+    pub writes: u64 = 0
+    pub uncommitted_bytes: u64 = 0
+    pub request_age_ms: Option<u64> = .None
+    pub upload_age_ms: Option<u64> = .None
+    pub read_age_ms: Option<u64> = .None
+    pub oldest_read_ms: Option<u64> = .None
+    pub oldest_write_ms: Option<u64> = .None
+}
+
+pub fn IoActivity.observed(a: IoActivity) -> bool {
+    a.request_age_ms.is_some() || a.upload_age_ms.is_some() || a.read_age_ms.is_some() ||
+        a.reads != 0 || a.writes != 0 || a.pending_proofs != 0 || a.pending_bytes != 0
+}
+
+priv fn age_ms(now: u64, event: Option<u64>) -> Option<u64> {
+    let .Some(at) = event else { return .None }
+    if at > now { return .None }
+    .Some((now - at) / 1_000_000)
+}
+
+priv fn older(now: u64, started: u64, previous: Option<u64>) -> Option<u64> {
+    let .Some(elapsed) = age_ms(now, .Some(started)) else { return previous }
+    .Some(std.num.max(previous ?? 0, elapsed))
+}
+
+// Count an asynchronous fill once even if several peers are waiting on
+// it. Writes still own the entire payload until all its spans have synced.
+priv fn storage_activity(pool: Pool, generation: Option<u64>, now: u64) -> IoActivity {
+    let io = IoActivity {}
+    for read in pool.reads {
+        if generation is .Some(g) && read.key >> 32 != g { continue }
+        io.reads += 1
+        io.unread_bytes += read.size - read.cursor.bytes_read()
+        io.oldest_read_ms = older(now, read.started, io.oldest_read_ms)
+    }
+    for write in pool.writes {
+        if generation is .Some(g) && write.key >> 32 != g { continue }
+        io.writes += 1
+        io.uncommitted_bytes += write.size
+        io.oldest_write_ms = older(now, write.started, io.oldest_write_ms)
+    }
+    io
+}
+
+// A partial send may leave part of the header or a subsequent control
+// frame in tx. Neither belongs in the upload byte count.
+priv fn buffered_payload(c: ChannelState) -> u64 {
+    let start = std.num.max(c.sent, c.payload_start)
+    if start >= c.payload_end { 0 } else { c.payload_end - start }
+}
+
+priv fn peer_queue(mut io: IoActivity, c: ChannelState) -> u64 {
+    let buffered = buffered_payload(c)
+    let pending = c.blocks.payload_bytes() + buffered
+    io.buffered_bytes += buffered
+    io.pending_bytes += pending
+    io.pending_proofs += c.proofs.len()
+    pending
+}
+
+// Store disjoint buckets. Summation on scrape keeps the hot path to
+// one bucket increment, independent of the number of transfers or peers.
+priv const BUCKET_NS: [u64; 6] = [100_000, 1_000_000, 10_000_000, 100_000_000, SECOND, 10 * SECOND]
+
+@derive(Copy)
+priv struct Durations {
+    bins: [u64; 7] = [0; 7]
+    ns: u64 = 0
+}
+
+priv fn observe_duration(mut d: Durations, started: u64, now: u64) {
+    if now < started { return }
+    let ns = now - started
+    let i: u64 = 0
+    while i < BUCKET_NS.len() && ns > BUCKET_NS[i] { i += 1 }
+    d.bins[i] += 1
+    d.ns += ns
+}
+
+priv fn histogram(mut out: std.bytes.Bytes, name: str, help: str, d: Durations) {
+    let prefix = "typebt_storage_${name}_duration_seconds"
+    out.push_str("# HELP $prefix $help\n# TYPE $prefix histogram\n")
+    let count: u64 = 0
+    for i in 0..d.bins.len() {
+        let bound = if i < BUCKET_NS.len() {
+            std.text.fmt_f64_fixed(BUCKET_NS[i].to_f64() / SECOND.to_f64(), 4)
+        } else { "+Inf" }
+        count += d.bins[i]
+        out.push_str("${prefix}_bucket{le=\"$bound\"} $count\n")
+    }
+    let seconds = std.text.fmt_f64_fixed(d.ns.to_f64() / SECOND.to_f64(), 9)
+    out.push_str("${prefix}_sum $seconds\n${prefix}_count $count\n")
+}
+
+priv fn age_gauge(mut out: std.bytes.Bytes, operation: str, elapsed_ms: Option<u64>) {
+    let name = "typebt_storage_oldest_${operation}_seconds"
+    let seconds = std.text.fmt_f64_fixed((elapsed_ms ?? 0).to_f64() / 1000.0, 3)
+    out.push_str("# HELP $name Age of oldest pending $operation or zero when empty.\n# TYPE $name gauge\n$name $seconds\n")
+}
+
+priv fn read_complete(mut pool: Pool, mut j: Job, started: u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    j.activity_times.read = .Some(now)
+    observe_duration(mut pool.read_times, started, now)
+}
