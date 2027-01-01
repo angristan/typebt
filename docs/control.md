@@ -9,7 +9,7 @@ printed after `listening` speaks BitTorrent.
 ## Access
 
 Start the daemon with a private state directory and an existing data root
-as shown in the [quick start](../README.md#control-a-library). The HTTP
+as shown in the [quick start](getting-started.md#control-a-library). The HTTP
 listener defaults to `127.0.0.1:0`, where the OS picks a port. Use
 `--http 127.0.0.1:49161` to keep the port stable between runs. Read the
 actual `host:port` from `STATE/endpoint` while the daemon is running.
@@ -372,7 +372,7 @@ Use the same `POST /v1/transfers` with a magnet URI in `metadata`:
 }
 ```
 
-The URI above names the [generated sample](../README.md#try-a-transfer).
+The URI above names the [generated sample](getting-started.md#try-a-transfer).
 For the CLI, supply the URI on standard input with `typebt add - ROOT
 --state DIR --connect IP:PORT --download`. Omit `--download` to verify an
 existing seed. The web and native import forms also accept a pasted link.

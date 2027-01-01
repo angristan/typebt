@@ -1,7 +1,15 @@
 # TypeBT Desktop
 
-Run the native Blood window against a daemon owned by your account. From
-the repository root, use one of:
+The native Blood app connects to [your local daemon](../docs/getting-started.md#control-a-library).
+You can close the window and leave your transfers running.
+
+![Native desktop app showing ten sample transfers and a seed with earlier upload requests but no peers currently connected.](../docs/images/desktop.png)
+
+*Linux headless capture with a sample library and simulated activity history.*
+
+## Connect to a session
+
+[Build the desktop app](#reproduce-the-offline-linux-check), then run one of these commands from the repository root:
 
 ```sh
 desktop/.tools/typebt-desktop --state /absolute/path/to/state

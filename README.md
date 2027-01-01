@@ -1,280 +1,78 @@
-# TypeBT
-
-TypeBT is a local BitTorrent client written in [Blood](https://github.com/anomalyco/blood/tree/c3b7430d145ebedb7248e0b92a86780d14c8c211). The command line, web interface and [native desktop app](desktop/README.md) share one transfer engine. Select a transfer to see what the peers have requested, how many bytes came from storage and why a transfer is idle.
-
-**Development build.** All network endpoints must be numeric `127.0.0.1` or `::1` addresses. Use disposable files in a private loopback lab. The client cannot join a public swarm, bind to a production VPN or securely serve a remote browser. Keep existing torrent libraries and tracker credentials out of the lab.
-
-## Build and test
-
-The main workspace pins Blood 0.0.28. Use its matching standard library, Clang and LLD, OpenSSL 3, Python 3 and Node.js. The CLI and daemon link to `libssl` and `libcrypto`. Tests use the `openssl` command to generate disposable certificates. The web bundle uses Node's built-in modules. The desktop has a separate workspace and [additional build inputs](desktop/README.md#reproduce-the-offline-linux-check).
-
-On NixOS with Dogrun, start with an existing trusted Blood distribution and a clean, dedicated worktree. The helper copies the toolchain into a disposable directory and runs offline. The optional switches add isolated Chromium and real-client tests.
-
-```sh
-export TYPEBT_OFFLINE_TOOLCHAIN=/path/to/blood-0.0.28/libexec/blood
-scripts/offline --browser --reference
-```
-
-For the core checks alone, run `scripts/offline` without switches. It runs Blood checks, lint, development and optimized native tests, builds both release binaries and the web bundle, then runs the independent fixture, network, magnet and daemon suites. Output is in `build/`.
-
-Add `--slow` to exercise real clients at 1 KiB/s. With `--reference`, that also runs four [paced qBittorrent transfers](bench/reference-limits.md). Allow about 40 extra minutes for both sets of slow cases in sequence.
-
-To run the underlying `scripts/check` directly, mount the checkout at `/workspace` in an isolated Linux environment with only interface `(1, "lo")`. Put the matching `blood`, `openssl` and compiler tools on `PATH`. Make the OpenSSL 3 libraries available at link time and at runtime. In the Nix environment, `scripts/offline` sets `BLOOD_CC=/workspace/scripts/openssl-cc` to record the matching library path in each executable. Some tests check the working directory and interface list before opening sockets.
-
-The reference tests use qBittorrent and Transmission with new profiles and generated payloads. Transmission can connect directly to a listening TypeBT seed using its own saved peer list. A separate test uses a TCP relay. See [the interoperability notes](docs/compatibility.md) for what each test establishes.
-
-## Try a transfer
-
-The example generates a 229,383-byte payload split over three files, a trackerless torrent and a matching magnet link. Run it from the checkout root in a private loopback namespace. Choose a fresh `lab` directory: the generator refuses to replace existing data.
-
-```sh
-umask 077
-mkdir lab
-python3 -I -B tests/fixtures/check-vector.py --write lab/data
-build/typebt inspect lab/data/sample.torrent --json
-build/typebt verify lab/data/sample.torrent lab/data --json
-build/typebt seed lab/data/sample.torrent lab/data --listen 127.0.0.1:49160
-```
-
-From a second terminal in the same namespace and checkout:
-
-```sh
-mkdir lab/received
-build/typebt download lab/data/sample.torrent lab/received --connect 127.0.0.1:49160
-build/typebt verify lab/data/sample.torrent lab/received --json
-```
-
-`ROOT` is the directory **containing** the named file or top-level directory. The destination directory must exist and the final name must be free.
-
-TypeBT can upload verified pieces while it downloads the rest. A piece becomes available only after its hashes match and the staged writes have synced. The standalone downloader exits after verification and publication. Run the same command after an interruption to recheck the stage and fetch missing pieces.
-
-For outgoing seeding, start a listening downloader and specify its address with `--connect` on the seed. `--announce` enables loopback HTTP, HTTPS and UDP trackers with explicit ports. Private torrents require that option and forbid manual peers.
-
-For a public download, `--web-seed` enables the torrent's [HTTP and HTTPS mirrors](docs/compatibility.md#web-seeds). Check the counts with `typebt inspect FILE`. TypeBT checks each piece before sharing it, including data received over HTTPS.
-
-[HTTPS trackers](docs/compatibility.md#https-trackers) and mirrors need a certificate trusted by OpenSSL with the loopback IP in its subject alternative names. For a test CA, set `SSL_CERT_FILE` to the CA certificate in the environment of the daemon or standalone transfer. Restart that process after changing the trust store. The default local browser endpoint still uses HTTP; the optional HTTPS control listener has a separate certificate and temporary-token policy described below.
-
-For large libraries with a common public tracker, `typebtd --reuse-https-trackers` lets queued seeds share a verified HTTPS connection. **The tracker can link those seeds to the same daemon.** The option is off by default and excludes private torrents, downloads, stops and completions. See [connection reuse](docs/compatibility.md#sharing-https-tracker-connections).
-
-`typebt magnet - --connect IP:PORT` reads a magnet URI from standard input and writes binary metainfo to standard output. Redirect it to a fresh file and check the exit code before importing it. Tracker hints never become part of this output.
-
-### Require the Linux loopback device
-
-Add `--interface lo` to `typebt seed`, `typebt download`, `typebt magnet` or `typebtd` to bind swarm traffic to the loopback device as well as a numeric loopback address. TypeBT checks the kernel's binding before it connects, listens or sends. Startup fails if the binding is unavailable. If it later fails verification, the daemon closes swarm sockets and retries on the same device and port.
-
-The daemon [remembers this requirement](docs/control.md#required-interface) for the entire state directory, including after a crash. Older builds cannot open a pinned session. The standalone CLI applies the option to one invocation.
-
-## Preview a saved library
-
-`typebt preview TORRENTS_DIR ROOT` checks which saved torrents match the
-files under a single data parent. The default checks names and sizes
-without opening payload files. Add `--verify` to read the files and
-check every piece. This command runs locally, without a daemon, tracker
-connection, import or checkpoint.
-
-Try both passes on the [generated example](#try-a-transfer) after stopping
-the seed:
-
-```sh
-mkdir lab/torrents
-cp lab/data/sample.torrent lab/torrents/
-build/typebt preview lab/torrents lab/data
-build/typebt preview lab/torrents lab/data --verify --json
-```
-
-Use separate, stable lab directories with the original torrent names.
-`matched` means only that the layout fits. `verified` also confirms the
-piece hashes. Review [the report and limits](docs/preview.md) before
-interpreting missing files, duplicate entries or hard links.
-
-## Control a library
-
-Reuse `lab/data` from [the example](#try-a-transfer). If starting here, first run `umask 077; mkdir lab && python3 -I -B tests/fixtures/check-vector.py --write lab/data` in a fresh checkout. The state directory must be private to the current account (0700). Keep it separate from the allowed data root, which already contains the metainfo and payload. Use absolute, physical paths without symlinks, including every ancestor.
-
-```sh
-umask 077
-mkdir -p "$PWD/lab/state"
-build/typebtd --state "$PWD/lab/state" --allow-root "$PWD/lab/data" \
-  --web "$PWD/build/index.html" --metrics
-```
-
-The daemon prints the control URL and the peer listener separately. For the default HTTP listener, open the **control** URL on the same host and enter the contents of `lab/state/viewer-token` for read-only access or `lab/state/token` for operator access. The browser uses tab session storage. Never put a token in a URL or command argument. The CLI and desktop use the owner-checked Unix socket by default.
-
-Both graphical clients [refresh changed rows](docs/control.md#refresh-a-library) once a second. If a refresh fails, the last good view stays visible offline, writes are disabled and the next request fetches the complete library.
-
-To revoke a browser token without interrupting transfers, run `typebt access rotate viewer --state lab/state` or replace `viewer` with `operator`. The [local command](docs/control.md#rotate-a-credential) replaces that role’s token file. Browsers using the old token must reconnect.
-
-For a single client, [issue a temporary token](docs/control.md#temporary-client-access) with `build/typebt access issue viewer --ttl 900 --state lab/state`. It expires in 15 minutes. Use `build/typebt access list --state lab/state` to find its ID, then `build/typebt access revoke ID --state lab/state` to end it early.
-
-### Optional HTTPS control
-
-The default command above keeps the legacy HTTP behavior. For an HTTPS
-listener, first generate an ephemeral loopback CA and leaf certificate as in
-[the exact setup](docs/control.md#optional-https-control), then start the
-daemon with all three TLS flags (and without `--http`):
-
-```sh
-build/typebtd --state "$PWD/lab/state" --allow-root "$PWD/lab/data" \
-  --https 127.0.0.1:0 --tls-cert "$PWD/lab/loopback.pem" \
-  --tls-key "$PWD/lab/loopback.key" --web "$PWD/build/index.html" --metrics
-```
-
-The first line is `control https://127.0.0.1:PORT` with the assigned port;
-`STATE/endpoint` contains that complete URL. Issue a temporary viewer or
-operator token through the owner-checked Unix CLI before making an API
-request. Permanent `token` and `viewer-token` credentials are refused on
-TLS. Account management remains owner-only on the Unix socket.
-
-HTTPS requires TLS 1.2 or newer, a valid leaf date, an exact loopback IP SAN,
-and a matching chain and unencrypted key. Paths must be canonical and absolute
-with no symlink in any ancestor or the final file. The key must be owned by
-the current account, single-linked and mode 0400 or 0600. It cannot be under
-the allowed data root except inside the protected state directory, and
-state-owned names are reserved against accidental replacement. Keep the
-trusted `--web` bundle separate from the key and outside both directories.
-
-The first validated HTTPS startup saves manifest version 11, or 12 with
-`--interface lo`, including `https: true` and the current speed limits.
-Once saved, starting without HTTPS fails rather than downgrading the session.
-See [HTTPS control](docs/control.md#optional-https-control) for the client
-example, Host/Origin rules, cleanup and caveats, and
-[manifest compatibility](docs/control.md#required-interface) for versions
-1–12. This remains a loopback lab feature: the bundled graphical clients have
-not been migrated to HTTPS in this change, and no remote or public-internet
-deployment is claimed.
-
-```sh
-build/typebt status --state "$PWD/lab/state" --viewer
-build/typebt add "$PWD/lab/data/sample.torrent" "$PWD/lab/data" --state "$PWD/lab/state"
-build/typebt metrics --state "$PWD/lab/state" --viewer
-```
-
-`add` defaults to checking an existing seed. Add `--download` for a new destination. The daemon shares verified pieces after publication. `pause`, `resume`, `recheck` and `remove` take the transfer ID shown by `status` and the same `--state DIR`. Removal keeps the original torrent, stage and payload. The daemon stores its own metadata copy and a durable session manifest.
-
-### Organize transfers
-
-Select a transfer. In the web client, choose **Edit** beside **Labels** in
-Activity. On desktop, open **Labels…** in the inspector. Separate labels
-with commas. They stay with the transfer across restarts and never change
-where TypeBT stores the files.
-
-Search for part of a name or label, use `label:Research` for an exact
-case-sensitive match, or enter `label:` to find unlabelled transfers.
-For the sample above:
-
-```sh
-state="$PWD/lab/state"
-id=1389a6d2d963c274884afe7a0544f71a68da8ed9
-build/typebt labels "$id" --state "$state" --set "Research, North Sea"
-build/typebt labels "$id" --state "$state" --viewer
-build/typebt labels "$id" --state "$state" --clear
-```
-
-The first change [upgrades the session manifest](docs/control.md#required-interface).
-Clearing all labels keeps that version. See [limits and concurrent edits](docs/control.md#transfer-labels).
-
-### Change a seed's location
-
-Pause a full seed and open **Location…** as an operator. Enter the
-**parent directory on the daemon host**. Check the full path before
-confirming. TypeBT keeps the torrent's original name.
-
-- **Relink** verifies a file or folder already in the new location.
-  TypeBT updates its reference and leaves both locations untouched.
-- **Move file** verifies the original, then renames it on the same
-  filesystem. The old path disappears. The destination must be free.
-  This operation [upgrades the session](docs/control.md#required-interface).
-
-Try relinking the generated folder from the example above:
-
-```sh
-state="$PWD/lab/state"
-id=1389a6d2d963c274884afe7a0544f71a68da8ed9
-build/typebt pause "$id" --state "$state"
-mkdir lab/data/archive
-cp -R lab/data/typebt-v1-boundary lab/data/archive/
-build/typebt location "$id" --state "$state"
-build/typebt relink "$id" "$PWD/lab/data/archive" --state "$state"
-build/typebt resume "$id" --state "$state"
-```
-
-The CLI waits for the result. Both operations leave the seed paused.
-Resume verifies it again before sharing. If a move is on hold, the file
-may already be at the destination. Check both paths and follow the
-[recovery instructions](docs/control.md#recover-an-interrupted-move).
-
-### Inspect recent activity
-
-Select a transfer and open **Activity** to see the last minute of connections, interest, upload requests and throughput. Drag across the chart or use the arrow keys to inspect an interval. A peer can request data and disconnect between observations. Its requests and bytes still count, even if the chart shows zero connected peers.
-
-Use the ID from `status` to read [the same history](docs/control.md#inspect-transfer-history) from the daemon. Add `--json` for the raw samples.
-
-```sh
-build/typebt history "$id" --state "$PWD/lab/state" --viewer
-```
-
-### Limit transfer speed
-
-Open **Speed limits** in either graphical client or use `typebt limits`. The daemon saves one upload limit and one download limit for the entire library. Values are whole KiB/s. Zero removes the limit in that direction.
-
-```sh
-state="$PWD/lab/state"
-build/typebt limits --state "$state" --viewer
-build/typebt limits --state "$state" --upload-kib-s 4096 --download-kib-s 16384
-build/typebt limits --state "$state" --upload-kib-s 0
-```
-
-The last command leaves downloads at 16 MiB/s. Standalone `seed` and `download` accept `--upload-kib-s`; `download` also accepts `--download-kib-s`. Those values last for one invocation.
-
-TypeBT spaces out upload blocks and new requests. Work already in progress can finish, so a short sample can exceed the limit. At low rates, interested readers take turns. **Peers** shows who is waiting for an upload slot, a download buffer or permission from the other peer to resume a partial piece. [Pacing, concurrent edits and metrics](docs/control.md#session-speed-limits).
-
-### Add a magnet
-
-With the standalone seed running on port 49160, use a fresh daemon session that has **not** imported the sample torrent. Start the daemon as above, then run:
-
-```sh
-mkdir "$PWD/lab/data/downloads"
-build/typebt add - "$PWD/lab/data/downloads" --state "$PWD/lab/state" \
-  --download --connect 127.0.0.1:49160 < lab/data/sample.magnet
-build/typebt status --state "$PWD/lab/state" --viewer
-```
-
-In the web or desktop app, paste the link in the metadata field and enter the peer address. TypeBT fetches metadata over TCP, verifies every supplied identity and saves a public torrent before starting the transfer. Choose an explicit peer you trust to see the swarm identifier. [Import options and cancellation](docs/control.md#import-a-magnet).
-
-### Choose files and download order
-
-Select **Start paused** when adding a download, then open **Files**. Choose **Skip** for files you don't want. Keep at least one nonempty file. To include a file again, choose **Low**, **Normal** or **High**. The first **Resume** or **Recheck** locks which files to download. You can still change their order while downloading. A shared piece takes the highest priority among its included files.
-
-For the [sample](#try-a-transfer), use this instead of the magnet import above, with the same standalone seed and a fresh destination:
-
-```sh
-state="$PWD/lab/state"
-id=1389a6d2d963c274884afe7a0544f71a68da8ed9
-mkdir "$PWD/lab/data/downloads"
-build/typebt add "$PWD/lab/data/sample.torrent" "$PWD/lab/data/downloads" \
-  --state "$state" --download --paused --connect 127.0.0.1:49160
-build/typebt files "$id" --state "$state"
-build/typebt priority "$id" 0 skip --state "$state"
-build/typebt priority "$id" 2 skip --state "$state"
-build/typebt files "$id" --state "$state"
-build/typebt resume "$id" --state "$state"
-```
-
-This publishes only `typebt-v1-boundary/B` (98,291 bytes). Verifying it requires two whole pieces (131,072 bytes). The first overlaps A. TypeBT keeps the last 32,781 bytes of A in a private `.typebt-…` directory beside the published directory. **Keep both directories together.** The daemon rechecks both on restart. It reports `sharing` and offers the two verified pieces to peers, including the bytes from A.
-
-The CLI shows up to 128 files at a time; use `--offset 128` for the next page. [Selection, priority and version rules](docs/control.md#file-priorities).
-
-### Interrupted seed checks
-
-The safe default is a full check. Start `typebtd` with `--trust-stat` only if you control the writers and the filesystem reliably changes the file generation on every edit. Keep the state directory private. The daemon then saves verified seed progress under `STATE` and reuses pieces after a restart or pause. Replacing a file invalidates every piece that touches it. Open **Files** in either graphical client to see how much of the current check came from a checkpoint.
-
-Use **Recheck** to discard prior trust and hash the payload again. Staged downloads, published subsets and interrupted publications always rehash all required pieces. [Checkpoint details and counters](docs/control.md#seed-checkpoints) · [Restart benchmark](bench/scorecard.md#interrupted-checks).
-
-## Integrity and resource limits
-
-- Verification hashes every piece by default. `verify ... --checkpoint DIR --limit-pieces N` writes progress and exits 3 if work remains. For a trusted, stable filesystem only, use `--checkpoint DIR --trust-stat` to reuse pieces whose file generations still match. A checkpoint checksum detects damage; it cannot protect state from its owner.
-- Downloads require exclusive ownership of the private `.typebt-` staging area. Descriptor-relative traversal, advisory locks, identity checks and a second verification pass protect publication. Keep source and staging files stable for the entire check or download. TypeBT locks and tracks cooperating writes. An external editor can change a file after its final check and before publication; there is no filesystem snapshot. Interrupted initialization can leave scratch files for inspection. Never merge them into a destination by hand.
-- Each session has a 128 MiB piece pool, up to 64 MiB reserved for assembling and committing downloads, four active checks, 16 tracker exchanges and a 256 MiB estimated metadata budget. Socket buffers, control responses, hash state, filesystem cache and allocator overhead are separate. A 10,000-transfer limit also applies.
-- [Control API and metrics](docs/control.md) · [Performance results](bench/scorecard.md) · [Seeding benchmark](bench/README.md) · [Restored library measurements](bench/library.md).
-
-Benchmark results apply to the named workload. Isolated loopback and sparse fixtures cannot establish physical read amplification, production throughput or a client ranking.
+<h1 align="center"><img src="web/ribbon.svg" width="56" height="56" alt="" align="absmiddle">TypeBT</h1>
+
+<p align="center">
+  A BitTorrent client with its own engine written in <a href="https://github.com/anomalyco/blood">Blood</a>.<br>
+  <a href="docs/getting-started.md">Quick start</a> ·
+  <a href="desktop/README.md">Desktop</a> ·
+  <a href="#seeding-comparison">Benchmarks</a>
+</p>
+
+**Loopback only.** This build connects to `127.0.0.1` and `::1`. [Try a local transfer](docs/getting-started.md#try-a-transfer) with generated files.
+
+<picture>
+  <source media="(max-width: 560px) and (prefers-color-scheme: dark)" srcset="docs/images/web-mobile-dark.png">
+  <source media="(max-width: 560px)" srcset="docs/images/web-mobile-light.png">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/web-dark.png">
+  <img src="docs/images/web-light.png" alt="TypeBT is downloading Iceland elevation tiles at 7.5 MiB/s and uploading at 5.0 MiB/s. Five charts show peer activity over the last minute.">
+</picture>
+
+*[Web UI](docs/getting-started.md#control-a-library) with sample data. At 73.4% complete, the selected transfer is already sharing verified pieces.*
+
+## Seeding comparison
+
+The same receiver requested a 64 MiB file twice from each client, using a
+fresh TCP connection for each pass. It checked every byte after timing.
+These are median upload rates from [12 trials per client](bench/receiver.md#saturated-64-mib-image)
+on one Linux host, over loopback with a warm OS cache.
+
+| Upload (MiB/s) | First | Repeat |
+| :--- | ---: | ---: |
+| TypeBT [a75631d](https://github.com/angristan/typebt/commit/a75631d52ab98140232c6b58b3dbbb74cbc6624c) | 717.0 | 3879.8 |
+| qBittorrent 5.3.1 | 586.5 | 565.3 |
+| Transmission 4.1.4 | 136.7 | 137.0 |
+
+TypeBT kept the whole file in its 128 MiB piece pool and served the second
+pass from memory. Median logical reads on that pass were **0 B** for TypeBT
+and **64 MiB** each for qBittorrent and Transmission. The Linux counter
+(`rchar`) includes cached reads and can miss memory-mapped access. This test
+cannot tell us how much data came from disk or predict internet speeds.
+
+<details>
+<summary>At 64 MiB/s, Transmission used the least CPU and memory</summary>
+
+This [separate test](bench/scorecard.md#one-receiver-on-warm-ipv4-tcp) used an
+earlier TypeBT build and a Python receiver. Each sender transferred 64 MiB
+at the same target rate. The table shows medians of three trials. Final
+proportional set size (PSS) counts private memory plus a fraction of each
+page shared with other processes.
+
+| Client | CPU s/GiB | PSS (KiB) |
+| :--- | ---: | ---: |
+| TypeBT | 2.07 | 66,781 |
+| qBittorrent | 2.39 | 32,563 |
+| Transmission | 1.15 | 9,342 |
+
+</details>
+
+## Running a library
+
+The `typebtd` daemon keeps transfers running when you close the web UI or
+[native desktop app](desktop/README.md). The `typebt` CLI can control the
+same daemon or run a transfer on its own.
+
+- **Diagnose an idle seed.** [Inspect the last minute](docs/control.md#why-is-the-upload-idle)
+  of peer interest, requests and throughput. See whether a peer is waiting
+  for a slot, a disk read or the next block under a speed limit.
+- **Choose what to download.** [Select files and priorities](docs/getting-started.md#choose-files-and-download-order)
+  in v1, v2 and hybrid torrents. TypeBT verifies whole pieces, including those
+  shared by two files.
+- **Check a large collection.** [Preview saved torrents](docs/preview.md)
+  without importing them. Track storage reads, cache hits and tracker health
+  through [Prometheus](docs/control.md#prometheus).
+
+With [10,000 idle seeds](bench/scorecard.md#sparse-images-with-tracker-ids)
+announcing to a local HTTP tracker for 30 minutes, the daemon averaged
+**0.43% of one CPU core**. Compared with an empty session, its final
+proportional set size grew by **3.10 MiB per 1,000 seeds**.
+
+[Control API](docs/control.md) · [Protocol support and interoperability](docs/compatibility.md) · [Full benchmark results](bench/scorecard.md)

@@ -415,7 +415,7 @@ leave real VPN path changes, filtered ICMP feedback and qBittorrent
 
 ## Reproduce
 
-Use the [offline build](../README.md#build-and-test) with `--browser
+Use the [offline build](getting-started.md#run-the-test-suite) with `--browser
 --reference`. The test suites create isolated profiles and synthetic
 torrents. Run a specific case inside the same private loopback environment
 with an existing release binary, for example:
