@@ -316,7 +316,7 @@ priv fn maintain(mut e: Engine, now: u64)
     dial_contacts(mut e, now)?
 }
 
-priv fn dispatch(mut e: Engine, event: std.sys.PollEvent, now: u64)
+priv fn dispatch(mut e: Engine, event: std.sys.PollEvent, mut batch: UploadBatch, now: u64)
     needs { std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock, swarmnet.Device }
     fails { std.sys.IoError, swarmnet.BindingError } {
     if event.token.raw >= CONTROL {
@@ -345,7 +345,7 @@ priv fn dispatch(mut e: Engine, event: std.sys.PollEvent, now: u64)
     // monotone and never refer to a replacement socket.
     for i in 0..e.peers.len() {
         if e.peers[i].token != event.token.raw { continue }
-        let result = try service_peer(mut e.peers[i], event, mut e.jobs, e.by_id, mut e.pool, now)
+        let result = try service_peer(mut e.peers[i], event, mut e.jobs, e.by_id, mut e.pool, mut batch, now)
         if e.peers[i].job is .Some(job) {
             if e.jobs[job].ready_to_publish() { work_schedule(mut e.work, job) }
         }
@@ -382,7 +382,7 @@ priv fn run_turn(mut e: Engine, timeout_ns: u64)
         }
     }
     settle_endgames(mut e)
-    begin_read_turn(mut e.pool)
+    begin_read_turn(mut e.pool, e.peers.len())
     let working = !e.shutting_down && (!e.pool.writes.is_empty() || !e.pool.reads.is_empty())
     if working {
         advance_read(mut e)
@@ -405,8 +405,11 @@ priv fn run_turn(mut e: Engine, timeout_ns: u64)
     // A long wait may have crossed the next maintenance deadline. Drop
     // stale peer readiness before dispatching any of the returned events.
     if online && ready >= e.next_sample && e.policy.pinned() { check_network(mut e, ready)? }
+    ready_readers(mut e.pool.budget, e.events.view_of()[..n])
+    let batch = UploadBatch {}
+    defer close_upload_batch(move batch)
     for i in 0..n {
         let event = e.events[i]
-        dispatch(mut e, event, ready)?
+        dispatch(mut e, event, mut batch, ready)?
     }
 }

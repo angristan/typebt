@@ -40,11 +40,11 @@ priv fn proof_ready(mut c: ChannelState, j: Job) -> bool {
 
 /// Serve at most one leaf span per peer turn. The same verified, bounded
 /// cache supplies proof and payload, including on an otherwise choked peer.
-priv fn serve_proof(mut c: ChannelState, mut job: Job, mut pool: Pool, mut batch: storage.ReadBatch)
+priv fn serve_proof(mut c: ChannelState, mut job: Job, mut pool: Pool, mut batch: UploadBatch)
     needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     if c.proofs.is_empty() || !proof_ready(mut c, job) { return }
     if c.proofs[0].next() is .Some(span) && can_send_piece(job, span.piece) {
-        let next = load(mut pool, mut job, span.piece, mut c.proof_waiting, mut batch) catch {
+        let next = load(mut pool, mut job, span.piece, c.token, mut c.proof_waiting, mut batch) catch {
             err => {
                 stop_error(mut job, "Storage check failed for piece ${span.piece}")
                 fail err
@@ -64,7 +64,7 @@ priv fn serve_proof(mut c: ChannelState, mut job: Job, mut pool: Pool, mut batch
         }
     }
     let plan = c.proofs.remove(0) catch { std.NotFound {} => fail protocol_error() }
-    c.proof_waiting = .None
+    release_read(mut pool.budget, mut c.proof_waiting)
     let response = plan.finish()
     c.tx.push_u32_be(response.len().to_u32())
     c.tx.push_bytes(response)

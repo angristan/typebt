@@ -158,14 +158,25 @@ def measure(peers, child, phase, depth, deadline, hold_ms):
                 expected_piece_read_bytes=expected, rchar=reads, **counters)
 
 
+def assignments(blocks, count, disjoint, ranges):
+    if ranges:
+        split = [i * len(blocks) // count for i in range(count + 1)]
+        return [blocks[a:b] for a, b in zip(split, split[1:])]
+    if disjoint:
+        return [blocks[i::count] for i in range(count)]
+    return [blocks] * count
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--peers", nargs="+", type=int, default=[1, 16, 64])
-    parser.add_argument("--mib", type=int, choices=(1, 2, 4, 8, 16, 32), default=4)
-    parser.add_argument("--piece-kib", type=int, choices=(16, 64, 1024), default=64)
+    parser.add_argument("--mib", type=int, choices=(1, 2, 4, 8, 16, 32, 64), default=4)
+    parser.add_argument("--piece-kib", type=int, choices=(16, 64, 1024, 2048), default=64)
     parser.add_argument("--depth", type=int, default=16)
-    parser.add_argument("--disjoint", action="store_true", help="stripe blocks across peers")
+    layout = parser.add_mutually_exclusive_group()
+    layout.add_argument("--disjoint", action="store_true", help="stripe blocks across peers")
+    layout.add_argument("--ranges", action="store_true", help="assign contiguous ranges to peers")
     parser.add_argument("--hold-ms", type=int, default=0, help="delay draining last peer")
     parser.add_argument("--tiny", action="store_true", help="one byte per block")
     args = parser.parse_args()
@@ -174,6 +185,8 @@ def main():
         parser.error("require depth 1..32 and up to three peer counts in 1..64")
     if not 0 <= args.hold_ms <= 2000:
         parser.error("require hold 0..2000 ms")
+    if args.mib == 64 and not (args.disjoint or args.ranges):
+        parser.error("64 MiB requires --disjoint or --ranges")
     check(Path.cwd() == Path("/workspace") and socket.if_nameindex() == [(1, "lo")],
           "requires offline Dogrun with private loopback")
     binary = args.binary.resolve(strict=True)
@@ -185,13 +198,16 @@ def main():
                           python=sys.version.split()[0], seed=seed.SEED.decode(),
                           fixture_bytes=len(data), piece_bytes=image.size, stride=BLOCK,
                           request_bytes=length, depth=args.depth, disjoint=args.disjoint,
-                          peer_counts=args.peers, hold_ms=args.hold_ms)), flush=True)
+                          ranges=args.ranges, peer_counts=args.peers, hold_ms=args.hold_ms)), flush=True)
     for count in args.peers:
+        groups = assignments(blocks, count, args.disjoint, args.ranges)
+        if args.disjoint or args.ranges:
+            check(sorted(i for group in groups for i in group) == list(blocks), "block coverage")
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             child, port = stack.enter_context(seed.seeder("typebt", binary, image, Path(tmp)))
             deadline = time.monotonic() + LIMIT
-            peers = [Peer(stack, port, image, i, blocks[i::count] if args.disjoint else blocks,
-                          length, deadline) for i in range(count)]
+            peers = [Peer(stack, port, image, i, group, length, deadline)
+                     for i, group in enumerate(groups)]
             for phase in ("fill", "replay"):
                 row = measure(peers, child, phase, args.depth, deadline, args.hold_ms)
                 print(json.dumps(row), flush=True)

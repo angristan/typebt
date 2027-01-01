@@ -104,3 +104,106 @@ test "upload turns cap same-piece bursts after a blocked asynchronous miss and p
         assert done.pending == 0 && done.io.pending_bytes == 0 && done.io.buffered_bytes == 0
     }
 }
+
+// Connect all eight readers before sending anything. Each reader asks for
+// sixteen different pieces, so the batch holds twice the global operation
+// budget. Check peer progress after a single poll without relying on times.
+test "upload reads split the first cold batch between eight ready sockets" {
+    provide { std.sys.Host, std.os.Libc, storage.PublishPosix, swarmnet.Device.Live } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "typebt-reads")?
+        defer tmp.close_quiet()
+        let raw = std.bytes.Bytes.new()
+        raw.push_str("d4:infod6:lengthi2097152e4:name1:x12:piece lengthi16384e6:pieces2560:")
+        let image = Vec.filled<u8>(2 * 1024 * 1024, 0)
+        for i in 0..128 {
+            image[i * 16384] = i.to_u8()
+            raw.push_bytes(std.crypto.sha1(image.view_of()[i * 16384..(i + 1) * 16384]))
+        }
+        raw.push_str("ee")
+        std.sys.Fs.write(tmp.join("x")?, image)?
+        let e = session.Engine.open(std.sys.SocketAddr.localhost(0))?
+        defer { let _ = try e.close() }
+        let job = session.Job.new(torrent.inspect(raw)?, tmp.path(), .Seed, .None)?
+        for _ in 0..256 { if job.state == .Checking { job.step_verify()? } }
+        assert job.state == .Seeding
+        e.add(move job)?
+        let peers = Vec.new_linear<std.os.Fd>()
+        defer { for fd in move peers { std.sys.Net.close_quiet(move fd) } }
+        for _ in 0..8 { peers.push_linear(std.sys.Net.connect(e.bind, .None)?) }
+        e.tick(1_000_000)?
+        for i in 0..8 {
+            let input = std.bytes.Bytes.new()
+            input.push_str("\x13BitTorrent protocol")
+            input.push_u64_be(0)
+            input.push_bytes(e.jobs[0].meta.info_hash)
+            input.push_str("-PY0001-12345678901${i}")
+            input.push_str("\x00\x00\x00\x01\x02")
+            for n in 0..16 { one_byte(mut input, 6, (16 * i + n).to_u32(), 0) }
+            std.sys.Net.send(peers[i], input)?
+        }
+        e.tick(1_000_000)?
+        let observed = e.observations(std.sys.Clock.now(), true)
+        let first = observed.take(e.jobs[0])
+        assert first.peers.len() == 8 && e.jobs[0].requests == 128
+        assert e.jobs[0].cache_misses == 64 && e.jobs[0].rates.uploaded == 64
+        for p in first.peers { assert p.pending == 8 && p.uploaded == 8 }
+        e.tick(1_000_000)?
+        assert e.jobs[0].cache_misses == 128 && e.jobs[0].rates.uploaded == 128
+        assert e.jobs[0].seed_read_bytes == image.len()
+    }
+}
+
+// The same leaf name under different roots must open against its own
+// transfer every time the ready list switches jobs.
+test "upload reads change their directory when two seeds share a poll" {
+    provide { std.sys.Host, std.os.Libc, storage.PublishPosix, swarmnet.Device.Live } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "typebt-roots")?
+        defer tmp.close_quiet()
+        let e = session.Engine.open(std.sys.SocketAddr.localhost(0))?
+        defer { let _ = try e.close() }
+        let peers = Vec.new_linear<std.os.Fd>()
+        defer { for fd in move peers { std.sys.Net.close_quiet(move fd) } }
+        for i in 0..2 {
+            let root = tmp.join("root-$i")?
+            std.sys.Fs.make_dir_all(root)?
+            let data = if i == 0 { "ab" } else { "xy" }
+            std.sys.write_text("$root/x", data)?
+            let raw = std.bytes.Bytes.new()
+            raw.push_str("d4:infod6:lengthi2e4:name1:x12:piece lengthi1e6:pieces40:")
+            raw.push_bytes(std.crypto.sha1(data[..1]))
+            raw.push_bytes(std.crypto.sha1(data[1..]))
+            raw.push_str("ee")
+            let job = session.Job.new(torrent.inspect(raw)?, root, .Seed, .None)?
+            for _ in 0..16 { if job.state == .Checking { job.step_verify()? } }
+            assert job.state == .Seeding
+            e.add(move job)?
+            peers.push_linear(std.sys.Net.connect(e.bind, .None)?)
+        }
+        e.tick(1_000_000)?
+        for i in 0..2 {
+            let input = std.bytes.Bytes.new()
+            input.push_str("\x13BitTorrent protocol")
+            input.push_u64_be(0)
+            input.push_bytes(e.jobs[i].meta.info_hash)
+            input.push_str("-PY0001-12345678901${i}")
+            input.push_str("\x00\x00\x00\x01\x02")
+            for n in 0..2 { one_byte(mut input, 6, n.to_u32(), 0) }
+            std.sys.Net.send(peers[i], input)?
+        }
+        e.tick(1_000_000)?
+        for i in 0..2 {
+            assert e.jobs[i].state == .Seeding && e.jobs[i].cache_misses == 2
+            assert e.jobs[i].seed_read_bytes == 2 && e.jobs[i].rates.uploaded == 2
+            let expected = std.bytes.Bytes.new()
+            expected.push_bytes(b"\x00\x00\x00\x02\x05\xc0\x00\x00\x00\x01\x01")
+            let data = if i == 0 { "ab" } else { "xy" }
+            for n in 0..2 {
+                one_byte(mut expected, 7, n.to_u32(), 0)
+                expected.push_byte(data.byte(n))
+            }
+            let got = std.bytes.Bytes.new()
+            while got.len() < 68 + expected.len() { assert std.sys.Net.recv_upto(peers[i], mut got, 4096)? > 0 }
+            assert got.len() == 68 + expected.len() && std.bytes.eq(got.view_range(68, got.len()), expected)
+        }
+    }
+}

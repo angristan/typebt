@@ -54,14 +54,14 @@ priv struct ChannelState {
     last_upload: Option<u64> = .None
     last_download: Option<u64> = .None
     token: u64 = 0
-    waiting: Option<u64> = .None
+    waiting: ReadWait = .Idle
     fetch: Fetch = Fetch {}
     v2: bool = false
     fast: bool = false
     grants: Vec<u32> = []
     ext: Extensions = Extensions {}
     proofs: Vec<torrent.HashPlan> = []
-    proof_waiting: Option<u64> = .None
+    proof_waiting: ReadWait = .Idle
     proof_copy: u64 = 0
     complete_source: bool = false
     interested: bool = false
@@ -204,6 +204,7 @@ priv fn ordinary_message(mut channel: ChannelState, mut job: Job, body: [u8], mu
         }
         .NotInterested => {
             channel.interested = false
+            release_read(mut pool.budget, mut channel.waiting)
             while channel.blocks.len() > 0 {
                 let .Some(block) = channel.blocks.pop() else { break }
                 if accepts_reject(channel) { channel.tx.push_bytes(wire.encode(.Reject(block))) }
@@ -233,6 +234,7 @@ priv fn ordinary_message(mut channel: ChannelState, mut job: Job, body: [u8], mu
             if accepts_reject(channel) { channel.tx.push_bytes(wire.encode(.Reject(block))) }
         }
         .Cancel { block } => {
+            if channel.blocks.front() == .Some(block) { release_read(mut pool.budget, mut channel.waiting) }
             if channel.blocks.cancel(block) {
                 job.canceled += 1
                 if accepts_reject(channel) { channel.tx.push_bytes(wire.encode(.Reject(block))) }
@@ -321,18 +323,14 @@ priv fn flush_frames(mut p: Peer, mut job: Job, now: u64) -> bool
     p.data.fetch.tx.is_empty()
 }
 
-priv fn send_ready(mut p: Peer, mut job: Job, mut pool: Pool, now: u64)
+priv fn send_ready(mut p: Peer, mut job: Job, mut pool: Pool, mut batch: UploadBatch, now: u64)
     needs { std.sys.Net, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { std.sys.IoError } {
     if !flush_frames(mut p, mut job, now)? { return }
     if !p.data.ext.queue.is_empty() {
         share_block(mut p.data, mut job)?
         if flush(mut p.stream, mut p.data, mut job, now)? > 0 { p.last_tx = now }
     }
-    // This turn serves a single job. Release its root before returning to
-    // the poller, including on partial sends and storage errors.
-    let batch = storage.ReadBatch.new()
-    defer batch.close()
-    if p.data.tx.is_empty() && !p.data.proofs.is_empty() && !pool.blocks_first {
+    if p.data.tx.is_empty() && !p.data.proofs.is_empty() && proof_turn(mut pool, mut p.data.proof_waiting) {
         serve_proof(mut p.data, mut job, mut pool, mut batch)?
         if flush(mut p.stream, mut p.data, mut job, now)? > 0 { p.last_tx = now }
     }
@@ -340,7 +338,7 @@ priv fn send_ready(mut p: Peer, mut job: Job, mut pool: Pool, now: u64)
     while remaining > 0 && p.data.tx.is_empty() {
         let .Some(block) = p.data.blocks.front() else { return }
         if !can_send_piece(job, block.index.to_u64()) { fail protocol_error() }
-        let selected = load(mut pool, mut job, block.index.to_u64(), mut p.data.waiting, mut batch) catch {
+        let selected = load(mut pool, mut job, block.index.to_u64(), p.token, mut p.data.waiting, mut batch) catch {
             err => {
                 stop_error(mut job, "Storage check failed for piece ${block.index}")
                 fail err
@@ -378,7 +376,8 @@ priv fn receive(mut peer: Peer, now: u64) needs { std.sys.Net } fails { std.sys.
     peer.last_rx = now
 }
 
-priv fn service_peer(mut peer: Peer, event: std.sys.PollEvent, mut jobs: Vec<Job>, by_id: std.SecureMap<str, u64>, mut pool: Pool, now: u64)
+priv fn service_peer(mut peer: Peer, event: std.sys.PollEvent, mut jobs: Vec<Job>,
+    by_id: std.SecureMap<str, u64>, mut pool: Pool, mut batch: UploadBatch, now: u64)
     needs { std.sys.Net, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { std.sys.IoError } {
     if peer.phase == .Connecting {
         let .Tcp { fd } = peer.stream else { fail protocol_error() }
@@ -389,7 +388,7 @@ priv fn service_peer(mut peer: Peer, event: std.sys.PollEvent, mut jobs: Vec<Job
     frames(mut peer, mut jobs, by_id, mut pool, now)?
     if peer.job is .Some(i) {
         if !jobs[i].active() { fail protocol_error() }
-        if wants_write(peer) { send_ready(mut peer, mut jobs[i], mut pool, now)? }
+        if wants_write(peer) { send_ready(mut peer, mut jobs[i], mut pool, mut batch, now)? }
     }
     if event.error || (event.hangup && !event.readable) { fail std.sys.io(.BrokenPipe, "peer") }
 }

@@ -1,5 +1,6 @@
 """Loopback µTP uploads during download: test_swarm_utp.py DAEMON CLI INDEX."""
 
+import hashlib
 import sys
 import time
 import unittest
@@ -9,8 +10,9 @@ from struct import pack
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_daemon as control
 import test_swarm
-from lab import BLOCK, HOST, LEECH_ID, SEED_ID, Wire, check
+from lab import BLOCK, HOST, LEECH_ID, SEED_ID, Wire, bencode, check
 from test_utp import DATA, STATE, SYN, endpoint, offline, packet
+from v2_proof import response, tree
 
 
 class Peer(Wire):
@@ -68,6 +70,41 @@ class SwarmUTP(control.DaemonHarness):
     expect = test_swarm.Swarm.expect
     feed = test_swarm.Swarm.feed
     block = test_swarm.Swarm.block
+
+    def test_waiting_tcp_proof_gets_a_turn_between_utp_proofs(self):
+        # A download occupies 64 MiB. The two verified pages cannot coexist
+        # in the remaining space. Keep the µTP peer (serviced before TCP)
+        # busy with four proofs that each take hundreds of engine turns.
+        width = 64 << 20
+        data = bytes(width) + b"x" * (2 * BLOCK)
+        rows = tree(data)
+        root = rows[-1][0]
+        info = {b"file tree": {b"image": {b"": {b"length": len(data), b"pieces root": root}}},
+                b"meta version": 2, b"name": b"image", b"piece length": width}
+        self.meta.write_bytes(bencode({b"info": info, b"piece layers": {root: b"".join(rows[-2])}}))
+        (self.data / "image").write_bytes(data)
+        digest = hashlib.sha256(bencode(info)).digest()
+        self.identity, self.hash, self.serial = digest[:20], digest.hex(), 0
+        large = response(rows, 0, 0, 2, 12)
+        small = response(rows, 0, width // BLOCK, 2, 12)
+        with self.server("--metrics", "--utp"), endpoint() as sock:
+            self.add()
+            self.transfer("seeding")
+            with test_swarm.Swarm.full_reservation(self), test_swarm.Swarm.remote(self, present=0xc0) as tcp:
+                self.expect(tcp, b"\x01")
+                udp = Peer(sock, self.peer)
+                udp.handshake(self.identity, LEECH_ID, True)
+                self.expect(udp, b"\x05\xc0")
+                udp.send(4 * (pack("!IB", 49, 21) + large[1:49]))
+                while udp.receive_packet() != udp.seq - 1:
+                    pass
+                tcp.message(b"\x15" + small[1:49])
+                self.expect(tcp, small)
+                for _ in range(4):
+                    self.expect(udp, large)
+                # The small proof displaced the large page exactly once.
+                row = self.transfer()
+                self.assertEqual((row["cache_misses"], row["seed_read_bytes"]), (3, len(data) + width))
 
     def test_upload_queue_recovers_after_a_zero_receive_window(self):
         with self.server("--utp", "--metrics") as proc, endpoint() as sock:

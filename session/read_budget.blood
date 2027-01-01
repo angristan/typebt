@@ -1,0 +1,244 @@
+namespace session
+
+@derive(Copy, Eq)
+priv struct ReadRequest {
+    key: u64
+    size: u64
+    direct: bool
+}
+
+// A peer may need both a proof and a payload. Their waits have independent
+// lifetimes, but both charge the same peer's share of the poll batch.
+@derive(Copy, Eq)
+priv enum ReadWait {
+    Idle
+    Filling(u64)
+    Rotating { request: ReadRequest, since: u64, turn: u64 }
+    Deferred { request: ReadRequest, ticket: u64, turn: u64 }
+}
+
+// Pack direct misses from a single poll into tickets that each fit in one
+// turn. An incremental read gets a ticket of its own: it can occupy a fill
+// slot and retain the whole read pool while it advances across many turns.
+@derive(Copy)
+priv struct ReadClaim {
+    ticket: u64 = 0
+    size: u64 = 0
+    operations: u64 = 0
+    direct: bool = false
+}
+
+@derive(Copy)
+priv struct Reader {
+    token: u64
+    size: u64
+    demand: u64
+    yield_slot: bool = false
+}
+
+priv struct ReadBudget {
+    operations: u64 = 0
+    loaded: u64 = 0
+    readers: Vec<Reader> = []
+    previous: Vec<Reader> = []
+    next_reader: Option<u64> = .None
+    yield_slot: bool = false
+    peer_ops: u64 = 0
+    peer_bytes: u64 = 0
+    active: u64 = 1
+    position: u64 = 0
+    last_ready: u64 = 0
+    turn: u64 = 0
+    issued: ReadClaim = ReadClaim {}
+    first: ReadClaim = ReadClaim {}
+    next: ReadClaim = ReadClaim {}
+}
+
+// Reserve at most a share of the bytes each small reader asked for last
+// turn. A single miss doesn't imply a full queue. Then fit whole large
+// pieces, starting with the first reader we skipped last turn. Enforce
+// the actual byte and operation limits at admission.
+priv fn plan_large_reads(mut b: ReadBudget) {
+    let n = b.previous.len()
+    let cursor = std.mem.replace(mut b.next_reader, .None)
+    if n <= READ_BUDGET / DIRECT_READ { return }
+    let share = READ_BUDGET / n
+    let left = READ_BUDGET
+    let start: u64 = 0
+    for i in 0..n {
+        let reader = b.previous[i]
+        if cursor == .Some(reader.token) { start = i }
+        if reader.size <= share { left -= std.num.min(share, reader.demand) }
+    }
+    for offset in 0..n {
+        let i = (start + offset) % n
+        let cost = b.previous[i].size
+        if cost <= share { continue }
+        if cost <= left {
+            left -= cost
+        } else {
+            b.previous[i].yield_slot = true
+            if b.next_reader.is_none() { b.next_reader = .Some(b.previous[i].token) }
+        }
+    }
+}
+
+// Start conservatively after an idle period, then divide the budget among
+// peers actually asking for new pages. Hits never spend a read allowance.
+priv fn begin_budget(mut b: ReadBudget, peers: u64) {
+    std.mem.swap(mut b.previous, mut b.readers)
+    b.readers.clear()
+    b.previous.sort_unstable_by { a, c => a.token.cmp(c.token) }
+    b.active = std.num.clamp(if b.previous.is_empty() { peers } else { b.previous.len() }, 1, PEER_LIMIT)
+    plan_large_reads(mut b)
+    b.operations = 0
+    b.loaded = 0
+    b.turn += 1
+    b.issued.direct = false
+    // A canceled, disconnected or blocked reader loses its reservation
+    // automatically. Only a fresh failed attempt can renew it.
+    b.first = b.next
+    b.next = ReadClaim {}
+}
+
+// Account for bursts before dispatching the first TCP socket. Continuing
+// readiness may come from cache hits or incoming downloads: only actual
+// misses count toward the next turn. Ignore control and discovery.
+priv fn ready_readers(mut b: ReadBudget, events: [std.sys.PollEvent]) {
+    let ready: u64 = 0
+    for event in events {
+        if event.token.raw > 0 && event.token.raw < WEB_BASE { ready += 1 }
+    }
+    if ready > b.last_ready && ready + b.readers.len() > b.active {
+        let growth = ready - b.last_ready
+        let possible = std.num.min(PEER_LIMIT, ready + b.readers.len())
+        b.active = std.num.min(possible, b.active + growth)
+    }
+    b.last_ready = ready
+}
+
+priv fn issue_read(mut b: ReadBudget, r: ReadRequest) -> u64 {
+    if !r.direct || !b.issued.direct || b.issued.operations == READ_BATCH || b.issued.size + r.size > READ_BUDGET {
+        b.issued = ReadClaim { ticket: b.issued.ticket + 1, direct: r.direct }
+    }
+    b.issued.operations += 1
+    b.issued.size += r.size
+    b.issued.ticket
+}
+
+priv fn defer_read(mut b: ReadBudget, mut w: ReadWait, r: ReadRequest) {
+    let id: u64 = 0
+    if w is .Deferred { request, ticket, turn } && request == r {
+        if turn == b.turn { return }
+        if turn + 1 == b.turn { id = ticket }
+    }
+    if id == 0 { id = issue_read(mut b, r) }
+    w = .Deferred { request: r, ticket: id, turn: b.turn }
+    if b.next.ticket == 0 || b.next.ticket > id {
+        b.next = ReadClaim { ticket: id, direct: r.direct }
+    }
+    if b.next.ticket == id {
+        b.next.operations += 1
+        b.next.size += r.size
+    }
+}
+
+priv fn reserved_read(b: ReadBudget, w: ReadWait, r: ReadRequest) -> bool {
+    let .Deferred { request, ticket, turn } = w else { return false }
+    ticket == b.first.ticket && turn + 1 == b.turn && request == r
+}
+
+// A hit, coalesced request or cancellation can free a reserved slot before
+// the next poll. Release the original cost even if the request changed.
+priv fn release_read(mut b: ReadBudget, mut w: ReadWait) {
+    if w is .Deferred { request, ticket, turn } && ticket == b.first.ticket && turn + 1 == b.turn {
+        b.first.size -= request.size
+        b.first.operations -= 1
+    }
+    w = .Idle
+}
+
+// Rank the previous turn's readers by their stable local socket tokens:
+// neither a fixed TCP poll order nor a rotating µTP cursor wins the spare
+// read every time. New arrivals use their position in this batch.
+priv fn count_reader(mut b: ReadBudget, token: u64, r: ReadRequest) {
+    let n = b.readers.len()
+    let size = if r.direct { r.size } else { 0 }
+    if n > 0 && b.readers[n - 1].token == token {
+        // Include the first request that had to wait for another turn.
+        b.readers[n - 1].demand = std.num.max(b.readers[n - 1].demand, b.peer_bytes + size)
+        return
+    }
+    let pos = std.slice.partition_point(b.previous) { p => p.token < token }
+    let known = pos < b.previous.len() && b.previous[pos].token == token
+    b.position = if known { pos } else { n }
+    b.yield_slot = known && b.previous[pos].yield_slot && b.previous[pos].size == r.size
+    b.readers.push(Reader { token, size, demand: size })
+    b.peer_ops = 0
+    b.peer_bytes = 0
+}
+
+// Divide the remainder into whole reads, rotating the extra slots.
+priv fn within_share(b: ReadBudget, r: ReadRequest) -> bool {
+    let rank = (b.position + b.turn - 1) % b.active
+    if b.peer_ops * b.active + rank >= READ_BATCH { return false }
+    if !r.direct || b.peer_bytes == 0 { return true }
+    b.peer_bytes * b.active + (rank + 1) * r.size <= READ_BUDGET
+}
+
+// New arrivals can use any spare capacity. If the planned rotation
+// doesn't serve a reader within one sweep, give it a protected ticket.
+priv fn rotate_read(mut b: ReadBudget, mut w: ReadWait, token: u64, r: ReadRequest) -> bool {
+    if !r.direct || r.size * b.active <= READ_BUDGET || w is .Deferred { .. } { return false }
+    if b.peer_bytes == 0 {
+        if !b.yield_slot && b.loaded + r.size <= READ_BUDGET { return false }
+        if b.next_reader.is_none() { b.next_reader = .Some(token) }
+    }
+    let first = b.turn
+    if w is .Rotating { request, since, turn } && request == r && turn + 1 == b.turn { first = since }
+    if (b.turn - first) * (READ_BUDGET / r.size) >= b.active {
+        defer_read(mut b, mut w, r)
+    } else {
+        w = .Rotating { request: r, since: first, turn: b.turn }
+    }
+    true
+}
+
+// Protect the oldest group from a fixed poll order, including when µTP
+// runs before TCP. Reserve only the resources those reads will use.
+priv fn allow_read(mut b: ReadBudget, mut w: ReadWait, token: u64, r: ReadRequest,
+    reading: u64, fills: u64) -> bool {
+    count_reader(mut b, token, r)
+    if rotate_read(mut b, mut w, token, r) { return false }
+    let ops = b.operations
+    let bytes = b.loaded
+    let active = fills
+    let used = reading
+    let priority = reserved_read(b, w, r)
+    if !priority && b.first.operations > 0 {
+        ops += b.first.operations
+        if b.first.direct { bytes += b.first.size } else { active += 1 }
+        // Only a new incremental read can retain this memory across
+        // peer turns. A direct read releases it into the evictable LRU.
+        if !r.direct {
+            used += if b.first.direct { std.num.min(b.first.size, DIRECT_READ) } else { b.first.size }
+        }
+    }
+    if (!priority && !within_share(b, r)) ||
+        ops >= READ_BATCH || (r.direct && bytes + r.size > READ_BUDGET) ||
+        (!r.direct && active >= FILL_LIMIT) || used + r.size > POOL_LIMIT - DOWNLOAD_LIMIT {
+        defer_read(mut b, mut w, r)
+        return false
+    }
+    true
+}
+
+priv fn charge_read(mut b: ReadBudget, mut wait: ReadWait, r: ReadRequest) {
+    release_read(mut b, mut wait)
+    b.operations += 1
+    b.peer_ops += 1
+    if r.direct {
+        b.loaded += r.size
+        b.peer_bytes += r.size
+    }
+}

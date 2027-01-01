@@ -17,6 +17,18 @@ priv struct Fill {
     cursor: storage.PieceRead
 }
 
+// One directory may serve several peers of the same transfer in a bounded
+// poll batch. Drop it on a generation change or before waiting for events.
+priv linear struct UploadBatch {
+    generation: u64 = 0
+    root: storage.ReadBatch = storage.ReadBatch.new()
+}
+
+priv fn close_upload_batch(move batch: UploadBatch) needs { std.os.Libc } {
+    let UploadBatch { root, .. } = move batch
+    root.close()
+}
+
 // Give one newly completed read a turn to reach the wire. An incremental
 // proof can extend that turn while the same peer consumes the same page.
 // Backpressure, disconnection or completing the proof ends the extension.
@@ -38,7 +50,7 @@ priv struct Pool {
     waiter: Option<WaitingPiece> = .None
     reading: u64 = 0
     turn: Option<ReadTurn> = .None
-    blocks_first: bool = false
+    handoff: bool = false
     reads: Vec<Fill> = []
     writes: Vec<Commit> = []
     read_times: Durations = Durations {}
@@ -46,8 +58,7 @@ priv struct Pool {
     endgames: Endgames = Endgames {}
     next_read: u64 = 0
     next_write: u64 = 0
-    loaded: u64 = 0
-    operations: u64 = 0
+    budget: ReadBudget = ReadBudget {}
 }
 
 // Keys are local generation numbers, never hashes supplied by a peer. Both
@@ -123,20 +134,32 @@ priv fn room(mut pool: Pool, size: u64) {
     }
 }
 
-priv fn begin_read_turn(mut pool: Pool) {
-    pool.loaded = 0
-    pool.operations = 0
-    pool.blocks_first = false
+priv fn begin_read_turn(mut pool: Pool, peers: u64 = 1) {
+    begin_budget(mut pool.budget, peers)
+    pool.handoff = false
     if pool.turn is .Some(t) {
         if t.progressed {
             pool.turn = .Some(ReadTurn { key: t.key, owner: t.owner })
         } else {
-            // A second queued proof cannot immediately reclaim a page
-            // that prevented a competing payload from being read.
-            pool.blocks_first = t.contested && t.owner.is_some()
+            // Let competing reads run before the next proof from a
+            // pipeline can reclaim the page they need to evict.
+            pool.handoff = t.contested && t.owner.is_some()
             pool.turn = .None
         }
     }
+}
+
+priv fn proof_turn(mut pool: Pool, mut wait: ReadWait) -> bool {
+    if !pool.handoff { return true }
+    // Only the oldest group may protect another page at handoff.
+    // Keep younger proofs queued so they cannot lose their place.
+    if wait is .Deferred { request, ticket, turn } && turn + 1 == pool.budget.turn {
+        if ticket == pool.budget.first.ticket { return true }
+        defer_read(mut pool.budget, mut wait, request)
+    } else if wait is .Rotating { request, turn, .. } && turn + 1 == pool.budget.turn {
+        defer_read(mut pool.budget, mut wait, request)
+    }
+    false
 }
 
 priv fn proof_progress(mut pool: Pool, key: u64, token: u64) {
@@ -219,33 +242,37 @@ priv fn advance_read(mut e: Engine) needs { std.os.Libc, std.sys.Fs, std.sys.Clo
 
 /// Keep the one-span fast path. All other reads are shared across peers
 /// and advanced in bounded batches even if no socket is ready for writing.
-priv fn load(mut pool: Pool, mut j: Job, index: u64, mut waiting: Option<u64>,
-    mut batch: storage.ReadBatch) -> Option<u64>
+priv fn load(mut pool: Pool, mut j: Job, index: u64, token: u64, mut waiting: ReadWait,
+    mut batch: UploadBatch) -> Option<u64>
     needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let key = cache_key(j, index)
     if promote(mut pool, key) {
-        if waiting != .Some(key) { j.cache_hits += 1 }
-        waiting = .None
+        if waiting != .Filling(key) { j.cache_hits += 1 }
+        if waiting != .Idle { release_read(mut pool.budget, mut waiting) }
         return .Some(key)
     }
     for item in pool.reads {
-        if item.key == key { return .None }
+        if item.key == key {
+            if waiting != .Filling(key) { release_read(mut pool.budget, mut waiting) }
+            return .None
+        }
     }
     let size = j.meta.piece_size(index)
     if size == 0 || size > torrent.PIECE_LIMIT { fail std.sys.io(.Invalid, "piece outside cache range") }
-    if pool.loaded >= READ_BUDGET || pool.operations >= READ_BATCH || size + pool.reading > POOL_LIMIT - DOWNLOAD_LIMIT {
-        return .None
-    }
     let .Some(span) = j.meta.span(index * j.meta.piece_length, size) else {
         fail std.sys.io(.Invalid, "piece range")
     }
     let staged = j.state == .Downloading
     let simple = !staged && !j.selection.partial() && size <= DIRECT_READ && span.length == size
-    if !simple && pool.reads.len() >= FILL_LIMIT { return .None }
-    if !can_fill(mut pool, size) { return .None }
+    let request = ReadRequest { key, size, direct: simple }
+    if !allow_read(mut pool.budget, mut waiting, token, request, pool.reading, pool.reads.len()) { return .None }
+    if !can_fill(mut pool, size) {
+        defer_read(mut pool.budget, mut waiting, request)
+        return .None
+    }
     let started = std.sys.Clock.now()
     room(mut pool, size)
-    pool.operations += 1
+    charge_read(mut pool.budget, mut waiting, request)
     j.cache_misses += 1
     if !simple {
         let cursor = if j.selection.partial() { storage.PieceRead.selected(j.meta, index, j.selection, !staged)? }
@@ -253,16 +280,19 @@ priv fn load(mut pool: Pool, mut j: Job, index: u64, mut waiting: Option<u64>,
             else { storage.PieceRead.start(j.meta, index) }
         pool.reading += size
         pool.reads.push(Fill { id: j.id.clone(), key, size, started, cursor: move cursor })
-        waiting = .Some(key)
+        waiting = .Filling(key)
         return .None
     }
-    pool.loaded += size
     let bytes = std.bytes.Bytes.with_capacity(size)
     require_hash(mut j, index)?
-    let leaves = batch.load(j.meta, j.root, index, mut bytes)?
+    if batch.generation != j.generation {
+        let prior = std.mem.replace(mut batch.root, storage.ReadBatch.new())
+        prior.close()
+        batch.generation = j.generation
+    }
+    let leaves = batch.root.load(j.meta, j.root, index, mut bytes)?
     credit_read(mut j, size)
     insert_page(mut pool, key, move bytes, move leaves)
     read_complete(mut pool, mut j, started)
-    waiting = .None
     .Some(key)
 }

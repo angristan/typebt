@@ -2,6 +2,7 @@ namespace session
 
 test "a contested read yields after one turn without progress by its proof owner" {
     let pool = Pool { reserved: DOWNLOAD_LIMIT }
+    let idle = ReadWait.Idle
     insert_page(mut pool, 1, std.bytes.Bytes.zeroed(32), .None)
     insert_page(mut pool, 2, std.bytes.Bytes.zeroed(16), .None)
     pool.turn = .Some(ReadTurn { key: 1 })
@@ -15,13 +16,36 @@ test "a contested read yields after one turn without progress by its proof owner
     assert !can_fill(mut pool, room_left + 1)
     proof_progress(mut pool, 1, 42)
     begin_read_turn(mut pool)
-    assert pool.blocks_first
+    assert !proof_turn(mut pool, mut idle)
     assert can_fill(mut pool, room_left + 1)
     begin_read_turn(mut pool)
-    assert !pool.blocks_first
+    assert proof_turn(mut pool, mut idle)
     proof_progress(mut pool, 1, 42)
     forget(mut pool, 0)
     assert pool.turn.is_none() && pool.bytes == 0
+}
+
+test "a contested proof page yields to a deferred proof while the next plan waits" {
+    let pool = Pool { reserved: DOWNLOAD_LIMIT }
+    let idle = ReadWait.Idle
+    let wait = ReadWait.Idle
+    let full = ReadRequest { key: 12, size: POOL_LIMIT - DOWNLOAD_LIMIT, direct: false }
+    insert_page(mut pool, 11, std.bytes.Bytes.zeroed(32), .None)
+    for i in 0..5 {
+        begin_read_turn(mut pool, 2)
+        if i < 4 { proof_progress(mut pool, 11, 1) }
+        assert proof_turn(mut pool, mut wait)
+        assert allow_read(mut pool.budget, mut wait, 2, full, 0, 0)
+        assert !can_fill(mut pool, full.size)
+        defer_read(mut pool.budget, mut wait, full)
+    }
+    begin_read_turn(mut pool, 2)
+    assert !proof_turn(mut pool, mut idle)
+    assert proof_turn(mut pool, mut wait)
+    assert reserved_read(pool.budget, wait, full)
+    assert allow_read(mut pool.budget, mut wait, 2, full, 0, 0) && can_fill(mut pool, full.size)
+    charge_read(mut pool.budget, mut wait, full)
+    assert wait == .Idle && pool.budget.first.operations == 0
 }
 
 test "a striped 132-piece working set fits and invalidation is generation-specific" {
@@ -73,4 +97,49 @@ test "proof leaves follow payload promotion, eviction and generation invalidatio
     assert pool.leaves.len() == 1 && pool.leaves.contains(1 << 32)
     forget(mut pool, 1)
     assert pool.pages.len() == 0 && pool.leaves.capacity() == 0 && pool.bytes == 0
+}
+
+test "a younger deferred proof cannot reclaim a contested page ahead of an older full-size payload" {
+    let pool = Pool { reserved: DOWNLOAD_LIMIT }
+    let full = ReadRequest { key: 12, size: POOL_LIMIT - DOWNLOAD_LIMIT, direct: false }
+    let page = DIRECT_READ / 2
+    let block = ReadWait.Idle
+    let younger = ReadWait.Idle
+    let key: u64 = 11
+    insert_page(mut pool, key, std.bytes.Bytes.zeroed(page), .None)
+    begin_read_turn(mut pool, 7)
+    proof_progress(mut pool, key, 1)
+    assert !can_fill(mut pool, full.size)
+    defer_read(mut pool.budget, mut block, full)
+    for i in 0..4 {
+        // The current proof finishes. Four direct reads fill the byte
+        // budget before a competing proof can load the next page.
+        begin_read_turn(mut pool, 7)
+        for k in 0..4 {
+            let w = ReadWait.Idle
+            assert attempt_read(mut pool.budget, mut w, 10 + k, 100 + k, DIRECT_READ, true)
+        }
+        let next = ReadRequest { key: key + 2, size: page, direct: true }
+        let token = 2 - i % 2
+        assert !allow_read(mut pool.budget, mut younger, token, next, 0, 0)
+        assert !can_fill(mut pool, full.size)
+        defer_read(mut pool.budget, mut block, full)
+        begin_read_turn(mut pool, 7)
+        assert reserved_read(pool.budget, block, full)
+        if proof_turn(mut pool, mut younger) && allow_read(mut pool.budget, mut younger, token, next, 0, 0) {
+            charge_read(mut pool.budget, mut younger, next)
+            key = next.key
+            insert_page(mut pool, key, std.bytes.Bytes.zeroed(page), .None)
+            proof_progress(mut pool, key, token)
+        }
+        assert allow_read(mut pool.budget, mut block, 3, full, 0, 0)
+        if can_fill(mut pool, full.size) {
+            charge_read(mut pool.budget, mut block, full)
+            break
+        }
+        defer_read(mut pool.budget, mut block, full)
+    }
+    assert block == .Idle
+    begin_read_turn(mut pool, 7)
+    assert pool.budget.first.ticket == ticket_of(younger) && ticket_of(younger) > 0
 }

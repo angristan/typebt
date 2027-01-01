@@ -357,3 +357,24 @@ Release CLI SHA-256:
 
 - Before: `14087544d3a9664bddc6944046d429d4a9b054cdb55f07f162c7ae183e8a7f8b`
 - After: `ccd4c0672f6d526defdb41fd53e8e8d4453a057d76243aedefee8111de7389b9`
+
+### Sharing cold reads across peers
+
+In [twelve paired rounds](fanout.md#sharing-the-first-read-batch), 64
+peers requested disjoint blocks of a 32 MiB file. With 16 KiB pieces,
+the median time until every peer had a reply fell from 45.16 to 3.49 ms.
+The paired cost was 2.9% more sender CPU and 2.6% less throughput.
+With 64 KiB pieces that time fell from 39.44 to 9.38 ms at 3.5% more
+CPU and 4.8% less throughput. Distinct large pieces still make the last
+peer wait for most of the file to be read.
+
+The same executables repeated the four workloads in
+[Serving resident requests](#serving-resident-requests). All 288 turnover
+intervals and 48 tiny-request phases verified the payload and read counts.
+For 16 KiB, 64 KiB and 1 MiB pieces, paired replacement CPU changed by
+−0.3%, −0.4% and −1.1%, using the mean of the two replacement intervals
+per trial. Paired replay CPU changed by −9.8%, +5.7% and +3.4% respectively.
+For the tiny replay workload throughput fell 12.6% and CPU rose 7.0%.
+Time waiting on the run queue varied substantially, including a median
+1.7 → 14.5 ms on that workload. These trials support the improvement in
+initial service for small pieces. They do not establish a general speedup.

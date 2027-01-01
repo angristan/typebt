@@ -40,7 +40,9 @@ priv fn request_pass(mut peer: Peer, mut job: Job, mut pool: Pool, batch: std.by
         }
         for _ in 0..((depth + 15) / 16) {
             begin_read_turn(mut pool)
-            send_ready(mut peer, mut job, mut pool, 2)?
+            let reads = UploadBatch {}
+            defer close_upload_batch(move reads)
+            send_ready(mut peer, mut job, mut pool, mut reads, 2)?
         }
         if wants_write(peer) { fail std.sys.io(.Invalid, "turn budget") }
     }

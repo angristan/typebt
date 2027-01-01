@@ -1,0 +1,271 @@
+namespace session
+
+priv fn attempt_read(mut budget: ReadBudget, mut wait: ReadWait, token: u64,
+    key: u64, size: u64, direct: bool, reading: u64 = 0, fills: u64 = 0) -> bool {
+    let r = ReadRequest { key, size, direct }
+    if !allow_read(mut budget, mut wait, token, r, reading, fills) { return false }
+    charge_read(mut budget, mut wait, r)
+    true
+}
+
+priv fn ticket_of(w: ReadWait) -> u64 {
+    if w is .Deferred { ticket, .. } { ticket } else { 0 }
+}
+
+test "fixed peer order splits all four direct reads at the byte limit" {
+    let budget = ReadBudget {}
+    let waits: [ReadWait; 64] = [ReadWait.Idle; 64]
+    let totals: [u64; 64] = [0; 64]
+    for _ in 0..64 {
+        begin_budget(mut budget, 64)
+        for i in 0..64 {
+            let key = i * 64 + totals[i]
+            if attempt_read(mut budget, mut waits[i], i + 1, key, DIRECT_READ, true) {
+                totals[i] += 1
+            }
+        }
+        assert budget.loaded == READ_BUDGET && budget.operations == 4
+    }
+    for n in totals { assert n == 4 }
+}
+
+test "incremental reads leave room for the oldest large piece while its competitors drain" {
+    let budget = ReadBudget {}
+    let large = ReadWait.Idle
+    let small = ReadWait.Idle
+    let size = POOL_LIMIT - DOWNLOAD_LIMIT
+    begin_budget(mut budget, 2)
+    assert !attempt_read(mut budget, mut large, 1, 21, size, false, 16, 1)
+    let ticket = ticket_of(large)
+    assert ticket != 0
+    for i in 0..4 {
+        begin_budget(mut budget, 2)
+        // The large piece cannot fit yet. Younger fills must not keep
+        // replacing the one already in progress, even after this failure.
+        assert !attempt_read(mut budget, mut large, 1, 21, size, false, 16 - i, 1)
+        assert !attempt_read(mut budget, mut small, 2, 22, 16, false, 16 - i, 1)
+        assert ticket_of(large) == ticket && ticket_of(small) > ticket
+        let direct = ReadWait.Idle
+        assert attempt_read(mut budget, mut direct, 3, 23, 16, true, 16 - i, 1)
+    }
+    begin_budget(mut budget, 3)
+    assert !attempt_read(mut budget, mut small, 2, 22, 16, false)
+    assert attempt_read(mut budget, mut large, 1, 21, size, false)
+    assert !attempt_read(mut budget, mut small, 2, 22, 16, false, size, 1)
+    begin_budget(mut budget, 2)
+    assert attempt_read(mut budget, mut small, 2, 22, 16, false)
+}
+
+test "incremental slot reservations expire after one missed poll and ignore replacement keys" {
+    let b = ReadBudget {}
+    let w = ReadWait.Idle
+    let other = ReadWait.Idle
+    begin_budget(mut b, 2)
+    assert !attempt_read(mut b, mut w, 1, 41, 10, false, 128, FILL_LIMIT)
+    let ticket = ticket_of(w)
+    begin_budget(mut b, 2)
+    assert !attempt_read(mut b, mut w, 1, 42, 10, false, 128, FILL_LIMIT - 1)
+    assert ticket_of(w) > ticket
+    assert !attempt_read(mut b, mut other, 2, 43, 10, false, 128, FILL_LIMIT - 1)
+    begin_budget(mut b, 2)
+    // The old holder disconnects before its next service.
+    assert !attempt_read(mut b, mut other, 2, 43, 10, false, 128, FILL_LIMIT - 1)
+    begin_budget(mut b, 1)
+    assert attempt_read(mut b, mut other, 2, 43, 10, false, 128, FILL_LIMIT - 1)
+    assert ticket_of(other) == 0
+}
+
+test "proof and payload share an allowance without letting a perpetual proof skip a queued block" {
+    let b = ReadBudget {}
+    let proof = ReadWait.Idle
+    let block = ReadWait.Idle
+    begin_budget(mut b, 64)
+    assert attempt_read(mut b, mut proof, 7, 1, 1, true)
+    assert !attempt_read(mut b, mut block, 7, 2, 1, true)
+    for i in 0..63 {
+        let w = ReadWait.Idle
+        assert attempt_read(mut b, mut w, 8 + i, 3 + i, 1, true)
+    }
+    assert b.operations == READ_BATCH
+    begin_budget(mut b, 64)
+    assert b.active == 64
+    assert attempt_read(mut b, mut proof, 7, 66, 1, true)
+    assert attempt_read(mut b, mut block, 7, 2, 1, true)
+    assert !attempt_read(mut b, mut block, 7, 67, 1, true)
+    begin_budget(mut b, 64)
+    // Only one reader was active last turn. Idle sockets cannot keep
+    // shrinking its allowance once the competing readers stop.
+    assert b.active == 1
+    for i in 0..16 { assert attempt_read(mut b, mut block, 7, 67 + i, 16384, true) }
+}
+
+test "three saturated direct readers rotate the fourth one MiB slot" {
+    let b = ReadBudget {}
+    let waits: [ReadWait; 3] = [ReadWait.Idle; 3]
+    let totals: [u64; 3] = [0; 3]
+    for _ in 0..30 {
+        begin_budget(mut b, 3)
+        for i in 0..3 {
+            for _ in 0..16 {
+                if !attempt_read(mut b, mut waits[i], i + 1, i * 100 + totals[i], DIRECT_READ, true) { break }
+                totals[i] += 1
+            }
+        }
+        assert b.operations == 4 && b.loaded == READ_BUDGET
+    }
+    for n in totals { assert n == 40 }
+}
+
+test "socket readiness estimates one burst without counting warm peers as sustained readers" {
+    let b = ReadBudget {}
+    let w = ReadWait.Idle
+    let events: Vec<std.sys.PollEvent> = []
+    for i in 0..64 {
+        events.push(std.sys.PollEvent { token: std.sys.Token { raw: i + 1 },
+            readable: true, writable: true, hangup: false, error: false })
+    }
+    begin_budget(mut b, 1)
+    assert attempt_read(mut b, mut w, 1, 0, 16384, true)
+    begin_budget(mut b, 64)
+    ready_readers(mut b, events)
+    assert attempt_read(mut b, mut w, 1, 1, 16384, true)
+    assert !attempt_read(mut b, mut w, 1, 2, 16384, true)
+    // All the other sockets remained ready but needed no disk access.
+    for turn in 0..4 {
+        begin_budget(mut b, 64)
+        ready_readers(mut b, events)
+        for i in 0..16 {
+            assert attempt_read(mut b, mut w, 1, 2 + i + 16 * turn, 16384, true)
+        }
+    }
+}
+
+test "coalesced and canceled members release only their share of an old reservation" {
+    let b = ReadBudget {}
+    let waits: [ReadWait; 4] = [ReadWait.Idle; 4]
+    begin_budget(mut b, 4)
+    for i in 0..4 {
+        defer_read(mut b, mut waits[i], ReadRequest { key: i, size: DIRECT_READ, direct: true })
+    }
+    begin_budget(mut b, 4)
+    assert b.first.size == READ_BUDGET && b.first.operations == 4
+    release_read(mut b, mut waits[0])
+    release_read(mut b, mut waits[0])
+    assert b.first.size == 3 * DIRECT_READ
+    assert attempt_read(mut b, mut waits[0], 1, 10, DIRECT_READ, true)
+    assert !attempt_read(mut b, mut waits[1], 2, 11, DIRECT_READ, true)
+    assert attempt_read(mut b, mut waits[2], 3, 2, DIRECT_READ, true)
+    assert attempt_read(mut b, mut waits[3], 4, 3, DIRECT_READ, true)
+    assert b.first.operations == 1
+    begin_budget(mut b, 4)
+    assert attempt_read(mut b, mut waits[1], 2, 11, DIRECT_READ, true)
+    assert b.first.operations == 0 && b.first.size == 0
+}
+
+// Prime the reader set, then keep requesting different pages. Change the
+// order on each poll as well as trying a fixed order. With equal demand
+// one full rotation must serve each peer the same number of reads.
+priv fn saturated_reads(count: u64, slots: u64, attempts: u64, rotate: bool) {
+    let b = ReadBudget {}
+    let waits: [ReadWait; 64] = [ReadWait.Idle; 64]
+    let totals: [u64; 64] = [0; 64]
+    let size = READ_BUDGET / slots
+    let turns = count * 2
+    for turn in 0..turns {
+        begin_budget(mut b, count)
+        for pos in 0..count {
+            let i = if rotate { (pos + turn) % count } else { pos }
+            for _ in 0..attempts {
+                let key = i * 1000 + totals[i]
+                if !attempt_read(mut b, mut waits[i], i * 64 + 17, key, size, true) { break }
+                totals[i] += 1
+            }
+        }
+        assert b.operations == slots
+        assert b.loaded <= READ_BUDGET
+    }
+    for i in 0..count { assert totals[i] == 2 * slots }
+}
+
+test "saturated direct reads share full turns for uneven counts in fixed and rotating order" {
+    for count in 2..=PEER_LIMIT {
+        for rotate in [false, true] {
+            saturated_reads(count, 4, WRITE_QUANTUM, rotate)
+            if count > 4 { saturated_reads(count, 4, 1, rotate) }
+        }
+    }
+}
+
+test "large and small direct reads share the remainder under rotating dispatch" {
+    let counts: [u64; 9] = [5, 6, 9, 13, 17, 31, 33, 61, 63]
+    let choices: [u64; 4] = [8, 16, 32, 64]
+    for count in counts {
+        for slots in choices { saturated_reads(count, slots, WRITE_QUANTUM, true) }
+    }
+}
+
+test "replacing a one-byte reservation never charges the new size to its old group" {
+    let b = ReadBudget {}
+    let w = ReadWait.Idle
+    let other = ReadWait.Idle
+    begin_budget(mut b, 2)
+    defer_read(mut b, mut w, ReadRequest { key: 12, size: 1, direct: true })
+    defer_read(mut b, mut other, ReadRequest { key: 13, size: 4, direct: true })
+    begin_budget(mut b, 2)
+    assert b.first.size == 5 && b.first.operations == 2
+    assert attempt_read(mut b, mut w, 1, 12, 16384, true)
+    assert b.first.size == 4 && b.first.operations == 1
+    assert attempt_read(mut b, mut other, 2, 13, 4, true)
+    assert b.first.size == 0 && b.first.operations == 0
+    assert b.loaded == 16388
+}
+
+test "a mixed batch admits three large pieces while twelve small readers use their shares" {
+    let b = ReadBudget {}
+    let waits: [ReadWait; 16] = [ReadWait.Idle; 16]
+    let totals: [u64; 16] = [0; 16]
+    for turn in 0..41 {
+        begin_budget(mut b, 16)
+        let large: u64 = 0
+        let small: u64 = 0
+        for i in 0..16 {
+            let size: u64 = if i < 4 { DIRECT_READ } else { 16384 }
+            for _ in 0..16 {
+                if !attempt_read(mut b, mut waits[i], i + 1, i * 1000 + totals[i], size, true) { break }
+                totals[i] += 1
+                if i < 4 { large += 1 } else { small += 1 }
+            }
+        }
+        assert b.operations <= READ_BATCH && b.loaded <= READ_BUDGET
+        // Discard the first two turns: the first four large reads can
+        // occupy the entire cold batch before we know the small sizes.
+        if turn >= 2 { assert large == 3 && small == 48 }
+    }
+    for i in 0..4 { assert totals[i] >= 30 && totals[i] <= 32 }
+}
+
+test "large reads fit beside small readers with one request each after a burst" {
+    for large_first in [true, false] {
+        let b = ReadBudget {}
+        let waits: [ReadWait; 16] = [ReadWait.Idle; 16]
+        let totals: [u64; 16] = [0; 16]
+        for turn in 0..28 {
+            begin_budget(mut b, 16)
+            let burst = turn >= 8 && turn < 16
+            for pos in 0..16 {
+                let i = if large_first { pos } else { 15 - pos }
+                let size: u64 = if i < 3 { DIRECT_READ } else { 65536 }
+                let count: u64 = if burst && i >= 3 { 4 } else { 1 }
+                for _ in 0..count {
+                    if !attempt_read(mut b, mut waits[i], i + 1, i * 1000 + totals[i], size, true) { break }
+                    totals[i] += 1
+                }
+            }
+            assert b.operations <= READ_BATCH && b.loaded <= READ_BUDGET
+            if turn < 8 || turn >= 18 {
+                assert b.operations == 16 && b.loaded == 3 * DIRECT_READ + 13 * 65536
+            }
+        }
+        for i in 0..3 { assert totals[i] > 18 }
+    }
+}

@@ -260,7 +260,8 @@ priv fn finish_peers(mut e: Engine, job: Option<u64>, now: u64) needs { std.sys.
 }
 
 priv fn service_stream(mut p: Peer, mut jobs: Vec<Job>, ids: std.SecureMap<str, u64>,
-    mut pool: Pool, now: u64) needs { std.sys.Net, std.os.Libc, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    mut pool: Pool, mut batch: UploadBatch, now: u64)
+    needs { std.sys.Net, std.os.Libc, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let room = std.num.min(READ_QUANTUM, FRAME_LIMIT + 4 + READ_QUANTUM - p.rx.len())
     if room > 0 && p.stream is .Utp { connection } && connection.view().readable() > 0 {
         let data = with_utp(mut p.stream) { mut transport => transport.read(room) } ?? []
@@ -280,7 +281,7 @@ priv fn service_stream(mut p: Peer, mut jobs: Vec<Job>, ids: std.SecureMap<str, 
     if p.job is .Some(i) {
         if !jobs[i].active() { fail protocol_error() }
         if p.stream is .Utp { connection } && connection.view().buffered() < wire.UTP_BUFFER && wants_write(p) {
-            send_ready(mut p, mut jobs[i], mut pool, now)?
+            send_ready(mut p, mut jobs[i], mut pool, mut batch, now)?
         }
     }
 }
@@ -310,6 +311,8 @@ priv fn service_datagrams(mut e: Engine, now: u64, max_wait: u64) -> u64
     let remove: Vec<u64> = []
     let count = e.peers.len()
     let start = e.datagrams.cursor
+    let batch = UploadBatch {}
+    defer close_upload_batch(move batch)
     for offset in 0..count {
         let i = (start + offset) % count
         let .Utp { connection } = e.peers[i].stream else { continue }
@@ -319,7 +322,7 @@ priv fn service_datagrams(mut e: Engine, now: u64, max_wait: u64) -> u64
             remove.push(i)
             continue
         }
-        let result = try service_stream(mut e.peers[i], mut e.jobs, e.by_id, mut e.pool, now)
+        let result = try service_stream(mut e.peers[i], mut e.jobs, e.by_id, mut e.pool, mut batch, now)
         if result.is_err() {
             e.dropped += 1
             remove.push(i)
