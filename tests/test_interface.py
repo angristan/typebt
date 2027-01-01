@@ -44,8 +44,10 @@ class Interface(control.DaemonHarness):
                 for snapshot in (self.request(), json.loads(self.cli("status", "--json"))):
                     if options:
                         self.assertEqual(snapshot["interface"], "lo")
+                        self.assertEqual(snapshot["interface_status"], "bound")
                     else:
                         self.assertFalse("interface" in snapshot)
+                        self.assertNotIn("interface_status", snapshot)
                 samples = [line for line in self.request("/metrics").splitlines()
                            if line.startswith(b"typebt_interface_bound")]
                 self.assertEqual(samples, [b"typebt_interface_bound 1" if options
@@ -53,7 +55,10 @@ class Interface(control.DaemonHarness):
                 self.assertEqual(b'Swarm interface: "lo" (required)' in self.cli("status"), bool(options))
         with self.server("--metrics"):
             self.assertEqual(self.request()["interface"], "lo")
-            self.assertIn(b"typebt_interface_bound 1\n", self.request("/metrics"))
+            metrics = self.request("/metrics")
+            self.assertIn(b"typebt_interface_bound 1\n", metrics)
+            self.assertIn(b"typebt_interface_required 1\n", metrics)
+            self.assertIn(b"typebt_interface_holds_total 0\n", metrics)
 
     def test_pinned_session_cannot_silently_lose_its_device(self):
         manifest = self.state / "session.json"
@@ -132,8 +137,8 @@ class Interface(control.DaemonHarness):
                     conn, command, tx = struct.unpack("!QII", announce[:16])
                     self.assertEqual((conn, command, len(announce)), (42, 1, 98))
                     self.assertEqual(announce[16:36], self.f.info_hash)
-                    self.assertEqual(int.from_bytes(announce[80:84]), event)
-                    self.assertEqual(int.from_bytes(announce[-2:]), self.peer)
+                    self.assertEqual(int.from_bytes(announce[80:84], "big"), event)
+                    self.assertEqual(int.from_bytes(announce[-2:], "big"), self.peer)
                     compact = socket.inet_aton(HOST) + struct.pack("!H", peer.getsockname()[1])
                     tracker.sendto(struct.pack("!IIIII", 1, tx, 120, 1, 1) + compact, sender)
                     if event == 2:
@@ -176,6 +181,18 @@ class Interface(control.DaemonHarness):
                     conn.sendall(http.response(len(self.content), lo, hi) + self.content[lo:hi + 1])
             self.assertEqual(self.transfer("seeding")["web_seed_bytes"], len(self.content))
             self.assertTrue((self.data / "example").read_bytes() == self.content)
+
+    def test_control_startup_error_preserves_unpinned_library(self):
+        manifest = self.state / "session.json"
+        with self.server():
+            self.add()
+            self.transfer("seeding")
+        before = manifest.read_bytes()
+        with listen() as busy:
+            self.reject(*self.args, *PIN, "--http", f"{HOST}:{busy.getsockname()[1]}")
+        self.assertEqual(manifest.read_bytes(), before)
+        with self.server():
+            self.assertNotIn("interface", self.request())
 
     def test_pinned_ipv6_listener(self):
         if not socket.has_ipv6:

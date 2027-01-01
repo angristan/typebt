@@ -244,6 +244,8 @@ priv fn magnet_error(message: str) -> str {
         "The peer did not supply valid public metadata for this magnet link." => "Could not verify public metadata. Check the link or try another peer."
         "Use a valid magnet link with a BTIH or BTMH identity." |
         "Two magnet links are already resolving." |
+        "Retry the magnet when the required interface is available." |
+        "Interface lost. Retry the magnet after reconnection." |
         "Choose a different loopback peer using the selected transport." |
         "Use a different numeric loopback DHT node in the listener's address family." |
         "Choose seed or download and an absolute path under the allowed data root." |

@@ -123,7 +123,8 @@ priv fn discovery_candidate(e: Engine, job: u64, addr: std.sys.SocketAddr) -> bo
 
 // Rotate sources and reserve most connection slots for trackers, manual
 // dials and inbound peers. Even a failed dial spends its maintenance turn.
-priv fn dial_contacts(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } {
+priv fn dial_contacts(mut e: Engine, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } fails { swarmnet.BindingError } {
     let count = e.peers.len()
     let active: u64 = 0
     for p in e.peers { if p.origin == .Pex { active += 1 } }
@@ -153,7 +154,7 @@ priv fn dial_contacts(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll
         // starts with its v1 key and offers the BEP 52 upgrade, even when
         // the connection providing this hint has already upgraded.
         let target = Dial { job, origin: .Pex }
-        if (try dial(mut e, target, addr, now)).is_err() { e.dropped += 1 }
+        dial(mut e, target, addr, now)?
         if e.peers.len() > before { active += 1 }
     }
 }

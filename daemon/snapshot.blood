@@ -90,7 +90,10 @@ priv fn snapshot(e: session.Engine, access: Access, sequence: u64, observed_ms: 
     let body = std.bytes.Bytes.with_capacity(128 + 768 * e.jobs.len())
     let batch = e.observations(now, true)
     body.push_str("{\"sequence\":$sequence,\"observed_ms\":$observed_ms,\"read_only\":${access == .Viewer},\"paused_import\":true,")
-    if e.interface_bound() { body.push_str("\"interface\":\"lo\",") }
+    if e.interface_required() {
+        let status = if e.network_held() { "held" } else { "bound" }
+        body.push_str("\"interface\":\"lo\",\"interface_status\":\"$status\",")
+    }
     body.push_str("\"transfers\":[")
     for i in 0..e.jobs.len() {
         if i != 0 { body.push_byte(',') }

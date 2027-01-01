@@ -32,6 +32,7 @@ pub struct Activity {
     priv connected: u64 = 0
     priv sending: bool = false
     priv receiving: bool = false
+    priv held: bool = false
 }
 
 // Entries exist only for generations with peers or unfinished storage
@@ -39,6 +40,7 @@ pub struct Activity {
 pub struct Observations {
     priv live: Map<u64, Activity> = Map.new()
     priv now: u64
+    priv held: bool = false
 }
 
 // A job's sampled rates can include disconnected peers and HTTP bodies.
@@ -105,6 +107,7 @@ priv fn observe_peer(mut a: Activity, p: Peer, now: u64, details: bool) {
 
 pub fn Engine.observations(e: Engine, now: u64, details: bool) -> Observations {
     let batch = queued_work(e.pool, now)
+    batch.held = e.network_held()
     for p in e.peers {
         if p.phase == .Closing { continue }
         let .Some(index) = p.job else { continue }
@@ -118,6 +121,7 @@ pub fn Engine.observations(e: Engine, now: u64, details: bool) -> Observations {
 /// Consume each generation once, moving the peer list into its snapshot row.
 pub fn Observations.take(mut o: Observations, j: Job) -> Activity {
     let a = o.live.take_or(j.generation, Activity {})
+    a.held = o.held
     a.io.request_age_ms = age_ms(o.now, j.activity_times.request)
     a.io.upload_age_ms = age_ms(o.now, j.activity_times.upload)
     a.io.read_age_ms = age_ms(o.now, j.activity_times.read)
@@ -196,8 +200,11 @@ priv fn metric(mut out: std.bytes.Bytes, name: str, kind: str, help: str, value:
 
 pub fn Engine.metrics(e: Engine, now: u64) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
-    metric(mut out, "interface_bound", "gauge", "Swarm sockets require a verified interface binding.",
+    metric(mut out, "interface_required", "gauge", "Swarm traffic requires a specific interface.",
+        if e.interface_required() { 1 } else { 0 })
+    metric(mut out, "interface_bound", "gauge", "The required swarm listener binding is active.",
         if e.interface_bound() { 1 } else { 0 })
+    metric(mut out, "interface_holds_total", "counter", "Swarm stops after losing a required binding.", e.holds)
     let totals = e.removed.clone()
     let checking: u64 = 0
     let seeding: u64 = 0
@@ -222,6 +229,7 @@ pub fn Engine.metrics(e: Engine, now: u64) -> std.bytes.Bytes {
         tally(mut totals, j)
         if j.state == .Seeding || j.state == .Downloading {
             let a = batch.live.take_or(j.generation, Activity {})
+            a.held = batch.held
             let slot = states.ensure(upload_label(upload_state(j, a)), 0)
             let counts = states.values_view_mut()
             counts[slot] += 1

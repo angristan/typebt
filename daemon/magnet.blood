@@ -4,6 +4,8 @@ namespace typebtd
 // Keep the HTTP request open until the normal durable import completes.
 priv const MAGNET_LIMIT: u64 = 2
 priv const MAGNET_TIMEOUT: u64 = 15_000_000_000
+priv const MAGNET_HELD: str = "Retry the magnet when the required interface is available."
+priv const MAGNET_LOST: str = "Interface lost. Retry the magnet after reconnection."
 
 priv linear struct PendingMagnet {
     key: u64
@@ -21,6 +23,7 @@ priv fn close_magnet(move m: PendingMagnet, mut e: session.Engine) needs { std.s
 priv fn start_magnet(mut s: Server, lib: Library, mut e: session.Engine,
     key: u64, move args: control.Import, paused: bool) -> Option<Reply>
     needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, swarmnet.Device } {
+    if e.network_held() { return .Some(problem(503, MAGNET_HELD)) }
     if args.announce || args.web_seed {
         return .Some(problem(400, "Magnet links cannot supply trusted trackers or web seeds."))
     }
@@ -53,6 +56,7 @@ priv fn start_magnet(mut s: Server, lib: Library, mut e: session.Engine,
     let token = s.next
     s.next += 1
     let fetch = session.MagnetFetch.open(mut e, token, move link, peer) catch {
+        std.sys.IoError {} if e.network_held() => return .Some(problem(503, MAGNET_HELD))
         std.sys.IoError {} => return .Some(problem(400, "Cannot connect to the magnet peer."))
     }
     s.magnets.push_linear(PendingMagnet { key: token, client: key, args: move args, paused, fetch: move fetch })
@@ -82,6 +86,7 @@ priv fn resolve_magnet(mut m: PendingMagnet, mut lib: Library, mut e: session.En
     needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, swarmnet.Device } {
     if m.fetch.expired(std.sys.Clock.now()) { return .Some(problem(503, "Magnet peer timed out.")) }
     let result = m.fetch.advance(mut e) catch {
+        std.sys.IoError {} if e.network_held() => return .Some(problem(503, MAGNET_LOST))
         std.sys.IoError { kind: .Exists, .. } => return .Some(problem(409, "This torrent is already in the session."))
         std.sys.IoError { kind: .TimedOut, .. } => return .Some(problem(503, "Magnet peer timed out."))
         std.sys.IoError {} | torrent.Error {} => return .Some(problem(400, "The peer did not supply valid public metadata for this magnet link."))
@@ -103,13 +108,18 @@ priv fn progress_magnets(mut s: Server, mut lib: Library, mut e: session.Engine)
             close_magnet(move item, mut e)
             continue
         }
-        if !e.notifications.contains(s.magnets[i].key) && !s.magnets[i].fetch.expired(std.sys.Clock.now()) {
+        if !e.network_held() && !e.notifications.contains(s.magnets[i].key) && !s.magnets[i].fetch.expired(std.sys.Clock.now()) {
             continue
         }
-        let result = resolve_magnet(mut s.magnets[i], mut lib, mut e, s.clients[pos].fd)
+        let held = e.network_held()
+        let result: Option<Reply> = if held { .Some(problem(503, MAGNET_LOST)) }
+            else { resolve_magnet(mut s.magnets[i], mut lib, mut e, s.clients[pos].fd) }
         let .Some(reply) = move result else { continue }
         let item = s.magnets.swap_remove(i) catch { std.NotFound {} => continue }
         close_magnet(move item, mut e)
+        // A write check can discover the loss after we skipped a fetch
+        // without a readiness event. Cancel that fetch on this same turn.
+        if !held && e.network_held() { i = s.magnets.len() }
         if lib.unconfirmed { fail std.sys.io(.Invalid, "cannot confirm state directory sync; reload required") }
         s.clients[pos].resolving = false
         s.clients[pos].expires = std.sys.Clock.now() + CLIENT_TIMEOUT

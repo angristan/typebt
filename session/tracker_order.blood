@@ -67,7 +67,10 @@ priv fn tracker_deadline(now: u64, interval: u64) -> u64 {
 // last confirmed regular deadline if the event times out.
 priv fn completion_failed(mut j: Job, now: u64) {
     j.tracker_status = "Tracker did not confirm the event"
-    j.next_announce = std.num.max(j.tracker_order.regular_due, tracker_deadline(now, 60))
+    // A previous regular interval can be hours away. After a network
+    // hold there is no authorization to keep while waiting for it.
+    let retry = tracker_deadline(now, 60)
+    j.next_announce = if j.authorized { std.num.max(j.tracker_order.regular_due, retry) } else { retry }
 }
 
 priv fn tracker_success(mut j: Job, slot: u64, peers: u64, interval: u64, now: u64) {

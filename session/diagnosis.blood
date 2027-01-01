@@ -4,17 +4,18 @@ namespace session
 // downloading transfer contributes exactly one gauge, even with no peers.
 @derive(Copy, Eq)
 priv enum Upload {
-    Tracker, Connecting, NoPeers, NoPieces, Sending, Reading, Transport,
+    Interface, Tracker, Connecting, NoPeers, NoPieces, Sending, Reading, Transport,
     Proofs, Pending, NoInterest, Slots, Requests
 }
 
-priv const UPLOAD_STATES: [Upload; 12] = [
-    .Tracker, .Connecting, .NoPeers, .NoPieces, .Sending, .Reading, .Transport,
+priv const UPLOAD_STATES: [Upload; 13] = [
+    .Interface, .Tracker, .Connecting, .NoPeers, .NoPieces, .Sending, .Reading, .Transport,
     .Proofs, .Pending, .NoInterest, .Slots, .Requests
 ]
 
 priv fn upload_label(u: Upload) -> str {
     match u {
+        .Interface => "interface"
         .Tracker => "private_tracker"
         .Connecting => "connecting"
         .NoPeers => "no_peers"
@@ -31,6 +32,7 @@ priv fn upload_label(u: Upload) -> str {
 }
 
 priv fn upload_state(j: Job, a: Activity) -> Upload {
+    if a.held { return .Interface }
     if !j.active() { return .Tracker }
     if a.connected == 0 { return if a.connecting > 0 { .Connecting } else { .NoPeers } }
     if a.io.reads > 0 { return .Reading }
@@ -78,6 +80,7 @@ priv fn discovery_reason(j: Job, a: Activity) -> Diagnosis {
 
 priv fn upload_finding(j: Job, a: Activity, u: Upload) -> Diagnosis {
     match u {
+        .Interface => finding("Waiting for the interface", "Swarm traffic stopped. TypeBT will retry on lo at the same port.", "sources")
         .Tracker => finding("Private tracker discovery", "Waiting for the private tracker before connecting.", "sources")
         .Connecting => finding("Connecting", "Waiting for a peer handshake.", "peers")
         .NoPeers => discovery_reason(j, a)
@@ -150,7 +153,7 @@ pub fn Job.diagnosis(j: Job, a: Activity) -> Diagnosis {
         .Downloading | .Seeding => {}
     }
     let u = upload_state(j, a)
-    let d = if j.state == .Downloading { download_finding(j, a, u) } else { upload_finding(j, a, u) }
+    let d = if j.state == .Downloading && u != .Interface { download_finding(j, a, u) } else { upload_finding(j, a, u) }
     d.upload_state = upload_label(u)
     d
 }

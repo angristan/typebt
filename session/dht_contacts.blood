@@ -68,7 +68,8 @@ priv fn dht_queue(mut d: Discovery, pos: u64, mut state: DhtState, now: u64) {
 // Skip duplicates even when all slots are occupied. Only an eligible,
 // untried address should keep a batch alive or schedule an early retry.
 priv fn dht_attempt(mut e: Engine, target: Dial, addr: std.sys.SocketAddr, now: u64,
-    mut cursor: DialCursor, mut active: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } {
+    mut cursor: DialCursor, mut active: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } fails { swarmnet.BindingError } {
     if !discovery_candidate(e, target.job, addr) {
         cursor.next += 1
         return true
@@ -80,14 +81,14 @@ priv fn dht_attempt(mut e: Engine, target: Dial, addr: std.sys.SocketAddr, now: 
     e.discovery.dials += 1
     e.jobs[target.job].dht.dials += 1
     let before = e.peers.len()
-    if (try dial(mut e, target, addr, now)).is_err() { e.dropped += 1 }
+    dial(mut e, target, addr, now)?
     if e.peers.len() > before { active += 1 }
     true
 }
 
 // Keep the original list until the end of get_peers for deduplication.
 priv fn dht_early(mut e: Engine, pos: u64, now: u64, mut active: u64) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } fails { swarmnet.BindingError } {
     let count = e.discovery.active[pos].peers.len()
     if count == 0 { return false }
     let job = e.discovery.active[pos].job
@@ -98,14 +99,14 @@ priv fn dht_early(mut e: Engine, pos: u64, now: u64, mut active: u64) -> bool
     let cursor = dht_position(e.discovery.active[pos].cursor, skip, count)
     while cursor.next < count {
         let addr = e.discovery.active[pos].peers[cursor.next]
-        if !dht_attempt(mut e, target, addr, now, mut cursor, mut active) { break }
+        if !dht_attempt(mut e, target, addr, now, mut cursor, mut active)? { break }
     }
     e.discovery.active[pos].cursor = cursor
     cursor.next < count && cursor.attempts < DHT_PER_LOOKUP
 }
 
 priv fn dht_dial(mut e: Engine, now: u64, maximum: u64) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } fails { swarmnet.BindingError } {
     let active: u64 = 0
     for p in e.peers { if p.origin == .Dht { active += 1 } }
     let wait = maximum
@@ -125,7 +126,7 @@ priv fn dht_dial(mut e: Engine, now: u64, maximum: u64) -> u64
         let target = Dial { job, origin: .Dht, v2: swarm == 1 }
         while now < deadline && cursor.next < count {
             let addr = e.discovery.waiting[pos].peers[cursor.next]
-            if !dht_attempt(mut e, target, addr, now, mut cursor, mut active) { break }
+            if !dht_attempt(mut e, target, addr, now, mut cursor, mut active)? { break }
         }
         if cursor.next == count || now >= deadline || cursor.attempts == DHT_PER_LOOKUP {
             // Resume at the next untried address on a stable response.
@@ -141,7 +142,7 @@ priv fn dht_dial(mut e: Engine, now: u64, maximum: u64) -> u64
     }
     let waiting = !e.discovery.waiting.is_empty()
     for i in 0..e.discovery.active.len() {
-        if dht_early(mut e, i, now, mut active) { waiting = true }
+        if dht_early(mut e, i, now, mut active)? { waiting = true }
     }
     if e.discovery.dials >= DHT_DIALS && waiting {
         wait = std.num.min(wait, e.discovery.window - now)

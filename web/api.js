@@ -10,11 +10,21 @@ function controls(){
   $('#viewer').hidden=readOnly!==true;
   for(const button of $$('#add,#act,[data-write]'))button.disabled=!online||pending||readOnly!==false;
 }
-function connection(text){
+function connection(text,snapshot){
   const bar=$('#connection');
   bar.hidden=!text;
   update(bar,text?`<span>${esc(text)}</span><button class="link">Session</button>`:'');
   if(text)bar.querySelector('button').onclick=about;
+  // Only a fresh authenticated observation can describe the swarm.
+  const device=snapshot?.interface;
+  let swarm='';
+  if(!text&&typeof device==='string'&&device.trim()){
+    const name=`<bdi>${esc(device)}</bdi>`;
+    if(snapshot.interface_status==='bound')swarm=`Swarm bound to ${name}`;
+    if(snapshot.interface_status==='held')
+      swarm=`<strong>Swarm sockets closed.</strong> Retrying ${name} automatically on the same port. File operations still work.`;
+  }
+  update($('#swarm'),swarm);
 }
 class ApiError extends Error {
   constructor(message,status){
@@ -84,7 +94,7 @@ async function poll(){
     accept(result);
     if(before!==observed)lastChange=performance.now();
     online=performance.now()-lastChange<5000;
-    connection(online?'':`Snapshot unchanged since ${stamp()}. Retrying…`);
+    connection(online?'':`Snapshot unchanged since ${stamp()}. Retrying…`,result);
     const current=data.find(t=>t.id===selected);
     if(expanded&&selected&&(!current||!onFilter(current,filter))){
       restoreFocus=$('#inspector').contains(document.activeElement);
@@ -110,6 +120,7 @@ async function mutate(action,t,body,cancel){
   const button=dialog.open?dialog.querySelector('[data-write]'):action==='priority'?null:$('#act');
   const label=button?.textContent;
   stopReading();
+  $('#swarm').replaceChildren();
   pending=true;
   controls();
   if(button)button.textContent=cancel?'Resolving…':'Working…';

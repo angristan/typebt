@@ -45,7 +45,15 @@ assert the lifecycle events TypeBT sends.
   `IFF_RUNNING` and `IFF_LOOPBACK` and sets `SO_BINDTOIFINDEX` before use.
   [Native tests](../daemon/interface_tests.blood) read the option back on
   TCP, accepted streams and UDP for both address families. They inject
-  device loss and option failures. [Loopback tests](../tests/test_interface.py)
+  device loss and option failures. [Recovery tests](../daemon/interface_recovery_tests.blood)
+  inject missing device and UDP binding observations while keeping the
+  real sockets and poller. They check TCP closure, ongoing control, an
+  occupied UDP port and recovery with the original port. [Transfer
+  tests](../daemon/interface_transfer_tests.blood) interrupt two TCP
+  peers during piece assembly and a pending µTP connection. [Event
+  tests](../daemon/interface_events_tests.blood) check private tracker
+  refusal, completion delivery and canceled magnet imports.
+  [Loopback tests](../tests/test_interface.py)
   cover peers, µTP, hybrid magnet reconnects, HTTP and UDP trackers, web
   seeds, DHT and [persistent policy](control.md#required-interface).
   Device removal, independent egress filtering, VPNs and macOS binding

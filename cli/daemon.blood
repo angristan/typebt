@@ -130,7 +130,10 @@ priv fn status(body: [u8]) needs { std.sys.Stdio } fails { std.json.Bad, std.sys
     let transfers = root.field("transfers")?
     std.sys.Stdio.write_out("Observed $observed ms since epoch\n")?
     if root.opt_str("interface")? is .Some(name) {
-        std.sys.Stdio.write_out("Swarm interface: ${std.json.encode(name)} (required)\n")?
+        let note = if root.opt_str("interface_status")? == .Some("held") {
+            "required; swarm stopped, retrying on the same port"
+        } else { "required" }
+        std.sys.Stdio.write_out("Swarm interface: ${std.json.encode(name)} ($note)\n")?
     }
     let count: u64 = 0
     while transfers.next_elem()? is .Some(row) {

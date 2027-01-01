@@ -29,25 +29,41 @@ pub fn Policy.confirm(p: Policy, fd: std.os.Fd) needs { Device } fails { std.sys
     if Device.index(fd)? != p.index || Device.bound(fd)? != p.index { fail unavailable() }
 }
 
-// The kernel holds the device restriction for the socket's lifetime. Also
-// bind the source address explicitly before the first SYN or datagram.
-priv fn prepare(p: Policy, fd: std.os.Fd, addr: std.sys.SocketAddr)
-    needs { std.sys.Net, Device } fails { std.sys.IoError } {
+// Callers that can stop a live engine must be able to distinguish a
+// failed device check from an ordinary connection failure at the peer.
+pub struct BindingError { pub cause: std.sys.IoError }
+
+priv fn pin(p: Policy, fd: std.os.Fd) needs { Device } fails { std.sys.IoError } {
     if p.pinned() {
         Device.pin(fd, p.index)?
         p.confirm(fd)?
     }
+}
+
+// The kernel holds the device restriction for the socket's lifetime. Also
+// bind the source address explicitly before the first SYN or datagram.
+priv fn prepare(p: Policy, fd: std.os.Fd, addr: std.sys.SocketAddr)
+    needs { std.sys.Net, Device } fails { std.sys.IoError, BindingError } {
+    pin(p, fd) catch { err => fail BindingError { cause: move err } }
     std.sys.Net.bind(fd, addr)?
 }
 
-pub fn Policy.datagram(p: Policy, addr: std.sys.SocketAddr) -> std.os.Fd
-    needs { std.sys.Net, Device } fails { std.sys.IoError } {
+pub fn Policy.datagram_checked(p: Policy, addr: std.sys.SocketAddr) -> std.os.Fd
+    needs { std.sys.Net, Device } fails { std.sys.IoError, BindingError } {
     if !local(addr) { fail std.sys.io(.Denied, "loopback UDP address required") }
     let fd = std.sys.Net.socket(addr.family(), .Datagram)?
     errdefer std.sys.Net.close_quiet(move fd)
     prepare(p, fd, addr)?
     std.sys.Net.set_nonblocking(fd, true)?
     move fd
+}
+
+pub fn Policy.datagram(p: Policy, addr: std.sys.SocketAddr) -> std.os.Fd
+    needs { std.sys.Net, Device } fails { std.sys.IoError } {
+    p.datagram_checked(addr) catch {
+        BindingError { cause } => fail cause
+        _ => ?
+    }
 }
 
 pub fn Policy.listen(p: Policy, addr: std.sys.SocketAddr) -> std.os.Fd
@@ -57,13 +73,16 @@ pub fn Policy.listen(p: Policy, addr: std.sys.SocketAddr) -> std.os.Fd
     let fd = std.sys.Net.socket(addr.family(), .Stream)?
     errdefer std.sys.Net.close_quiet(move fd)
     Device.reuse_addr(fd)?
-    prepare(p, fd, addr)?
+    prepare(p, fd, addr) catch {
+        BindingError { cause } => fail cause
+        _ => ?
+    }
     Device.listen(fd)?
     move fd
 }
 
-pub fn Policy.connect(p: Policy, addr: std.sys.SocketAddr) -> std.os.TcpConnectStart
-    needs { std.sys.Net, Device } fails { std.sys.IoError } {
+pub fn Policy.connect_checked(p: Policy, addr: std.sys.SocketAddr) -> std.os.TcpConnectStart
+    needs { std.sys.Net, Device } fails { std.sys.IoError, BindingError } {
     if !local(addr) || addr.port() == 0 { fail std.sys.io(.Denied, "loopback peer required") }
     if !p.pinned() { return std.sys.Net.connect_start(addr)? }
     let fd = std.sys.Net.socket(addr.family(), .Stream)?
@@ -72,4 +91,12 @@ pub fn Policy.connect(p: Policy, addr: std.sys.SocketAddr) -> std.os.TcpConnectS
     prepare(p, fd, addr.with_port(0))?
     if Device.connect(fd, addr)? { return .Connected { fd: move fd } }
     .InProgress { fd: move fd }
+}
+
+pub fn Policy.connect(p: Policy, addr: std.sys.SocketAddr) -> std.os.TcpConnectStart
+    needs { std.sys.Net, Device } fails { std.sys.IoError } {
+    p.connect_checked(addr) catch {
+        BindingError { cause } => fail cause
+        _ => ?
+    }
 }

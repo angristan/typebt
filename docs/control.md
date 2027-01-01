@@ -205,12 +205,33 @@ startup. The daemon leaves an unpinned version 1 library in that format
 until an operator requests a pin. There is no command to remove the
 requirement. Use a separate state directory for an unpinned experiment.
 
-The session snapshot includes `"interface":"lo"` when pinned and omits
-the field by default. `typebt status` shows the requirement. The
-`typebt_interface_bound` gauge is 1 for a pinned listener and 0 by default.
-The daemon periodically verifies the device and listener bindings. If
-verification fails the process exits. Restore the device and restart with
-the same state directory. Each launch resolves the current device index.
+The session snapshot includes `"interface":"lo"` and
+`"interface_status":"bound"` or `"held"` when pinned. It omits both by
+default. `typebt status`, the web client and desktop show the requirement.
+
+Startup fails if the initial listeners cannot bind. After startup, the
+daemon checks the device identity, flags and listener bindings on its
+one-second maintenance cycle. The kernel applies the device restriction
+between checks. If a check fails, the daemon closes swarm sockets, drops
+pending peer requests and cancels magnet imports. A canceled magnet
+returns 503; submit it again after recovery. Verified pieces and local
+verification work survive. Control sockets remain separate. The Unix
+socket is the local control path if loopback HTTP itself is unavailable.
+
+The daemon retries once a second. It resolves the device index again and
+requires the original address and port for TCP and, with `--utp`, UDP.
+Both listeners must be ready before transfers resume. Private transfers
+must obtain tracker authorization again. TypeBT retries an interrupted
+`completed` event only when it can prove that no announce bytes left the
+client. If the tracker might have received it, TypeBT avoids a duplicate
+and sends a fresh `started` announce instead. Restore the device and free
+the original port if the hold persists. Standalone commands exit on a
+failed binding check.
+
+`typebt_interface_required` and `typebt_interface_bound` are 0 by default
+and 1 when pinned and active. During a hold they read 1 and 0. The counter
+`typebt_interface_holds_total` counts interruptions, including one for a
+hold that takes several attempts to recover.
 
 ### Restarting with a different listener
 
@@ -278,6 +299,7 @@ uploads from cache.
 
 | `upload_state` | What the daemon observed |
 | --- | --- |
+| `interface` | The required device or listener binding failed verification. Swarm traffic is on hold until the daemon can bind again. |
 | `private_tracker` | A private tracker has yet to authorize peer connections, or authorization has lapsed. Local writes and publication can still proceed. |
 | `connecting` | No handshake has finished yet. At least one connection or handshake is in progress. |
 | `no_peers` | No handshaken peers or connections in progress. Demand is unknown. |
@@ -396,7 +418,7 @@ removing a transfer and reset on process restart. Gauges describe current
 work. Labels cover bounded state and direction values. Per-transfer and
 per-peer observations stay in the authenticated API.
 
-`typebt_upload_transfers{state="…"}` counts transfers by the 12
+`typebt_upload_transfers{state="…"}` counts transfers by the 13
 `upload_state` values above. Every scrape includes zero counts. The
 sum equals `typebt_transfers{state="seeding"}` plus
 `typebt_transfers{state="downloading"}` in that scrape.

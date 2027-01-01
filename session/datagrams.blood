@@ -28,8 +28,8 @@ priv struct DatagramState {
 }
 
 priv fn open_udp(mut poll: std.sys.Poller, addr: std.sys.SocketAddr, policy: swarmnet.Policy) -> std.os.Fd
-    needs { std.sys.Net, std.sys.Poll, swarmnet.Device } fails { std.sys.IoError } {
-    let fd = policy.datagram(addr)?
+    needs { std.sys.Net, std.sys.Poll, swarmnet.Device } fails { std.sys.IoError, swarmnet.BindingError } {
+    let fd = policy.datagram_checked(addr)?
     errdefer std.sys.Net.close_quiet(move fd)
     std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: UDP_TOKEN }, interests(false))?
     move fd

@@ -54,12 +54,13 @@ test('TypeBT local lab',async t=>{
         if(req.method()==='GET'&&url.pathname==='/v1/snapshot'){
           if(api.offline)return route.abort();
           api.time+=api.step;
-          return route.fulfill({json:{paused_import:api.paused,read_only:readOnly,sequence:++api.seq,observed_ms:api.time,transfers:api.items}});
+          return route.fulfill({json:{...api.swarm,paused_import:api.paused,read_only:readOnly,sequence:++api.seq,observed_ms:api.time,transfers:api.items}});
         }
         if(req.method()==='GET'&&api.page&&url.pathname.endsWith('/files'))
           return api.page(route,Number(url.searchParams.get('offset')));
         if(req.method()!=='POST'){issues.push('unexpected request');return route.abort()}
         api.writes.push([url.pathname,req.postDataJSON()]);
+        if(api.holdWrite)await api.holdWrite;
         if(url.pathname.endsWith('/priority')&&api.edit)return api.edit(route,req.postDataJSON());
         if(api.error)return route.fulfill({status:400,json:{ok:false,error:api.error}});
         if(url.pathname.endsWith('/pause'))api.items[0].state='paused';
@@ -274,6 +275,56 @@ test('TypeBT local lab',async t=>{
     assert.equal(await p.evaluate(()=>sessionStorage.length),0);
     assert.equal(api.writes.length,1);
   },{n:1});
+  for(const width of [320,1280])await example(`swarm hold, stale snapshot and recovery at ${width}`,async(p,$,api)=>{
+    const bar=$('#swarm');
+    assert.ok(await bar.isHidden());
+    api.swarm={interface:'lo',interface_status:'held'};
+    await $('#swarm strong').waitFor();
+    assert.match(await bar.innerText(),/Retrying lo automatically on the same port/);
+    assert.ok(await $('#connection').isHidden());
+    assert.ok(await $('#empty').isVisible());
+    assert.ok(await $('#add').isEnabled());
+    await p.evaluate(hash=>location.hash=hash,'token='+viewer);
+    await $('#viewer').waitFor();
+    assert.ok(await $('#add').isHidden());
+    assert.ok(await bar.evaluate(el=>el.scrollWidth<=el.clientWidth&&el.scrollHeight<=el.clientHeight&&el.getBoundingClientRect().bottom<=innerHeight));
+    if(process.env.REVIEW)await p.screenshot({path:`build/web-review/swarm-empty-${width}.png`});
+
+    api.items=[{...fixture(0),peers:0,interested:0,peer_list:[],up_rate:0,upload_state:'interface',
+      heading:'Waiting for interface',reason:'Peer sockets are closed.',inspect:'sources'},fixture(5)];
+    await $(width===320?'.record .status.issue':'#rows .status.issue').waitFor();
+    await $(width===320?'.record':'#rows button').first().click();
+    await $('.finding').getByText('Waiting for interface').waitFor();
+    assert.ok(await bar.isVisible());
+    assert.ok(await $('#act').isHidden());
+    if(process.env.REVIEW)await p.screenshot({path:`build/web-review/swarm-held-${width}.png`});
+    await $('.finding button').click();
+    await $('#tab2[aria-selected=true]').waitFor();
+    await $('#tab3').click();
+    await $('#panel').getByText('disk.iso').first().waitFor();
+    api.step=0;
+    await $('#connection').getByText(/Snapshot unchanged/).waitFor({timeout:8500});
+    assert.equal(await bar.textContent(),'');
+    api.swarm.interface_status='bound';
+    api.items[0]=fixture(0);
+    api.step=1000;
+    await bar.filter({hasText:'Swarm bound'}).waitFor();
+    assert.equal(await bar.innerText(),'Swarm bound to lo');
+    assert.ok(await $('#connection').isHidden());
+    assert.equal(await $('#tab3').getAttribute('aria-selected'),'true');
+    assert.ok(await $('#viewer').isVisible());
+    assert.equal(await p.evaluate(()=>document.body.scrollWidth),width);
+    if(process.env.REVIEW)await p.screenshot({path:`build/web-review/swarm-bound-${width}.png`});
+    if(width===1280){
+      await p.setViewportSize({width:960,height:640});
+      await $('.grip').press('End');
+      assert.equal(await $('.grip').getAttribute('aria-valuenow'),'100');
+      assert.ok(await $('#scroller').evaluate(el=>el.clientHeight>=
+        el.querySelector('thead').offsetHeight+el.querySelector('tbody tr[data-row]').offsetHeight));
+    }
+    api.swarm=undefined;
+    await bar.waitFor({state:'hidden'});
+  },{width,height:width===320?640:800,n:0});
   await example('observations, gaps, controls, escaped daemon data and stale recovery',async(p,$,api)=>{
     const t=api.items[0];
     api.step=4000;
@@ -454,8 +505,19 @@ test('TypeBT local lab',async t=>{
       await $('#dialog').screenshot({path:'build/web-review/magnet-narrow.png'});
     }
     api.error='The peer did not supply valid public metadata for this magnet link.';
+    api.swarm={interface:'lo',interface_status:'bound'};
+    await $('#swarm').waitFor();
+    let release;
+    api.holdWrite=new Promise(resolve=>release=resolve);
     await $('#import .primary').click();
-    await $('#import [role=alert]').waitFor();
+    try{
+      await $('#import .primary').filter({hasText:'Resolving'}).waitFor();
+      assert.equal(await $('#swarm').textContent(),'');
+      assert.ok(await $('#connection').isHidden());
+    }finally{release()}
+    api.swarm.interface_status='held';
+    await $('#swarm strong').waitFor();
+    assert.equal(await $('#import [role=alert]').innerText(),api.error);
     assert.ok(await peer.isEnabled()&&await meta.isEnabled());
     assert.ok(await tracker.isDisabled()&&await mirror.isDisabled());
     assert.equal(await peer.inputValue(),'[::1]:49160');

@@ -117,9 +117,14 @@ class Lab:
 
 
 @contextmanager
-def daemon(binary, lab, *, utp=False):
+def daemon(binary, lab, *, utp=False, pinned=False):
+    command = [binary, "--state", lab.state, "--allow-root", lab.data, "--trust-stat"]
+    if utp:
+        command.append("--utp")
+    if pinned:
+        command.extend(["--interface", "lo"])
     process = subprocess.Popen(
-        [binary, "--state", lab.state, "--allow-root", lab.data, "--trust-stat"] + (["--utp"] if utp else []),
+        command,
         stdout=subprocess.PIPE,
     )
     try:
@@ -562,9 +567,16 @@ def main():
         if args.native_actions:
             with daemon(binary, lab):
                 discovery(binary, lab, directory, args.client.resolve())
+        target = directory / "priority"
+        target.mkdir()
+        pinned = Lab(target)
+        with daemon(binary, pinned, pinned=True):
+            snap = pinned.request("snapshot")
+            check(snap.get("interface") == "lo" and snap.get("interface_status") == "bound",
+                  "expected swarm bound to loopback")
+            check(snap.get("paused_import") is True, "daemon does not advertise paused imports")
+            priority_review(args.client.resolve(), pinned, directory)
         with daemon(binary, lab, utp=args.utp_peers) as port:
-            check(lab.request("snapshot").get("paused_import") is True, "daemon does not advertise paused imports")
-            priority_review(args.client.resolve(), lab, directory)
             exercise(args.client.resolve(), lab, port, directory, binary if args.utp_peers else None)
         if args.review:
             review = DESKTOP / ".tools/review"

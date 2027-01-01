@@ -1,0 +1,16 @@
+namespace typebt
+
+test "status reports a held interface even in an empty library and clears on recovery" {
+    provide { std.sys.Stdio.Capture } {
+        let start = "{\"observed_ms\":1,\"transfers\":[]"
+        let tip = "Swarm interface: \"lo\" (required; swarm stopped, retrying on the same port)"
+        status("$start,\"interface\":\"lo\",\"interface_status\":\"held\"}")?
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("$tip\nNo transfers.")
+        std.sys.Stdio.Capture.clear_stdout()
+        status("$start,\"interface\":\"lo\",\"interface_status\":\"bound\"}")?
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Swarm interface: \"lo\" (required)\n")
+        std.sys.Stdio.Capture.clear_stdout()
+        status("$start}")?
+        assert !std.sys.Stdio.Capture.stdout_text()?.contains("Swarm interface")
+    }
+}

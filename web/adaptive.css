@@ -42,7 +42,7 @@
 }
 @media(min-width:761px) and (max-height:640px){
   .toolbar,.brand{min-height:54px}
-  .inspector{min-height:170px;max-height:max(170px,100dvh - 148px);height:var(--height,49vh)}
+  .inspector{min-height:170px;max-height:max(170px,100dvh - 148px - var(--bars));height:var(--height,49vh)}
   .detail-title{min-height:45px}
   .tabs button{height:31px}
   .activity{padding-block:14px}
@@ -118,7 +118,7 @@
   .selected td{border-block:1px solid Highlight}
 }
 @media(min-width:761px){
-  .inspector{--preferred:308px;--chrome:106px;--snapped:calc(var(--preferred) + mod(100dvh - var(--chrome) - var(--preferred) - var(--chrome-extra,0px), 42px))}
+  .inspector{--preferred:308px;--chrome:106px;--snapped:calc(var(--preferred) + mod(100dvh - var(--chrome) - var(--preferred) - var(--bars), 42px))}
   @supports (height:mod(44px,42px)){
     .inspector{height:var(--height,var(--snapped))}
   }
@@ -130,7 +130,7 @@
   .inspector{--preferred:252px;--chrome:90px}
 }
 @media(min-width:761px) and (max-height:479px){
-  .inspector{min-height:140px;max-height:max(140px,100dvh - 142px);height:var(--height,50vh)}
+  .inspector{min-height:140px;max-height:max(140px,100dvh - 142px - var(--bars));height:var(--height,50vh)}
   .detail-title{min-height:40px;padding-top:3px}
   .detail .toolbar{min-height:48px}
   .detail .activity{grid-template-columns:1fr}
@@ -185,9 +185,12 @@
   .trace{--row:clamp(27px,2.9dvh,38px);--gap:9px}
 }
 button:disabled{opacity:.52}
-#connection,#notice{flex-shrink:0;max-height:20dvh;overflow:auto}
+#connection,#notice,#swarm{flex-shrink:0;max-height:20dvh;overflow:auto}
 #connection{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px var(--edge);background:var(--well);color:var(--alert);font-size:var(--sm);border-bottom:1px solid var(--split)}
 #connection button{flex-shrink:0}
+#swarm:not(:empty){padding:4px var(--edge);background:var(--well);border-bottom:1px solid var(--split);font-size:var(--sm);line-height:19px;color:var(--muted);overflow-wrap:anywhere}
+#swarm strong{color:var(--alert)}
+#swarm:not(:empty)~.inspector{--swarm-height:28px}
 #panel,dialog,#connection,.file-rows{overflow-wrap:anywhere}
 dialog label{display:block;color:var(--secondary);font-size:var(--sm);margin:14px 0}
 dialog input,dialog select{display:block;width:100%;margin-top:5px;padding:9px;font:inherit;font-size:var(--body);background:var(--well);color:var(--ink);border:1px solid var(--split);border-radius:var(--r)}
@@ -228,7 +231,7 @@ dialog code{display:block;font:var(--xs)/1.5 var(--mono);color:var(--secondary);
 #viewer span{font-weight:600}
 #viewer:not([hidden])~.library #add,#viewer:not([hidden])~.inspector #act{display:none}
 #viewer:not([hidden])~.inspector #more{margin-left:auto}
-#viewer:not([hidden])~.inspector{--chrome-extra:37px}
+#viewer:not([hidden])~.inspector{--viewer-height:37px}
 .endpoints{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,165px),1fr));gap:14px}
 .endpoints label{margin:0;min-width:0}
 .endpoints input{min-width:0}

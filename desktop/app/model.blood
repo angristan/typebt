@@ -105,6 +105,8 @@ priv struct Snapshot {
     observed_ms: u64
     read_only: bool
     paused_import: bool = false
+    interface: str = ""
+    interface_status: str = ""
     transfers: Vec<Transfer>
 }
 

@@ -1274,8 +1274,8 @@ class Daemon(DaemonHarness):
                 self.assertIn(b'typebt_upload_transfers{state="waiting_request"} 1\n', metrics)
                 self.assertIn(b'typebt_upload_transfers{state="no_interest"} 1\n', metrics)
                 labels = [line.split() for line in metrics.splitlines() if line.startswith(b"typebt_upload_transfers{")]
-                self.assertEqual(len(labels), 12)
-                self.assertEqual(len({name for name, value in labels}), 12)
+                self.assertEqual(len(labels), 13)
+                self.assertEqual(len({name for name, value in labels}), 13)
                 self.assertEqual(sum(int(value) for name, value in labels), 2)
                 self.action("remove")
                 self.assertEqual(first.recv(1), b"")

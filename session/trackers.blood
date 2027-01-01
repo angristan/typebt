@@ -62,7 +62,7 @@ priv fn tracker_ready(j: Job, now: u64) -> bool {
 }
 
 priv fn launch(mut e: Engine, index: u64, slot: u64, event: torrent.Event, now: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } fails { std.sys.IoError, swarmnet.BindingError } {
     let tracker = tracker_at(e.jobs[index].meta, slot)?
     let request = counters(e.jobs[index], e.bind.port(), event)
     let token = TRACKER_BASE | e.next_token
@@ -113,7 +113,7 @@ priv fn tracker_failed(mut e: Engine, i: u64, slot: u64, event: torrent.Event, n
 }
 
 priv fn tracker_result(mut e: Engine, pos: u64, move result: Option<torrent.TrackerReply>, now: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } fails { swarmnet.BindingError } {
     let x = e.exchanges.swap_remove(pos) catch { std.NotFound {} => return }
     e.unwatch(x.fd)
     defer close_exchange(move x)
@@ -134,36 +134,55 @@ priv fn tracker_result(mut e: Engine, pos: u64, move result: Option<torrent.Trac
         tracker_wake(mut e.trackers, i)
         return
     }
+    let new_contacts = event != .Completed || !e.jobs[i].authorized
     tracker_success(mut e.jobs[i], x.slot, reply.peers.len(), reply.interval, now)
     if e.jobs[i].completion_pending {
         e.jobs[i].next_announce = 0
         tracker_wake(mut e.trackers, i)
     }
-    if !e.shutting_down && event != .Completed && e.jobs[i].active() {
+    if !e.shutting_down && new_contacts && e.jobs[i].active() {
         for addr in reply.peers {
             if !allowed_peer(addr) || addr == e.bind { continue }
-            if (try dial(mut e, Dial { job: i, origin: .Tracker }, addr, now)).is_err() { e.dropped += 1 }
+            dial(mut e, Dial { job: i, origin: .Tracker }, addr, now)?
         }
     }
 }
 
 priv fn dispatch_tracker(mut e: Engine, event: std.sys.PollEvent, now: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } fails { swarmnet.BindingError } {
     for i in 0..e.exchanges.len() {
         if e.exchanges[i].token != event.token.raw { continue }
         let reply = advance_exchange(mut e.exchanges[i], mut e.poll, event) catch {
             torrent.TrackerRefusal {} => {
                 e.exchanges[i].refused = true
-                tracker_result(mut e, i, .None, now)
+                tracker_result(mut e, i, .None, now)?
                 return
             }
             std.sys.IoError { .. } => {
-                tracker_result(mut e, i, .None, now)
+                tracker_result(mut e, i, .None, now)?
                 return
             }
         }
-        if reply.is_some() { tracker_result(mut e, i, move reply, now) }
+        if reply.is_some() { tracker_result(mut e, i, move reply, now)? }
         return
+    }
+}
+
+// A completed announce is consumed at launch. Restore it only if no HTTP
+// bytes have gone out, or UDP was still waiting for the connect reply.
+// Replaying a possibly delivered event can double-count a completion.
+priv fn interrupt_trackers(mut e: Engine) needs { std.sys.Net, std.sys.Poll } {
+    while !e.exchanges.is_empty() {
+        let x = e.exchanges.pop_linear() catch { std.NotFound {} => break }
+        e.unwatch(x.fd)
+        let unsent = x.phase == .UdpConnect || (x.sent == 0 && (x.phase == .Connecting || x.phase == .Sending))
+        if unsent && x.announce.event == .Completed {
+            if e.by_id.get_cloned_str(std.enc.hex_str(x.announce.info_hash)) is .Some(i) &&
+                e.jobs[i].generation == x.generation && e.jobs[i].last_tracker == .Some(x.slot) {
+                e.jobs[i].completion_pending = true
+            }
+        }
+        close_exchange(move x)
     }
 }
 
@@ -179,8 +198,16 @@ priv fn cancel_tracker(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.P
     }
 }
 
+// Pausing and removing an entry are durable local operations. A device
+// failure while sending the optional stop holds the remaining transfers.
 pub fn Engine.stop_tracking(mut e: Engine, i: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, swarmnet.Device } {
+    let now = std.sys.Clock.now()
+    stop_announce(mut e, i, now) catch { swarmnet.BindingError {} => enter_hold(mut e, now) }
+}
+
+priv fn stop_announce(mut e: Engine, i: u64, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } fails { swarmnet.BindingError } {
     if i >= e.jobs.len() || !e.jobs[i].tracking { return }
     tracker_cancel(mut e.trackers, i)
     cancel_tracker(mut e, i)
@@ -192,9 +219,18 @@ pub fn Engine.stop_tracking(mut e: Engine, i: u64)
     e.jobs[i].tracker_status = "Discovery stopped"
     let .Some(slot) = e.jobs[i].last_tracker else { return }
     e.jobs[i].last_tracker = .None
-    if e.exchanges.len() >= TRACKER_LIMIT || (try launch(mut e, i, slot, .Stopped, std.sys.Clock.now())).is_err() {
+    if e.network_held() { return }
+    if e.exchanges.len() >= TRACKER_LIMIT {
         e.jobs[i].tracker_failure += 1
-        e.jobs[i].tracker_status = "Stop announce failed"
+        e.jobs[i].tracker_status = "Stop announce queue full"
+        return
+    }
+    launch(mut e, i, slot, .Stopped, now) catch {
+        std.sys.IoError {} => {
+            e.jobs[i].tracker_failure += 1
+            e.jobs[i].tracker_status = "Stop announce failed"
+        }
+        _ => ?
     }
 }
 
@@ -227,13 +263,14 @@ pub fn Engine.wake_sources(mut e: Engine, i: u64) {
     if e.jobs[i].web.phase != .Off { e.web.due = 0 }
 }
 
-priv fn schedule_trackers(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } {
+priv fn schedule_trackers(mut e: Engine, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } fails { swarmnet.BindingError } {
     let end = e.exchanges.len()
     while end > 0 {
         end -= 1
         if e.exchanges[end].deadline <= now {
             e.tracker_timeouts += 1
-            tracker_result(mut e, end, .None, now)
+            tracker_result(mut e, end, .None, now)?
         }
     }
     if e.shutting_down || e.exchanges.len() >= TRACKER_LIMIT || e.trackers.ready.is_empty() { return }
@@ -253,11 +290,18 @@ priv fn schedule_trackers(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.
         let event = if completed { torrent.Event.Completed }
             else if e.jobs[i].authorized && e.jobs[i].last_tracker == .Some(slot) { torrent.Event.Regular }
             else { torrent.Event.Started }
-        if completed {
-            e.jobs[i].completion_pending = false
-            e.jobs[i].tracker_order.tried = 0
+        if completed { e.jobs[i].tracker_order.tried = 0 }
+        // A binding failure leaves the event pending. Once registered,
+        // the exchange owns its delivery state until a reply or hold.
+        launch(mut e, i, slot, event, now) catch {
+            std.sys.IoError {} => {
+                if completed { e.jobs[i].completion_pending = false }
+                tracker_failed(mut e, i, slot, event, now, false)
+                continue
+            }
+            _ => ?
         }
-        if (try launch(mut e, i, slot, event, now)).is_err() { tracker_failed(mut e, i, slot, event, now, false) }
+        if completed { e.jobs[i].completion_pending = false }
         if e.exchanges.len() == TRACKER_LIMIT { return }
     }
 }
@@ -267,9 +311,15 @@ priv fn schedule_trackers(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.
 pub fn Engine.drain(mut e: Engine, timeout_ns: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs, swarmnet.Device }
     fails { std.sys.IoError } {
+    if e.network_held() { return }
+    if e.interface_required() {
+        check_network(mut e, std.sys.Clock.now())?
+        if e.network_held() { return }
+    }
     e.shutting_down = true
     while !e.ranges.is_empty() { web_abort(mut e, 0, false, 0) }
-    std.sys.Poll.deregister_fd(mut e.poll, e.listener.borrow())?
+    let .Some(listener) = e.listener else { return }
+    std.sys.Poll.deregister_fd(mut e.poll, listener.borrow())?
     let pos = e.exchanges.len()
     while pos > 0 {
         pos -= 1
@@ -284,9 +334,14 @@ pub fn Engine.drain(mut e: Engine, timeout_ns: u64)
     let index: u64 = 0
     while index < e.jobs.len() || !e.exchanges.is_empty() || !e.peers.is_empty() {
         let now = std.sys.Clock.now()
-        if now >= deadline { return }
+        if now >= deadline || e.network_held() { return }
         while index < e.jobs.len() && e.exchanges.len() < TRACKER_LIMIT {
-            e.stop_tracking(index)
+            stop_announce(mut e, index, now) catch {
+                swarmnet.BindingError { cause } => {
+                    interface_lost(mut e, now, move cause)?
+                    return
+                }
+            }
             index += 1
         }
         if !e.exchanges.is_empty() || !e.peers.is_empty() { e.tick(std.num.min(100_000_000, deadline - now))? }

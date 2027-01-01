@@ -3,11 +3,13 @@ namespace session
 pub linear struct Engine {
     pub bind: std.sys.SocketAddr
     priv policy: swarmnet.Policy
+    priv on_loss: InterfaceLoss
+    priv holds: u64 = 0
     pub jobs: Vec<Job>
     priv by_id: std.SecureMap<str, u64>
     priv work: Work = Work {}
     priv metadata_bytes: u64 = 0
-    priv listener: std.os.Fd
+    priv listener: Option<std.os.Fd>
     priv udp: Option<std.os.Fd>
     priv protocol: PeerProtocol
     priv discovery: Discovery
@@ -41,27 +43,20 @@ pub fn Engine.open(bind: std.sys.SocketAddr) -> Engine
 @derive(Copy, Eq)
 pub enum PeerProtocol { Tcp, Utp }
 
-pub fn Engine.interface_bound(e: Engine) -> bool { e.policy.pinned() }
-
 /// The selected protocol is used for outgoing peers. A µTP listener shares
 /// its advertised port with TCP, including when the caller requests port 0.
 pub fn Engine.listen(bind: std.sys.SocketAddr, protocol: PeerProtocol,
-    policy: swarmnet.Policy = swarmnet.Policy.local()) -> Engine
+    policy: swarmnet.Policy = swarmnet.Policy.local(), on_loss: InterfaceLoss = .Exit) -> Engine
     needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } fails { std.sys.IoError } {
     if !local(bind) { fail std.sys.io(.Denied, "peer listener requires loopback") }
     let by_id = std.SecureMap.new<str, u64>()?
     let dht = discovery()?
-    let listener = policy.listen(bind)?
-    errdefer std.sys.Net.close_quiet(move listener)
-    std.sys.Net.set_nonblocking(listener, true)?
-    let port = std.sys.Net.local_port(listener)?
     let poll = std.sys.Poll.open()?
     errdefer { let _ = try std.sys.Poll.close(mut poll) }
-    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 0 }, interests(false))?
-    let udp: Option<std.os.Fd> = if protocol == .Utp { .Some(open_udp(mut poll, bind.with_port(port), policy)?) } else { .None }
+    let (listener, udp, address) = open_listeners(mut poll, bind, protocol, policy)?
     Engine {
-        bind: bind.with_port(port), protocol, policy, discovery: move dht, udp: move udp,
-        jobs: [], by_id: move by_id, listener: move listener, poll: move poll,
+        bind: address, protocol, policy, on_loss, discovery: move dht, udp: move udp,
+        jobs: [], by_id: move by_id, listener: .Some(move listener), poll: move poll,
         peers: Vec.new_linear<Peer>(), exchanges: Vec.new_linear<Exchange>(), ranges: Vec.new_linear<WebPipe>()
     }
 }
@@ -69,7 +64,7 @@ pub fn Engine.listen(bind: std.sys.SocketAddr, protocol: PeerProtocol,
 pub fn Engine.close(move engine: Engine) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let Engine { listener, poll, peers, exchanges, ranges, udp, .. } = move engine
     if move udp is .Some(fd) { std.sys.Net.close_quiet(move fd) }
-    std.sys.Net.close_quiet(move listener)
+    if move listener is .Some(fd) { std.sys.Net.close_quiet(move fd) }
     for p in move ranges { close_web(move p) }
     for x in move exchanges { close_exchange(move x) }
     for peer in move peers { close_peer(move peer) }
@@ -194,7 +189,8 @@ priv fn disconnect(mut e: Engine, i: u64) needs { std.sys.Net, std.sys.Poll } {
 priv fn accept(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc, swarmnet.Device }
     fails { std.sys.IoError } {
     for _ in 0..8 {
-        let fd = std.sys.Net.accept_nonblocking(e.listener) catch {
+        let .Some(listener) = e.listener else { return }
+        let fd = std.sys.Net.accept_nonblocking(listener) catch {
             std.sys.IoError { kind: .WouldBlock, .. } => return
             std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ECONNABORTED => continue
             err => fail err
@@ -204,7 +200,8 @@ priv fn accept(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll, std.o
         e.policy.confirm(fd) catch {
             err => {
                 std.sys.Net.close_quiet(move fd)
-                fail err
+                interface_lost(mut e, now, move err)?
+                return
             }
         }
         let addr = remote_addr(fd) catch {
@@ -218,7 +215,15 @@ priv fn accept(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll, std.o
 }
 
 priv fn dial(mut e: Engine, target: Dial, addr: std.sys.SocketAddr, now: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } fails { swarmnet.BindingError } {
+    start_peer(mut e, target, addr, now) catch {
+        std.sys.IoError {} => e.dropped += 1
+        _ => ?
+    }
+}
+
+priv fn start_peer(mut e: Engine, target: Dial, addr: std.sys.SocketAddr, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } fails { std.sys.IoError, swarmnet.BindingError } {
     if !allowed_peer(addr) || addr == e.bind { fail std.sys.io(.Denied, "peer address") }
     if e.peers.len() >= PEER_LIMIT { return }
     for peer in e.peers {
@@ -228,7 +233,7 @@ priv fn dial(mut e: Engine, target: Dial, addr: std.sys.SocketAddr, now: u64)
         dial_utp(mut e, target, addr, now)?
         return
     }
-    let start = e.policy.connect(addr)?
+    let start = e.policy.connect_checked(addr)?
     match move start {
         .Connected { fd } => attach(mut e, move fd, addr, .Some(target), .Handshake, now)?
         .InProgress { fd } => attach(mut e, move fd, addr, .Some(target), .Connecting, now)?
@@ -249,7 +254,8 @@ priv fn update_interest(mut poll: std.sys.Poller, mut peer: Peer) needs { std.sy
     peer.read_paused = paused
 }
 
-priv fn maintain(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } {
+priv fn maintain(mut e: Engine, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } fails { swarmnet.BindingError } {
     e.next_sample = now + SECOND
     let i = e.peers.len()
     while i > 0 {
@@ -300,23 +306,25 @@ priv fn maintain(mut e: Engine, now: u64) needs { std.sys.Net, std.sys.Poll, std
         if tracker_ready(e.jobs[index], now) { tracker_wake(mut e.trackers, index) }
         if !e.jobs[index].active() || e.jobs[index].next_dial > now { continue }
         if e.jobs[index].target is .Some(target) {
-            if (try dial(mut e, Dial { job: index }, target, now)).is_err() { e.dropped += 1 }
+            dial(mut e, Dial { job: index }, target, now)?
             e.jobs[index].next_dial = now + e.jobs[index].retry_seconds * SECOND
             e.jobs[index].retry_seconds = std.num.min(60, e.jobs[index].retry_seconds * 2)
         }
     }
     start_endgames(mut e, now)
-    dial_contacts(mut e, now)
+    dial_contacts(mut e, now)?
 }
 
 priv fn dispatch(mut e: Engine, event: std.sys.PollEvent, now: u64)
-    needs { std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock, swarmnet.Device } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock, swarmnet.Device }
+    fails { std.sys.IoError, swarmnet.BindingError } {
     if event.token.raw >= CONTROL {
         e.notifications.push(event.token.raw - CONTROL)
         return
     }
+    if e.network_held() { return }
     if event.token.raw >= TRACKER_BASE {
-        dispatch_tracker(mut e, event, now)
+        dispatch_tracker(mut e, event, now)?
         return
     }
     if event.token.raw == UDP_TOKEN {
@@ -350,15 +358,27 @@ priv fn dispatch(mut e: Engine, event: std.sys.PollEvent, now: u64)
 
 pub fn Engine.tick(mut e: Engine, timeout_ns: u64)
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Fs, std.sys.Random, swarmnet.Device } fails { std.sys.IoError } {
+    e.notifications.clear()
+    // Unwind first: a failed pin can originate inside a discovery pass
+    // holding indices into the very queues that a hold has to discard.
+    run_turn(mut e, timeout_ns) catch {
+        swarmnet.BindingError { cause } => interface_lost(mut e, std.sys.Clock.now(), move cause)?
+        _ => ?
+    }
+}
+
+priv fn run_turn(mut e: Engine, timeout_ns: u64)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Fs, std.sys.Random, swarmnet.Device }
+    fails { std.sys.IoError, swarmnet.BindingError } {
     let now = std.sys.Clock.now()
     e.event_time = now
-    if now >= e.next_sample && e.policy.pinned() {
-        e.policy.confirm(e.listener)?
-        if e.udp is .Some(fd) { e.policy.confirm(fd)? }
-    }
-    schedule_trackers(mut e, now)
-    if now >= e.next_sample {
-        if e.shutting_down { e.next_sample = now + SECOND } else { maintain(mut e, now) }
+    if now >= e.next_sample && e.policy.pinned() { check_network(mut e, now)? }
+    let online = !e.network_held()
+    if online {
+        schedule_trackers(mut e, now)?
+        if now >= e.next_sample {
+            if e.shutting_down { e.next_sample = now + SECOND } else { maintain(mut e, now)? }
+        }
     }
     settle_endgames(mut e)
     begin_read_turn(mut e.pool)
@@ -367,21 +387,23 @@ pub fn Engine.tick(mut e: Engine, timeout_ns: u64)
         advance_read(mut e)
         advance_write(mut e)
     }
-    if !e.shutting_down && e.pool.repick { schedule_downloads(mut e, now) }
-    e.notifications.clear()
+    if online && !e.shutting_down && e.pool.repick { schedule_downloads(mut e, now) }
     let trackers_ready = e.exchanges.len() < TRACKER_LIMIT && !e.trackers.ready.is_empty()
-    let wait = if working || (!e.shutting_down && (e.pool.repick || trackers_ready)) { 0 }
+    let wait = if working || (online && !e.shutting_down && (e.pool.repick || trackers_ready)) { 0 }
         else { std.num.min(timeout_ns, e.next_sample - now) }
-    if !e.shutting_down && (!e.ranges.is_empty() || !e.web.waiting.is_empty()) {
-        wait = service_web(mut e, now, wait)
+    if online && !e.shutting_down && (!e.ranges.is_empty() || !e.web.waiting.is_empty()) {
+        wait = service_web(mut e, now, wait)?
     }
-    if !e.shutting_down { wait = service_dht(mut e, now, wait) }
-    if e.protocol == .Utp {
+    if online && !e.shutting_down { wait = service_dht(mut e, now, wait)? }
+    if online && e.protocol == .Utp {
         wait = service_datagrams(mut e, now, wait)?
     }
     let n = std.sys.Poll.wait(mut e.poll, mut e.events, .Some(wait))?
     let ready = std.sys.Clock.now()
     e.event_time = ready
+    // A long wait may have crossed the next maintenance deadline. Drop
+    // stale peer readiness before dispatching any of the returned events.
+    if online && ready >= e.next_sample && e.policy.pinned() { check_network(mut e, ready)? }
     for i in 0..n {
         let event = e.events[i]
         dispatch(mut e, event, ready)?

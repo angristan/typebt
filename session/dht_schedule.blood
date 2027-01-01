@@ -91,9 +91,12 @@ priv fn dht_delay(mut d: DhtState, phase: DhtPhase, now: u64) {
     }
 }
 
-priv fn dht_socket(mut e: Engine) -> bool needs { std.sys.Net, std.sys.Poll, swarmnet.Device } {
+priv fn dht_socket(mut e: Engine) -> bool needs { std.sys.Net, std.sys.Poll, swarmnet.Device } fails { swarmnet.BindingError } {
     if e.udp.is_some() { return true }
-    let fd = open_udp(mut e.poll, e.bind, e.policy) catch { std.sys.IoError { .. } => return false }
+    let fd = open_udp(mut e.poll, e.bind, e.policy) catch {
+        std.sys.IoError {} => return false
+        _ => ?
+    }
     let old = std.mem.replace(mut e.udp, .Some(move fd))
     if move old is .Some(unused) { std.sys.Net.close_quiet(move unused) }
     true
@@ -203,7 +206,7 @@ priv fn dht_wait(d: Discovery, now: u64, maximum: u64) -> u64 {
 }
 
 priv fn service_dht(mut e: Engine, now: u64, maximum: u64) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, swarmnet.Device } fails { swarmnet.BindingError } {
     if e.discovery.enabled.is_empty() {
         dht_close_idle(mut e)
         return maximum
@@ -215,7 +218,7 @@ priv fn service_dht(mut e: Engine, now: u64, maximum: u64) -> u64
         e.discovery.sends = 0
         e.discovery.dials = 0
     }
-    if !e.discovery.active.is_empty() { let _ = dht_socket(mut e) }
+    if !e.discovery.active.is_empty() { let _ = dht_socket(mut e)? }
     let count = e.discovery.active.len()
     let wait = maximum
     let remove: Vec<u64> = []
@@ -236,6 +239,6 @@ priv fn service_dht(mut e: Engine, now: u64, maximum: u64) -> u64
         let _ = e.discovery.active.swap_remove(pos) catch { std.NotFound {} => continue }
         e.discovery.due = 0
     }
-    wait = dht_dial(mut e, now, wait)
+    wait = dht_dial(mut e, now, wait)?
     dht_wait(e.discovery, now, wait)
 }

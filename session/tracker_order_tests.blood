@@ -58,6 +58,9 @@ test "long tracker intervals survive lifecycle failures and saturate safely" {
     assert j.next_announce == now + 1800 * SECOND
     completion_failed(mut j, now + 1800 * SECOND)
     assert j.next_announce == now + 1860 * SECOND
+    j.authorized = false
+    completion_failed(mut j, now + SECOND)
+    assert j.next_announce == now + 61 * SECOND
 }
 
 test "tracker wakeups coalesce and rotate across a full library" {

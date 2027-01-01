@@ -72,18 +72,11 @@ priv fn run(config: Config)
     defer {
         signals.close() catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("typebtd: signal cleanup failed") }
     }
-    let engine = session.Engine.listen(config.listen, config.protocol, policy)?
+    let engine = session.Engine.listen(config.listen, config.protocol, policy, .Retry)?
     defer {
         engine.close() catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("typebtd: poll cleanup failed") }
     }
     restore(mut lib, mut engine)?
-    // Only migrate a readable session once the kernel accepted the pin.
-    // No requests, announces or peer handshakes run before the durable save.
-    if policy.pinned() && lib.manifest.interface.is_empty() {
-        lib.manifest.version = 2
-        lib.manifest.interface = "lo"
-        save(mut lib)?
-    }
     let server = open_server(mut engine, config.state, config.http, move keys, move web, config.metrics)?
     defer {
         std.sys.Fs.remove("${config.state}/control.sock") catch {
@@ -106,6 +99,13 @@ priv fn run_control(state: str, mut lib: Library, mut engine: session.Engine,
         std.sys.Fs.remove("$state/endpoint") catch {
             std.sys.IoError { .. } => std.sys.Stdio.eprintln("typebtd: endpoint cleanup failed")
         }
+    }
+    // Both control listeners must be ready before upgrading the session.
+    // No requests, announces or peer handshakes run before the durable save.
+    if engine.interface_required() && lib.manifest.interface.is_empty() {
+        lib.manifest.version = 2
+        lib.manifest.interface = "lo"
+        save(mut lib)?
     }
     std.sys.Stdio.write_out("control http://${server.authority}\nlistening ${engine.bind.text()}\n")?
     while std.sys.Signals.try_recv(signals)?.is_none() {

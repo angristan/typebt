@@ -1,0 +1,272 @@
+namespace typebtd
+
+// Keep real loopback sockets and the real poller; change only the device
+// observation. Linux SO_TYPE = 3 and SOCK_DGRAM = 2 on these targets.
+priv layer MissingUdp: swarmnet.Device needs { swarmnet.Device, std.os.Libc } {
+    fn bound(fd: std.os.Fd) -> i32 fails { std.sys.IoError } {
+        let kind = std.os.get_option(fd, std.os.SOL_SOCKET, 3) catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, "socket type")
+        }
+        if kind == 2 { return 0 }
+        swarmnet.Device.bound(fd)?
+    }
+    ..
+}
+
+priv fn held_snapshot(e: session.Engine, holds: u64 = 1) -> bool needs { std.sys.Clock } fails { std.Malformed } {
+    let now = std.sys.Clock.now()
+    let metrics = e.metrics(now).to_str()?
+    let body = snapshot(e, .Viewer, 1, 0, now).body.to_str()?
+    metrics.contains("typebt_interface_bound 0\n") && metrics.contains("typebt_interface_required 1\n") &&
+        metrics.contains("typebt_interface_holds_total $holds\n") &&
+        metrics.contains("typebt_upload_transfers{state=\"interface\"} 1\n") &&
+        body.contains("\"interface_status\":\"held\"") && body.contains("\"upload_state\":\"interface\"") &&
+        body.contains("\"inspect\":\"sources\"") && body.contains("retry on lo")
+}
+
+priv fn recovery_check(protocol: session.PeerProtocol)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.os.Libc, swarmnet.Device,
+        std.sys.Clock, std.sys.Clock.TestControl }
+    fails { std.sys.IoError, std.Malformed, torrent.Error } {
+    std.sys.Clock.Test.reset()
+    let addr = std.sys.SocketAddr.localhost(0)
+    let p = swarmnet.Policy.require("lo")?
+    let e = session.Engine.listen(addr, protocol, p, .Retry)?
+    defer { let _ = try e.close() }
+    let bound = e.bind
+    let control = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move control)
+    let local = addr.with_port(std.sys.Net.local_port(control)?)
+    e.watch(control, 22)?
+    defer e.unwatch(control)
+    let info = "d4:infod6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:00112233445566778899ee"
+    let job = session.Job.new(torrent.inspect(info)?, "/", .Seed, .None)?
+    job.state = .Seeding
+    job.verified_pieces = 1
+    job.verified_bytes = 1
+    job.rates.up_rate = 123
+    e.add(move job)?
+    let before = std.sys.Net.connect(bound, .None)?
+    defer std.sys.Net.close_quiet(move before)
+    e.tick(0)?
+    assert !e.network_held() && e.interface_bound()
+    std.sys.Clock.Test.advance(std.time.seconds(2))
+    if protocol == .Utp {
+        provide { MissingUdp } { e.tick(0)? }
+    } else {
+        provide { FailDevice(.Resolve) } { e.tick(0)? }
+    }
+    assert e.network_held() && !e.interface_bound() && e.interface_required()
+    assert held_snapshot(e)?
+    assert e.jobs[0].verified_bytes == 1 && e.jobs[0].rates.up_rate == 0
+    std.sys.Net.set_nonblocking(before, true)?
+    let data = std.bytes.Bytes.new()
+    assert std.sys.Net.recv_upto(before, mut data, 32)? == 0
+
+    // A held session must still deliver control events without advancing
+    // an expired network retry or acquiring a different port.
+    let client = std.sys.Net.connect(local, .None)?
+    defer std.sys.Net.close_quiet(move client)
+    e.tick(0)?
+    assert e.network_held() && e.notifications.contains(22)
+    let accepted = std.sys.Net.accept_nonblocking(control)?
+    defer std.sys.Net.close_quiet(move accepted)
+    std.sys.Net.send(accepted, "ok")?
+    assert std.sys.Net.recv_upto(client, mut data, 2)? == 2 && std.bytes.eq(data, "ok")
+    if protocol == .Utp {
+        let busy = p.datagram(bound)?
+        defer std.sys.Net.close_quiet(move busy)
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        e.tick(0)?
+        assert e.network_held() && held_snapshot(e)?
+        // A failed UDP retry cannot leave TCP listening by itself.
+        let free = p.listen(bound)?
+        std.sys.Net.close_quiet(move free)
+    }
+    std.sys.Clock.Test.advance(std.time.seconds(2))
+    provide { FailDevice(.Pin) } { e.tick(0)? }
+    assert e.network_held() && held_snapshot(e)?
+    std.sys.Clock.Test.advance(std.time.seconds(2))
+    e.tick(0)?
+    assert e.interface_bound() && e.bind == bound
+    let after = std.sys.Net.connect(bound, .None)?
+    defer std.sys.Net.close_quiet(move after)
+    e.tick(0)?
+    let metrics = e.metrics(std.sys.Clock.now()).to_str()?
+    assert metrics.contains("typebt_interface_holds_total 1\n")
+    assert metrics.contains("typebt_interface_bound 1\n")
+    assert metrics.contains("typebt_upload_transfers{state=\"interface\"} 0\n")
+    assert e.jobs[0].verified_pieces == 1 && e.jobs[0].state == .Seeding
+    if protocol == .Utp {
+        provide { MissingUdp } {
+            std.sys.Clock.Test.advance(std.time.seconds(2))
+            e.tick(0)?
+        }
+        assert e.network_held()
+        e.drain(500_000_000)?
+    }
+}
+
+test "an interface hold closes swarm sockets, preserves control and rebinds the complete listener set" {
+    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live } {
+        provide { std.sys.Clock.Test } {
+            if std.os.linux() {
+                recovery_check(.Tcp)?
+                recovery_check(.Utp)?
+            } else {
+                assert (try swarmnet.Policy.require("lo")).is_err()
+            }
+        }
+    }
+}
+
+priv fn request_from(listener: std.os.Fd, expected: str) -> std.os.Fd
+    needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Net.accept_nonblocking(listener)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let req = std.bytes.Bytes.new()
+    for _ in 0..8 {
+        if std.sys.Net.recv_upto(fd, mut req, 2048)? == 0 { break }
+        if req.to_str()?.contains("\r\n\r\n") { break }
+    }
+    assert req.to_str()?.contains(expected)
+    move fd
+}
+
+test "private transfers lose authorization until the recovered tracker approves a fresh start" {
+    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live } {
+        if !std.os.linux() { assert (try swarmnet.Policy.require("lo")).is_err(); return }
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.reset()
+            let addr = std.sys.SocketAddr.localhost(0)
+            let tracker = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move tracker)
+            std.sys.Net.set_nonblocking(tracker, true)?
+            let url = "http://127.0.0.1:${std.sys.Net.local_port(tracker)?}/announce"
+            let info = "d6:lengthi1e4:name1:x12:piece lengthi1e6:pieces20:001122334455667788997:privatei1ee"
+            let m = torrent.inspect("d8:announce${url.len()}:${url}4:info${info}e")?
+            let j = session.Job.new(move m, "/", .Seed, .None)?
+            j.tracking = true
+            j.state = .Seeding
+            j.verified_bytes = 1
+            j.verified_pieces = 1
+            let e = session.Engine.listen(addr, .Tcp, swarmnet.Policy.require("lo")?, .Retry)?
+            defer { let _ = try e.close() }
+            e.add(move j)?
+            let reply = "d8:intervali120e5:peers0:e"
+            for turn in 0..2 {
+                for _ in 0..4 { e.tick(1_000_000)? }
+                let fd = request_from(tracker, "event=started")?
+                defer std.sys.Net.close_quiet(move fd)
+                assert !e.jobs[0].active() && !e.jobs[0].authorized
+                std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nContent-Length: ${reply.len()}\r\n\r\n$reply")?
+                for _ in 0..4 { e.tick(1_000_000)? }
+                assert e.jobs[0].active() && e.jobs[0].tracker_success == turn + 1
+                std.sys.Clock.Test.advance(std.time.seconds(2))
+                provide { FailDevice(.Readback) } { e.tick(0)? }
+                assert e.network_held() && !e.jobs[0].active() && held_snapshot(e, turn + 1)?
+                std.sys.Clock.Test.advance(std.time.seconds(3))
+                if turn == 1 {
+                    // Pause after the device itself returns but before any
+                    // listener has rebound. No stop may open its own socket.
+                    e.stop_tracking(0)
+                    e.suspend(0)
+                    e.tick(0)?
+                    assert e.interface_bound() && e.jobs[0].state == .Paused
+                    let incoming = try std.sys.Net.accept_nonblocking(tracker)
+                    if move incoming is .Ok(sock) {
+                        std.sys.Net.close_quiet(move sock)
+                        assert false
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn interrupt_magnet(mut e: session.Engine, endpoint: std.sys.SocketAddr)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.os.Libc, swarmnet.Device,
+        std.sys.Clock, std.sys.Clock.TestControl }
+    fails { std.sys.IoError, std.Malformed, torrent.Error } {
+    let link = torrent.parse_magnet("magnet:?xt=urn:btih:0000000000000000000000000000000000000000")?
+    let f = session.MagnetFetch.open(mut e, 77, move link, endpoint)?
+    defer f.close(mut e)
+    std.sys.Clock.Test.advance(std.time.seconds(1))
+    provide { MissingUdp } { e.tick(0)? }
+    assert e.network_held() && held_snapshot(e)?
+    let result: Option<Option<Vec<u8>>> = try f.advance(mut e)
+    assert result.is_none()
+}
+
+test "DHT and HTTP retry on a new binding while an interrupted magnet sends no handshake" {
+    provide { std.sys.Host, std.os.Libc, storage.PublishPosix, swarmnet.Device.Live } {
+        if !std.os.linux() { assert (try swarmnet.Policy.require("lo")).is_err(); return }
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.reset()
+            let tmp = std.r#test.TempDir.new_in("/tmp", "typebt-bind")?
+            defer tmp.close_quiet()
+            let addr = std.sys.SocketAddr.localhost(0)
+            let mirror = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move mirror)
+            std.sys.Net.set_nonblocking(mirror, true)?
+            let endpoint = addr.with_port(std.sys.Net.local_port(mirror)?)
+            let node = swarmnet.Policy.local().datagram(addr)?
+            defer std.sys.Net.close_quiet(move node)
+            let node_addr = addr.with_port(std.sys.Net.local_port(node)?)
+            let url = "http://${endpoint.text()}/x"
+            let raw = std.bytes.Bytes.new()
+            raw.push_str("d4:infod6:lengthi4e4:name1:x12:piece lengthi4e6:pieces20:")
+            raw.push_bytes(std.crypto.sha1("abcd"))
+            raw.push_str("e8:url-list${url.len()}:${url}e")
+            let m = torrent.inspect_with(raw, torrent.InspectOptions { web_seeds: true })?
+            let e = session.Engine.listen(addr, .Tcp, swarmnet.Policy.require("lo")?, .Retry)?
+            defer { let _ = try e.close() }
+            let j = session.Job.new(move m, tmp.path(), .Download, .None)?
+            j.use_web_seed()?
+            j.use_dht(node_addr.text(), e.bind)?
+            for _ in 0..32 { if j.state == .Checking { j.step_verify()? } }
+            assert j.state == .Downloading && !j.ready_to_publish()
+            e.add(move j)?
+            for _ in 0..4 { e.tick(1_000_000)? }
+            let old = request_from(mirror, "Range: bytes=0-3")?
+            defer std.sys.Net.close_quiet(move old)
+            let frame = std.bytes.Bytes.new()
+            let first = std.sys.Net.recv_from(node, mut frame, 4096)?
+            assert first.addr == e.bind && frame.len() > 0
+            assert e.metrics(std.sys.Clock.now()).to_str()?.contains("typebt_download_reserved_bytes 4\n")
+            interrupt_magnet(mut e, endpoint)?
+            let peer = std.sys.Net.accept_nonblocking(mirror)?
+            defer std.sys.Net.close_quiet(move peer)
+            std.sys.Net.set_nonblocking(peer, true)?
+            frame.clear()
+            assert std.sys.Net.recv_upto(peer, mut frame, 68)? == 0
+            assert std.sys.Net.recv_upto(old, mut frame, 68)? == 0
+            assert e.metrics(std.sys.Clock.now()).to_str()?.contains("typebt_download_reserved_bytes 0\n")
+            assert e.jobs[0].web.failures == 0 && e.jobs[0].dht.timeouts == 0
+            for _ in 0..3 {
+                std.sys.Clock.Test.advance(std.time.seconds(2))
+                provide { FailDevice(.Pin) } { e.tick(0)? }
+                assert e.network_held()
+                assert e.jobs[0].web.requests == 1 && e.jobs[0].dht.queries == 1
+            }
+            std.sys.Clock.Test.advance(std.time.seconds(2))
+            for _ in 0..4 { e.tick(1_000_000)? }
+            let next = request_from(mirror, "Range: bytes=0-3")?
+            defer std.sys.Net.close_quiet(move next)
+            let second = std.sys.Net.recv_from(node, mut frame, 4096)?
+            assert second.addr == first.addr && e.jobs[0].dht.queries == 2
+            std.sys.Net.send(next, "HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 0-3/4\r\nConnection: close\r\n\r\nabcd")?
+            for _ in 0..32 {
+                if e.jobs[0].ready_to_publish() { break }
+                e.tick(1_000_000)?
+            }
+            assert e.jobs[0].ready_to_publish() && e.jobs[0].web.requests == 2
+            for _ in 0..32 {
+                if !e.jobs[0].ready_to_publish() { break }
+                e.jobs[0].publish_and_seed()
+            }
+            assert e.jobs[0].state == .Seeding && std.sys.Fs.read_text(tmp.join("x")?)? == "abcd"
+        }
+    }
+}

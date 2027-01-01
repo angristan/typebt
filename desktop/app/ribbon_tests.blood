@@ -34,6 +34,89 @@ test "snapshot, diagnosis, units and selection follow verified data" {
     assert s.selected.is_empty()
 }
 
+test "empty viewer shows live swarm retries alongside notices and clears them on recovery" {
+    let body = r#"{"sequence":7,"observed_ms":12345,"read_only":false,"interface":"lo","interface_status":"held","transfers":[]}"#
+    let assert .Some(held) = decode(body)
+    let s = State { viewer: true, notice: "Action failed" }
+    let scene = ui.Scene.open<Msg>(256, 960.0, 640.0)
+    let shell = ui.FakeShell {}
+    let main = ui.key("root").child("main")
+    let retry = main.child("held").child("retry")
+    let bound = ui.key("root").child("rail").child("session").child("bound")
+    accept(mut s, held.clone(), 10)
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert s.online && s.data.read_only && !writable(s)
+    assert scene.rect_of(retry).is_some() && scene.rect_of(bound).is_none()
+    assert scene.rect_of(main.child("notice")).is_some() && s.notice == "Action failed"
+    receive(mut s, interpret("401", "", "fixture", Request {}), 20)
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert !s.online && s.connection.contains("Token rejected")
+    assert scene.rect_of(retry).is_none()
+    accept(mut s, move held, 5_000_000_011)
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert scene.rect_of(retry).is_none() && s.connection.contains("Snapshot unchanged")
+    let assert .Some(live) = decode(body.replace("held", "bound").replace("12345", "12346"))
+    accept(mut s, move live, 5_000_000_012)
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert scene.rect_of(retry).is_none() && scene.rect_of(bound).is_some()
+    let assert .Some(legacy) = decode(example())
+    accept(mut s, move legacy, 5_000_000_013)
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert scene.rect_of(retry).is_none() && scene.rect_of(bound).is_none()
+}
+
+test "a pending magnet hides the last binding and only displays known interface failures" {
+    let s = fixture()
+    s.data.interface = "lo"
+    s.data.interface_status = "bound"
+    let link = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+    let scene = ui.Scene.open<Msg>(256, 960.0, 640.0)
+    let shell = ui.FakeShell {}
+    let bound = ui.key("root").child("rail").child("session").child("bound")
+    update(mut s, .Open(.AddForm))
+    update(mut s, .Mode(false))
+    update(mut s, .Metadata(link.clone()))
+    let now: u64 = 10
+    for failure in ["Retry the magnet when the required interface is available.",
+        "Interface lost. Retry the magnet after reconnection."] {
+        s.writing = true
+        scene.invalidate()
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+        assert s.online && !s.data.read_only && scene.rect_of(bound).is_none()
+        let req = Request { path: "transfers" }
+        let body = "{\"error\":\"$failure\"}"
+        now += 6_000_000_000
+        receive(mut s, interpret("503", body, "fixture", req), now)
+        assert s.notice == failure && !s.online && !s.writing
+        assert magnet_error("$failure $link").contains("unconfirmed")
+        let snap = s.data.clone()
+        snap.observed_ms += 1
+        accept(mut s, move snap, now + 1)
+        scene.invalidate()
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+        assert scene.rect_of(bound).is_some() && s.notice == failure && writable(s)
+    }
+}
+
+test "interface hold preserves local actions and routes daemon diagnosis to discovery" {
+    let fields = r#""heading":"Swarm on hold","inspect":"sources","upload_state":"interface","reason":"Waiting for lo.""#
+    let body = example().replace(r#""reason":"Receiving blocks""#, fields)
+    let assert .Some(snap) = decode(body.replace(r#""sequence":7"#, r#""sequence":7,"interface":"lo","interface_status":"held""#))
+    let s = State {}
+    accept(mut s, move snap, 10)
+    assert writable(s) && s.data.interface == "lo"
+    let row = s.data.transfers[0]
+    assert diagnosis(row) == "Swarm on hold" && row.reason == "Waiting for lo."
+    let assert .Some(target) = inspection(row.inspect)
+    let (_, panel) = move target
+    update(mut s, .Open(move panel))
+    assert s.panel is .Trackers && s.queued.is_none()
+}
+
 test "read only and stale snapshots disable writes; removal is bound to the displayed hash" {
     let s = fixture()
     let id = s.selected.clone()
