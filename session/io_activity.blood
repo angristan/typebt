@@ -41,23 +41,46 @@ priv fn older(now: u64, started: u64, previous: Option<u64>) -> Option<u64> {
     .Some(std.num.max(previous ?? 0, elapsed))
 }
 
-// Count an asynchronous fill once even if several peers are waiting on
-// it. Writes still own the entire payload until all its spans have synced.
-priv fn storage_activity(pool: Pool, generation: Option<u64>, now: u64) -> IoActivity {
-    let io = IoActivity {}
+// Count a fill once even when several peers are waiting on it. A write
+// owns the entire payload until all its spans have synced.
+priv fn queued_work(pool: Pool, now: u64) -> Observations {
+    let batch = Observations { now }
     for read in pool.reads {
-        if generation is .Some(g) && read.key >> 32 != g { continue }
-        io.reads += 1
-        io.unread_bytes += read.size - read.cursor.bytes_read()
-        io.oldest_read_ms = older(now, read.started, io.oldest_read_ms)
+        let slot = batch.live.ensure(read.key >> 32, Activity {})
+        let rows = batch.live.values_view_mut()
+        rows[slot].io.reads += 1
+        rows[slot].io.unread_bytes += read.size - read.cursor.bytes_read()
+        rows[slot].io.oldest_read_ms = older(now, read.started, rows[slot].io.oldest_read_ms)
     }
     for write in pool.writes {
-        if generation is .Some(g) && write.key >> 32 != g { continue }
-        io.writes += 1
-        io.uncommitted_bytes += write.size
-        io.oldest_write_ms = older(now, write.started, io.oldest_write_ms)
+        let slot = batch.live.ensure(write.key >> 32, Activity {})
+        let rows = batch.live.values_view_mut()
+        rows[slot].io.writes += 1
+        rows[slot].io.uncommitted_bytes += write.size
+        rows[slot].io.oldest_write_ms = older(now, write.started, rows[slot].io.oldest_write_ms)
     }
-    io
+    batch
+}
+
+priv fn max_age(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let .Some(ms) = b else { return a }
+    .Some(std.num.max(ms, a ?? 0))
+}
+
+priv fn io_totals(o: Observations) -> IoActivity {
+    let all = IoActivity {}
+    for a in o.live.values_view() {
+        all.pending_bytes += a.io.pending_bytes
+        all.buffered_bytes += a.io.buffered_bytes
+        all.pending_proofs += a.io.pending_proofs
+        all.reads += a.io.reads
+        all.unread_bytes += a.io.unread_bytes
+        all.oldest_read_ms = max_age(all.oldest_read_ms, a.io.oldest_read_ms)
+        all.writes += a.io.writes
+        all.uncommitted_bytes += a.io.uncommitted_bytes
+        all.oldest_write_ms = max_age(all.oldest_write_ms, a.io.oldest_write_ms)
+    }
+    all
 }
 
 // A partial send may leave part of the header or a subsequent control

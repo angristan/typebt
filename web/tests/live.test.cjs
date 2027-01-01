@@ -342,6 +342,7 @@ test('real daemon: cancel a pending magnet, then verify a fresh download',async 
   await viewer.locator('#rows button').first().click();
   const details=viewer.locator('.io-observation');
   await details.getByText(/verified read .* ago/).waitFor();
+  await viewer.locator('.finding h3').filter({hasText:/No interested peers|Peer discovery/}).waitFor();
   assert.match(await details.innerText(),/upload .* ago/);
   assert.equal((await viewer.locator('.finding').innerText()).match(/request [^·\n]*? ago/gi)?.length,1);
   assert.ok(await viewer.locator('#act').isDisabled());

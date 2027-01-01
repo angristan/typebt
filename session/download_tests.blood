@@ -8,7 +8,9 @@ test "choke drops every unsent request and finishes only a partial frame" {
             assert f.pending.push(b)
             f.tx.push_bytes(wire.encode(.Request(b)))
         }
+        assert queued_requests(f) == 3 - sent / REQUEST_FRAME
         choke(mut f)
+        assert queued_requests(f) == 0
         assert f.choked && f.pending.len() == 0
         assert f.tx.len() - f.sent == (REQUEST_FRAME - sent % REQUEST_FRAME) % REQUEST_FRAME
         assert f.retired.len() == 3
@@ -44,6 +46,7 @@ test "Fast chokes preserve exactly the requests started on the stream" {
         let count = (sent + REQUEST_FRAME - 1) / REQUEST_FRAME
         explicit_choke(mut f)?
         assert f.choked && f.pending.len() == count
+        assert queued_requests(f) == count - sent / REQUEST_FRAME
         assert f.retry.len() == 3 - count && f.retired.is_empty()
         assert f.tx.len() - f.sent == (REQUEST_FRAME - sent % REQUEST_FRAME) % REQUEST_FRAME
         explicit_choke(mut f)?

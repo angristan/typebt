@@ -18,13 +18,19 @@ priv fn row(mut out: std.bytes.Bytes, j: session.Job, a: session.Activity, port:
     out.push_str(",\"format\":\"${j.meta.format.label()}\"")
     if j.meta.format != .V1 { out.push_str(",\"info_hash_v2\":\"${std.enc.hex_str(j.meta.layout_hash)}\"") }
     out.push_str(",\"state\":\"${j.state.label()}\",\"reason\":")
-    std.json.push_str(mut out, j.reason(a))
+    let d = j.diagnosis(a)
+    std.json.push_str(mut out, d.reason)
+    out.push_str(",\"heading\":")
+    std.json.push_str(mut out, d.heading)
+    out.push_str(",\"inspect\":\"${d.inspect}\"")
+    if !d.upload_state.is_empty() { out.push_str(",\"upload_state\":\"${d.upload_state}\"") }
     out.push_str(",\"size\":${j.meta.total},\"verified_bytes\":${j.verified_bytes},\"verified_pieces\":${j.verified_pieces}")
     out.push_str(",\"pieces\":${j.meta.piece_count()},\"piece_length\":${j.meta.piece_length},\"listen_port\":$port")
     out.push_str(",\"up_rate\":${j.rates.up_rate},\"down_rate\":${j.rates.down_rate}")
     out.push_str(",\"uploaded\":${j.rates.uploaded},\"downloaded\":${j.rates.downloaded}")
     out.push_str(",\"peers\":${a.peers.len()},\"interested\":${a.interested},\"unchoked\":${a.unchoked}")
     out.push_str(",\"pending\":${a.pending},\"outstanding\":${a.outstanding},\"connecting\":${a.connecting}")
+    if a.download_queued > 0 { out.push_str(",\"download_queued\":${a.download_queued}") }
     if a.io.observed() || !a.peers.is_empty() {
         out.push_str(",\"io\":")
         out.push_str(std.json.encode(a.io))
@@ -68,10 +74,11 @@ priv fn row(mut out: std.bytes.Bytes, j: session.Job, a: session.Activity, port:
 
 priv fn snapshot(e: session.Engine, access: Access, sequence: u64, observed_ms: u64, now: u64) -> Reply {
     let body = std.bytes.Bytes.with_capacity(128 + 768 * e.jobs.len())
+    let batch = e.observations(now, true)
     body.push_str("{\"sequence\":$sequence,\"observed_ms\":$observed_ms,\"read_only\":${access == .Viewer},\"transfers\":[")
     for i in 0..e.jobs.len() {
         if i != 0 { body.push_byte(',') }
-        row(mut body, e.jobs[i], e.activity(i, now), e.bind.port(), e.jobs.len() <= 64)
+        row(mut body, e.jobs[i], batch.take(e.jobs[i]), e.bind.port(), e.jobs.len() <= 64)
         if body.len() >= RESPONSE_LIMIT { return problem(503, "Snapshot size limit exceeded.") }
     }
     body.push_str("]}")

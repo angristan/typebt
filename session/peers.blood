@@ -51,6 +51,8 @@ priv linear struct Peer {
 
 priv struct ChannelState {
     rates: Rates
+    last_upload: Option<u64> = .None
+    last_download: Option<u64> = .None
     token: u64 = 0
     waiting: Option<u64> = .None
     fetch: Fetch = Fetch {}
@@ -259,7 +261,8 @@ priv fn frames(mut peer: Peer, mut jobs: Vec<Job>, by_id: std.SecureMap<str, u64
 
 priv fn credit(mut c: ChannelState, mut j: Job, n: u64) needs { std.sys.Clock } {
     if n == 0 { return }
-    j.activity_times.upload = .Some(std.sys.Clock.now())
+    c.last_upload = .Some(std.sys.Clock.now())
+    j.activity_times.upload = c.last_upload
     c.rates.uploaded += n
     j.rates.uploaded += n
 }

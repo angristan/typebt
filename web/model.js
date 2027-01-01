@@ -61,6 +61,9 @@ function validIO(io){
 function transfer(t){
   if(!/^[a-f0-9]+$/i.test(t.id)||typeof t.id!=='string'||!states.has(t.state)||
     !['name','reason','tracker_status'].every(k=>typeof t[k]==='string')||
+    ((t.heading!==undefined||t.inspect!==undefined)&&
+      (typeof t.heading!=='string'||!t.heading.trim()||!['peers','files','sources'].includes(t.inspect)))||
+    (t.upload_state!==undefined&&typeof t.upload_state!=='string')||
     typeof t.private_torrent!=='boolean'||(t.pex!==undefined&&typeof t.pex!=='boolean')||
     (t.pex&&(t.private_torrent||!integers(t,['pex_received','pex_sent','pex_dials'])))||
     (t.dht!==undefined&&typeof t.dht!=='boolean')||
@@ -129,6 +132,12 @@ function samples(id){
 function explain(t){
   const files=title=>[title,'Review files',3];
   const peers=title=>[title,'Inspect peers',1];
+  if(t.heading){
+    if(t.inspect==='files')return files(t.heading);
+    if(t.inspect==='peers')return peers(t.heading);
+    return [t.heading,'Inspect sources',2];
+  }
+  // Older daemons supply only the explanatory text and counters.
   switch(t.state){
     case 'error':return files('Transfer error');
     case 'paused':return files('Transfer paused');

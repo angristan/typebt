@@ -26,49 +26,101 @@ pub struct Activity {
     pub interested: u64 = 0
     pub pending: u64 = 0
     pub outstanding: u64 = 0
+    pub download_queued: u64 = 0
     pub connecting: u64 = 0
     pub unchoked: u64 = 0
+    priv connected: u64 = 0
+    priv sending: bool = false
+    priv receiving: bool = false
 }
 
-pub fn Engine.activity(e: Engine, index: u64, now: u64) -> Activity {
-    let a = Activity { io: storage_activity(e.pool, .Some(e.jobs[index].generation), now) }
-    let times = e.jobs[index].activity_times
-    a.io.request_age_ms = age_ms(now, times.request)
-    a.io.upload_age_ms = age_ms(now, times.upload)
-    a.io.read_age_ms = age_ms(now, times.read)
-    for p in e.peers {
-        if p.job != .Some(index) || p.phase == .Closing { continue }
-        if p.phase != .Ready {
-            a.connecting += 1
-            continue
-        }
-        let c = p.data
-        if c.interested { a.interested += 1 }
-        if c.unchoked && c.interested { a.unchoked += 1 }
-        let pending = c.blocks.len() + if c.payload_end > c.sent { 1 } else { 0 }
-        let pending_bytes = peer_queue(mut a.io, c)
-        a.pending += pending
-        a.outstanding += c.fetch.pending.len()
-        let transport = "tcp"
-        let retries: u64 = 0
-        let rtt: u64 = 0
-        let cwnd: u64 = 0
-        if p.stream is .Utp { connection } {
-            transport = "utp"
-            retries = connection.view().retransmissions()
-            rtt = connection.view().rtt_us()
-            cwnd = connection.view().congestion_window()
-        }
-        a.peers.push(PeerInfo {
-            source: if p.direction == .Inbound { "inbound" } else { source_label(p.origin) },
-            transport: move transport, retransmissions: retries, utp_rtt_us: rtt, utp_window: cwnd,
-            protocol: if c.v2 { "v2" } else { "v1" },
-            address: p.addr.text(), direction: if p.direction == .Inbound { "inbound" } else { "outbound" },
-            interested: c.interested, unchoked: c.unchoked, pending, pending_bytes,
-            up_rate: c.rates.up_rate, down_rate: c.rates.down_rate,
-            uploaded: c.rates.uploaded, downloaded: c.rates.downloaded
-        })
+// Entries exist only for generations with peers or unfinished storage
+// work. An idle library does not need a peer scan per transfer.
+pub struct Observations {
+    priv live: Map<u64, Activity> = Map.new()
+    priv now: u64
+}
+
+// A job's sampled rates can include disconnected peers and HTTP bodies.
+// Only report progress for a live channel that still has demand.
+priv fn recent(now: u64, event: Option<u64>) -> bool {
+    let .Some(at) = event else { return false }
+    at <= now && now - at < SECOND
+}
+
+// Fetch.tx holds only whole Request frames. A partial frame still needs
+// transport capacity. A choke or endgame loss can retire the last frame
+// while its suffix is being flushed, in which case pending is empty.
+priv fn queued_requests(f: Fetch) -> u64 {
+    std.num.min(f.pending.len(), f.tx.len() / REQUEST_FRAME - f.sent / REQUEST_FRAME)
+}
+
+priv fn channel_activity(mut a: Activity, c: ChannelState, now: u64) -> (u64, u64) {
+    a.connected += 1
+    if c.interested {
+        a.interested += 1
+        if c.unchoked { a.unchoked += 1 }
     }
+    // Choked peers can use Allowed Fast grants without an Interested frame.
+    if (c.interested || (!c.unchoked && !c.grants.is_empty())) && recent(now, c.last_upload) {
+        a.sending = true
+    }
+    let queued = queued_requests(c.fetch)
+    a.download_queued += queued
+    if c.fetch.pending.len() > queued && recent(now, c.last_download) { a.receiving = true }
+    let pending = c.blocks.len() + if c.payload_end > c.sent { 1 } else { 0 }
+    a.pending += pending
+    a.outstanding += c.fetch.pending.len()
+    (pending, peer_queue(mut a.io, c))
+}
+
+priv fn observe_peer(mut a: Activity, p: Peer, now: u64, details: bool) {
+    if p.phase != .Ready {
+        a.connecting += 1
+        return
+    }
+    let c = p.data
+    let (pending, pending_bytes) = channel_activity(mut a, c, now)
+    if !details { return }
+    let transport = "tcp"
+    let retries: u64 = 0
+    let rtt: u64 = 0
+    let cwnd: u64 = 0
+    if p.stream is .Utp { connection } {
+        transport = "utp"
+        retries = connection.view().retransmissions()
+        rtt = connection.view().rtt_us()
+        cwnd = connection.view().congestion_window()
+    }
+    a.peers.push(PeerInfo {
+        source: if p.direction == .Inbound { "inbound" } else { source_label(p.origin) },
+        transport: move transport, retransmissions: retries, utp_rtt_us: rtt, utp_window: cwnd,
+        protocol: if c.v2 { "v2" } else { "v1" },
+        address: p.addr.text(), direction: if p.direction == .Inbound { "inbound" } else { "outbound" },
+        interested: c.interested, unchoked: c.unchoked, pending, pending_bytes,
+        up_rate: c.rates.up_rate, down_rate: c.rates.down_rate,
+        uploaded: c.rates.uploaded, downloaded: c.rates.downloaded
+    })
+}
+
+pub fn Engine.observations(e: Engine, now: u64, details: bool) -> Observations {
+    let batch = queued_work(e.pool, now)
+    for p in e.peers {
+        if p.phase == .Closing { continue }
+        let .Some(index) = p.job else { continue }
+        let slot = batch.live.ensure(e.jobs[index].generation, Activity {})
+        let rows = batch.live.values_view_mut()
+        observe_peer(mut rows[slot], p, now, details)
+    }
+    batch
+}
+
+/// Consume each generation once, moving the peer list into its snapshot row.
+pub fn Observations.take(mut o: Observations, j: Job) -> Activity {
+    let a = o.live.take_or(j.generation, Activity {})
+    a.io.request_age_ms = age_ms(o.now, j.activity_times.request)
+    a.io.upload_age_ms = age_ms(o.now, j.activity_times.upload)
+    a.io.read_age_ms = age_ms(o.now, j.activity_times.read)
     a
 }
 
@@ -83,55 +135,6 @@ priv fn duration(ms: u64) -> str {
 priv fn idle_reason(message: str, io: IoActivity) -> str {
     let .Some(age) = io.request_age_ms else { return message.clone() }
     "$message Last upload request ${duration(age)} ago."
-}
-
-pub fn Job.reason(j: Job, a: Activity) -> str {
-    match j.state {
-        .Paused => return "Paused by the operator."
-        .Checking => return "Checking local data before sharing any pieces."
-        .Error => return j.failure.clone()
-        .Complete => return "All pieces verified and published."
-        .Downloading | .Seeding => {}
-    }
-    if !j.active() { return "Waiting for the private tracker before connecting." }
-    if j.state == .Downloading {
-        if j.ready_to_publish() { return "Verifying the complete download before publication." }
-        if j.web.phase == .Fetching { return "Fetching a byte range from an HTTP web seed." }
-        if j.web.pending > 0 { return "Verifying pieces from an HTTP web seed." }
-        if a.io.writes > 0 { return "Checking and saving received pieces before sharing them." }
-        if a.peers.is_empty() && j.web.phase == .Exhausted { return "All web seeds failed verification. Waiting for another source." }
-        if a.peers.is_empty() && j.web.phase == .Backoff { return "No web seed answered successfully. Waiting to retry." }
-        if a.peers.is_empty() && j.web.phase == .Waiting { return "Waiting for a web seed download slot." }
-    }
-    if a.peers.is_empty() {
-        if a.connecting > 0 { return "Waiting for a peer handshake." }
-        if j.tracker_failure > 0 && !j.authorized { return "Tracker unavailable. Peer demand is unknown." }
-        if j.dht.phase == .Looking { return "Looking for peers through the DHT." }
-        if j.dht.phase == .Unavailable { return "Cannot bind the DHT port. Waiting to retry." }
-        if j.target.is_some() { return "Waiting for the configured peer to connect." }
-        return idle_reason("No connected peers. Demand is unknown.", a.io)
-    }
-    if j.rates.up_rate == 0 {
-        if a.io.reads > 0 {
-            if a.io.oldest_read_ms is .Some(ms) && ms >= 1000 {
-                return "Reading and checking data for upload. Oldest read started ${duration(ms)} ago."
-            }
-            return "Reading and checking data for upload."
-        }
-        if a.io.buffered_bytes > 0 { return "Waiting for the local transport to accept more upload data." }
-        if a.io.pending_proofs > 0 && a.pending == 0 { return "Preparing requested Merkle proofs." }
-    }
-    if j.state == .Downloading {
-        if j.rates.down_rate > 0 { return "Receiving blocks and verifying each finished piece." }
-        if a.outstanding > 0 { return "Waiting for ${a.outstanding} requested blocks." }
-        if j.rates.up_rate > 0 { return "Uploading verified pieces while waiting for more data." }
-        return "Waiting for a peer with a missing piece to unchoke us."
-    }
-    if j.rates.up_rate > 0 { return "Sending verified pieces." }
-    if a.pending > 0 { return "${a.pending} upload requests are pending." }
-    if a.interested == 0 { return idle_reason("No connected peer currently wants pieces.", a.io) }
-    if a.unchoked == 0 { return "Interested peers are waiting for an upload slot." }
-    idle_reason("Peers have upload slots but no requests are pending.", a.io)
 }
 
 // Gauges are derived from live state. Counters survive removal until shutdown.
@@ -200,8 +203,27 @@ pub fn Engine.metrics(e: Engine, now: u64) -> std.bytes.Bytes {
     let paused: u64 = 0
     let errors: u64 = 0
     let complete: u64 = 0
+    let batch = e.observations(now, false)
+    let io = io_totals(batch)
+    let states = Map.new<str, u64>()
+    let interested: u64 = 0
+    let pending: u64 = 0
+    let outstanding: u64 = 0
+    let queued: u64 = 0
+    for a in batch.live.values_view() {
+        interested += a.interested
+        pending += a.pending
+        outstanding += a.outstanding
+        queued += a.download_queued
+    }
     for j in e.jobs {
         tally(mut totals, j)
+        if j.state == .Seeding || j.state == .Downloading {
+            let a = batch.live.take_or(j.generation, Activity {})
+            let slot = states.ensure(upload_label(upload_state(j, a)), 0)
+            let counts = states.values_view_mut()
+            counts[slot] += 1
+        }
         match j.state {
             .Checking => checking += 1
             .Seeding => seeding += 1
@@ -213,10 +235,6 @@ pub fn Engine.metrics(e: Engine, now: u64) -> std.bytes.Bytes {
     }
     let incoming: u64 = 0
     let outgoing: u64 = 0
-    let interested: u64 = 0
-    let pending: u64 = 0
-    let io = storage_activity(e.pool, .None, now)
-    let outstanding: u64 = 0
     let utp: u64 = 0
     let closing: u64 = 0
     let retries = e.datagrams.retries
@@ -230,16 +248,12 @@ pub fn Engine.metrics(e: Engine, now: u64) -> std.bytes.Bytes {
         if p.phase != .Ready { continue }
         if p.direction == .Inbound { incoming += 1 } else { outgoing += 1 }
         if p.stream is .Utp { .. } { utp += 1 }
-        if p.data.interested { interested += 1 }
-        pending += p.data.blocks.len()
-        let _ = peer_queue(mut io, p.data)
-        if p.data.payload_end > p.data.sent { pending += 1 }
-        outstanding += p.data.fetch.pending.len()
     }
     out.push_str("# HELP typebt_transfers Current transfers by state.\n# TYPE typebt_transfers gauge\n")
     out.push_str("typebt_transfers{state=\"checking\"} $checking\ntypebt_transfers{state=\"seeding\"} $seeding\n")
     out.push_str("typebt_transfers{state=\"downloading\"} $downloading\ntypebt_transfers{state=\"paused\"} $paused\n")
     out.push_str("typebt_transfers{state=\"error\"} $errors\ntypebt_transfers{state=\"complete\"} $complete\n")
+    upload_gauges(mut out, states)
     out.push_str("# HELP typebt_peers Handshaken peers by connection initiator.\n# TYPE typebt_peers gauge\n")
     out.push_str("typebt_peers{direction=\"inbound\"} $incoming\ntypebt_peers{direction=\"outbound\"} $outgoing\n")
     metric(mut out, "utp_closing", "gauge", "µTP streams awaiting terminal acknowledgements.", closing)
@@ -256,6 +270,7 @@ pub fn Engine.metrics(e: Engine, now: u64) -> std.bytes.Bytes {
     metric(mut out, "upload_buffered_bytes", "gauge", "Unsent payload in partial peer frames, included in pending bytes.", io.buffered_bytes)
     metric(mut out, "proofs_pending", "gauge", "Queued peer hash requests.", io.pending_proofs)
     metric(mut out, "download_pending", "gauge", "Outstanding block requests.", outstanding)
+    metric(mut out, "download_queued", "gauge", "Outstanding block requests awaiting local transport acceptance.", queued)
     metric(mut out, "endgame_active", "gauge", "Last blocks currently requested from two peers.", e.pool.endgames.active.len())
     metric(mut out, "endgame_started_total", "counter", "Additional final block requests scheduled.", e.pool.endgames.started)
     metric(mut out, "endgame_helped_total", "counter", "Final blocks delivered first by the additional peer.", e.pool.endgames.helped)

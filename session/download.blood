@@ -178,6 +178,7 @@ priv fn receive_piece(mut c: ChannelState, mut job: Job, mut pool: Pool, block: 
     c.fetch.bytes.copy_from_slice(block.begin.to_u64(), payload, 0, payload.len())
     c.fetch.received += payload.len()
     c.fetch.progress = now
+    c.last_download = .Some(std.sys.Clock.now())
     c.rates.downloaded += payload.len()
     job.rates.downloaded += payload.len()
     let required = if c.v2 { job.meta.payload_size(index) } else { c.fetch.bytes.len() }

@@ -50,6 +50,8 @@ priv struct Transfer {
     name: str
     state: str
     reason: str
+    heading: str = ""
+    inspect: str = ""
     size: u64
     verified_bytes: u64
     pieces: u64
@@ -138,6 +140,8 @@ priv fn decode(body: str) -> Option<Snapshot> {
     let ids = Set.new<str>()
     for t in snap.transfers {
         if t.files_deferred && !t.files.is_empty() { return .None }
+        if t.heading.is_empty() != t.inspect.is_empty() { return .None }
+        if !t.heading.is_empty() && (t.heading.trim().is_empty() || inspection(t.inspect).is_none()) { return .None }
         if t.io is .Some(io) && io.buffered_bytes > io.pending_bytes { return .None }
         if t.reused_pieces.is_some() != t.reused_bytes.is_some() { return .None }
         if t.reused_pieces is .Some(n) && t.reused_bytes is .Some(size) {
@@ -178,7 +182,19 @@ priv fn progress(t: Transfer) -> str {
     if n % 10 == 0 { "${n / 10}%" } else { "${n / 10}.${n % 10}%" }
 }
 
+// A snapshot can suggest a local view. It can never trigger a write.
+priv fn inspection(target: str) -> Option<(str, Panel)> {
+    match target {
+        "peers" => .Some(("Inspect peers", .Peers))
+        "sources" => .Some(("Inspect discovery", .Trackers))
+        "files" => .Some(("Review files", .Files))
+        _ => .None
+    }
+}
+
 priv fn diagnosis(t: Transfer) -> str {
+    if !t.heading.is_empty() { return t.heading.clone() }
+    // Older daemons supply only the explanatory text and counters.
     if t.io is .Some(io) && (t.state == "downloading" || t.state == "seeding") {
         if t.state == "downloading" && t.web_seed && (t.web_seed_status == "Fetching a range" ||
             t.web_seed_status == "Verifying pieces" || (t.peers == 0 && io.writes == 0)) { return "HTTP web seeds" }

@@ -236,6 +236,13 @@ priv fn activity(s: State, t: Transfer, mut v: ui.View<Msg>) {
             }
             label(mut v, "Received ${bytes(t.downloaded)} · Sent ${bytes(t.uploaded)}", 13.0, s.colors.muted)
             label(mut v, "Cache: ${t.cache_hits} hits · ${t.cache_misses} misses", 13.0, s.colors.muted)
+            if inspection(t.inspect) is .Some(target) {
+                let (name, panel) = move target
+                let link = v.style(ui.Style {
+                    color: .Some(rgb(s.colors.down)), hover_bg: .Some(rgb(s.colors.hover)), font: font(13.0, false)
+                })
+                v.button_box("inspect", "$name  →", .Hug, .fixed(24.0), link, .Open(move panel))
+            }
         }
         chart(s, t, compact, mut v)
     }

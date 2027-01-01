@@ -362,6 +362,24 @@ test "missing observations stay absent and the daemon's last request is only sho
     assert snapshot_ages(io, "") == "Snapshot ages · request 1 s"
 }
 
+test "daemon diagnosis takes precedence over counters even when both directions are active" {
+    let fields = r#""heading":"Reading for upload","inspect":"peers","upload_state":"reading","reason":"Reading and checking data for upload.""#
+    let body = example().replace(r#""reason":"Receiving blocks""#, fields)
+    let .Some(snap) = decode(body) else { assert false; return }
+    let row = snap.transfers[0]
+    assert row.down_rate > 0 && diagnosis(row) == "Reading for upload"
+    assert row.reason == "Reading and checking data for upload."
+    let s = fixture()
+    s.data.read_only = true
+    let .Some(target) = inspection(row.inspect) else { assert false; return }
+    let (_, panel) = move target
+    update(mut s, .Open(move panel))
+    assert s.panel is .Peers && s.queued.is_none()
+    assert inspection("remove").is_none()
+    assert decode(body.replace(r#""inspect":"peers""#, r#""inspect":"other""#)).is_none()
+    assert decode(body.replace(r#""inspect":"peers","#, "")).is_none()
+}
+
 test "download diagnosis follows incoming blocks and preserves the daemon reason" {
     let s = fixture()
     let t = s.data.transfers[0].clone()

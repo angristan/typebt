@@ -1,0 +1,145 @@
+namespace session
+
+test "upload observations distinguish authority, availability, demand and progress" {
+    let j = race_fixture()?
+    let a = Activity {}
+    assert upload_state(j, a) == .NoPeers
+    a.connecting = 1
+    assert upload_state(j, a) == .Connecting
+    a.connected = 1
+    assert upload_state(j, a) == .NoPieces
+    j.state = .Seeding
+    j.verified_pieces = 1
+    assert upload_state(j, a) == .NoInterest
+    a.interested = 1
+    assert upload_state(j, a) == .Slots
+    a.unchoked = 1
+    assert upload_state(j, a) == .Requests
+    j.rates.up_rate = 12
+    assert upload_state(j, a) == .Requests
+    a.io.pending_proofs = 1
+    assert upload_state(j, a) == .Proofs
+    a.pending = 1
+    assert upload_state(j, a) == .Pending
+    a.io.buffered_bytes = 16
+    assert upload_state(j, a) == .Transport
+    a.io.reads = 1
+    a.io.oldest_read_ms = .Some(2000)
+    assert upload_state(j, a) == .Reading
+    assert j.diagnosis(a).reason.contains("Oldest read started 2 s ago.")
+    a.sending = true
+    assert upload_state(j, a) == .Reading
+    a.io.reads = 0
+    assert upload_state(j, a) == .Transport
+    a.io.buffered_bytes = 0
+    assert upload_state(j, a) == .Sending
+    a.connected = 0
+    assert upload_state(j, a) == .Connecting
+    j.meta.private_torrent = true
+    assert upload_state(j, a) == .Tracker
+    assert j.diagnosis(a).inspect == "sources"
+    j.state = .Checking
+    assert j.diagnosis(a).upload_state.is_empty()
+    j.state = .Paused
+    assert j.diagnosis(a).upload_state.is_empty()
+}
+
+test "upload state and download progress remain independent during storage and mirror work" {
+    let j = race_fixture()?
+    let a = Activity { connected: 1, interested: 1, outstanding: 1 }
+    let waiting = j.diagnosis(a)
+    assert waiting.heading == "Awaiting data" && waiting.upload_state == "no_pieces"
+    assert waiting.reason.contains("one requested block") && waiting.reason.contains("ready to upload")
+    j.rates.down_rate = 31
+    assert j.diagnosis(a).heading == "Awaiting data"
+    a.receiving = true
+    a.io.buffered_bytes = 3
+    let blocked = j.diagnosis(a)
+    assert blocked.heading == "Receiving data" && blocked.upload_state == "transport"
+    assert blocked.reason.contains("local transport")
+    a.io.buffered_bytes = 0
+    a.sending = true
+    let active = j.diagnosis(a)
+    assert active.heading == "Receiving data" && active.upload_state == "sending"
+    assert active.reason.contains("Sent verified data")
+    j.web.phase = .Fetching
+    assert j.diagnosis(a).inspect == "sources"
+    j.web.phase = .Exhausted
+    a.io.writes = 1
+    a.connected = 0
+    let saving = j.diagnosis(a)
+    assert saving.heading == "Saving pieces" && saving.inspect == "files" && saving.upload_state == "no_peers"
+    assert !saving.reason.contains("Sending")
+    a.io.writes = 0
+    assert j.diagnosis(a).heading == "HTTP web seeds"
+    j.verified_pieces = 1
+    assert j.diagnosis(a).heading == "Verifying files"
+}
+
+test "a private tracker hold permits detached writes and final verification" {
+    let j = race_fixture()?
+    j.meta.private_torrent = true
+    let a = Activity {}
+    assert j.diagnosis(a).inspect == "sources"
+    a.io.writes = 1
+    let d = j.diagnosis(a)
+    assert d.heading == "Saving pieces" && d.inspect == "files" && d.upload_state == "private_tracker"
+    a.io.writes = 0
+    j.verified_pieces = 1
+    let done = j.diagnosis(a)
+    assert done.heading == "Verifying files" && done.inspect == "files" && done.upload_state == "private_tracker"
+}
+
+test "progress must be recent and match a live channel with demand in that direction" {
+    let j = race_fixture()?
+    j.rates.up_rate = 12
+    j.rates.down_rate = 72
+    j.web.phase = .Backoff
+    let c = ChannelState { rates: Rates { sampled: 1 }, interested: true, unchoked: true }
+    let source = ChannelState { rates: Rates { sampled: 1 } }
+    let block = wire.Block { index: 0, begin: 0, length: 7 }
+    assert source.fetch.pending.push(block)
+    source.last_upload = .Some(1)
+    c.last_download = .Some(1)
+    let idle = Activity {}
+    let _ = channel_activity(mut idle, c, SECOND)
+    let _ = channel_activity(mut idle, source, SECOND)
+    assert !idle.sending && !idle.receiving
+    assert j.diagnosis(idle).heading == "Awaiting data"
+    c.last_upload = .Some(1)
+    source.last_download = .Some(1)
+    let instants: [u64; 3] = [0, SECOND, SECOND + 1]
+    for now in instants {
+        let a = Activity {}
+        let _ = channel_activity(mut a, c, now)
+        let _ = channel_activity(mut a, source, now)
+        assert a.sending == (now == SECOND) && a.receiving == (now == SECOND)
+    }
+    let after = Activity {}
+    let _ = channel_activity(mut after, source, SECOND)
+    assert !after.sending && after.receiving
+    source.fetch.tx.push_bytes(wire.encode(.Request(block)))
+    source.fetch.sent = 1
+    let queued = Activity {}
+    let _ = channel_activity(mut queued, source, SECOND)
+    assert !queued.receiving && queued.download_queued == 1 && queued.outstanding == 1
+    assert j.diagnosis(queued).heading == "Sending requests"
+    assert !j.diagnosis(queued).reason.contains("Waiting for one requested block")
+    queued.outstanding = 2
+    assert j.diagnosis(queued).reason.contains("one requested block. One download request is queued locally.")
+}
+
+test "upload gauges have distinct fixed labels and include zero observations" {
+    let counts = Map.new<str, u64>()
+    for u in UPLOAD_STATES {
+        let name = upload_label(u)
+        assert !counts.contains(name)
+        counts.insert(move name, 1)
+    }
+    let _ = counts.remove("private_tracker")
+    let buf = std.bytes.Bytes.new()
+    upload_gauges(mut buf, counts)
+    let text = buf.to_str()?
+    assert text.contains("typebt_upload_transfers{state=\"private_tracker\"} 0\n")
+    assert text.contains("typebt_upload_transfers{state=\"sending\"} 1\n")
+}

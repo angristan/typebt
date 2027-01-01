@@ -160,8 +160,12 @@ fresh snapshots; gaps can reflect requests by another client. Discard
 stale responses after changing credentials. No incremental event stream is
 available.
 
-- `state` describes the transfer lifecycle. `reason` explains the current
-  observation. `verified_bytes` and `verified_pieces` track trusted work.
+- `state` describes the transfer lifecycle. `heading` summarizes the current
+  observation and `reason` explains it. `inspect` suggests a local view:
+  `peers`, `sources` (Discovery on desktop) or `files`. Older daemons
+  provide only `reason`. Treat the text as display content. Use `state`
+  and `upload_state` for automation.
+- `verified_bytes` and `verified_pieces` track trusted work.
   Verification can restart. `size` excludes implicit alignment gaps in
   pure v2 and includes explicit padding in a v1 layout.
 - `uploaded` and `downloaded` are application payload bytes in this process.
@@ -172,6 +176,8 @@ available.
   and connections. `interested` counts demand for our data. `unchoked`
   counts interested peers with an upload slot. `pending` counts unfinished
   upload requests; `outstanding` counts our requests for download blocks.
+  The subset `download_queued` still has request bytes awaiting acceptance
+  by the local transport. It is omitted when zero.
 - `peer_list` includes the address, direction, source (`inbound`, `direct`,
   `tracker`, `pex` or `dht`), transport (`tcp` or `utp`), negotiated protocol
   (`v1` or `v2`), rates, totals, interest, slot and queue state. µTP adds
@@ -191,10 +197,32 @@ available.
 
 ### Why is the upload idle?
 
-Check `reason` and the peer counts first. With no peers, demand is
-unknown. An interested peer may still be waiting for a slot. Once a slot
-opens, the peer chooses when to request blocks. A low rate by itself
-doesn't establish whether a peer is waiting on this client.
+Start with `upload_state`. Each seeding or downloading transfer reports
+one value, even during simultaneous downloads. Other states omit the
+field. The first matching condition below wins. Check `io` and `peer_list`
+for overlapping work: one peer can be waiting on disk while another
+uploads from cache.
+
+| `upload_state` | What the daemon observed |
+| --- | --- |
+| `private_tracker` | A private tracker has yet to authorize peer connections, or authorization has lapsed. Local writes and publication can still proceed. |
+| `connecting` | No handshake has finished yet. At least one connection or handshake is in progress. |
+| `no_peers` | No handshaken peers or connections in progress. Demand is unknown. |
+| `reading` | A verified cache fill is in progress for an upload or proof. |
+| `transport` | A partially sent block still has payload awaiting local transport capacity. |
+| `sending` | The local transport accepted payload less than one second ago for a connected peer with interest or an Allowed Fast grant. |
+| `pending` | At least one upload request is unfinished. |
+| `proofs` | A peer is waiting for a Merkle proof. |
+| `no_pieces` | No piece has finished verification and storage yet. |
+| `no_interest` | No connected peer currently wants our pieces. |
+| `waiting_slot` | Interested peers have no upload slot. Normally the daemon offers a slot immediately once it has verified pieces. |
+| `waiting_request` | An interested peer has a slot and there are no outstanding upload requests. |
+
+During a download, `heading` can describe a write, an HTTP range or
+final verification while `upload_state` describes peer activity. The
+daemon reports incoming peer progress only if a connected peer with
+a fully sent outstanding request delivered data in the last second. A transfer's
+sampled rate can still include HTTP traffic or a peer that disconnected.
 
 The optional `io` object reports current work and recent events. It appears
 when a peer is connected, work is pending or the daemon has an upload
@@ -295,9 +323,15 @@ removing a transfer and reset on process restart. Gauges describe current
 work. Labels cover bounded state and direction values. Per-transfer and
 per-peer observations stay in the authenticated API.
 
+`typebt_upload_transfers{state="…"}` counts transfers by the 12
+`upload_state` values above. Every scrape includes zero counts. The
+sum equals `typebt_transfers{state="seeding"}` plus
+`typebt_transfers{state="downloading"}` in that scrape.
+
 | Question | Measurements |
 | --- | --- |
 | Are peers requesting data? | `typebt_peers`, `typebt_interested_peers`, `typebt_requests_total`, `typebt_upload_pending`, `typebt_proofs_pending` |
+| Have we sent our download requests? | `typebt_download_pending` includes `typebt_download_queued`. Subtract the latter to count requests fully accepted by the local transport. |
 | How much payload is waiting for transport capacity? | `typebt_upload_pending_bytes` includes `typebt_upload_buffered_bytes`. `typebt_utp_buffered_bytes` counts data already accepted by µTP, including framing. |
 | Are reads keeping up? | `typebt_storage_reads_pending`, `typebt_storage_unread_bytes`, `typebt_storage_oldest_read_seconds`, `typebt_seed_read_bytes_total`, `typebt_cache_hits_total`, `typebt_cache_misses_total` |
 | How much verification work did restarts save? | `typebt_reused_bytes_total`, `typebt_read_bytes_total` |

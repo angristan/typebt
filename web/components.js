@@ -183,7 +183,7 @@ function workDetails(t){
 }
 function reasonBody(t){
   const [title,action,target]=explain(t);
-  return `<div class="finding"><h3>${title}</h3>
+  return `<div class="finding"><h3>${esc(title)}</h3>
     <p>${esc(t.reason)||`${count(t.verified_pieces)} of ${count(t.pieces)} pieces verified.`}</p>
     <div class="io-observation">${workDetails(t)}</div>
     <button class="link with-icon" data-jump="${target}">${action}${icon('right',15)}</button></div>`;

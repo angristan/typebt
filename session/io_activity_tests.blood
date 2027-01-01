@@ -51,14 +51,18 @@ test "queued writes and fills are attributed by generation before publication" {
         })
         pool.reading += 7
     }
-    let io = storage_activity(pool, .Some(1), 3 * SECOND)
+    let batch = queued_work(pool, 3 * SECOND)
+    let all = io_totals(batch)
+    let io = batch.take(j).io
     assert io.reads == 1 && io.unread_bytes == 7 && io.oldest_read_ms == .Some(2000)
     assert io.writes == 1 && io.uncommitted_bytes == 7 && io.oldest_write_ms == .Some(3000)
-    let all = storage_activity(pool, .None, 3 * SECOND)
     assert all.reads == 2 && all.unread_bytes == 14 && all.oldest_read_ms == .Some(2000)
+    assert batch.live.len() == 1 && batch.live.contains(2)
+    assert !batch.take(j).io.observed()
     forget(mut pool, 1)
-    assert !storage_activity(pool, .Some(1), 4 * SECOND).observed()
-    let live = storage_activity(pool, .None, 4 * SECOND)
+    let after = queued_work(pool, 4 * SECOND)
+    assert !after.take(j).io.observed()
+    let live = io_totals(after)
     assert live.oldest_write_ms.is_none() && live.writes == 0 && live.oldest_read_ms == .Some(2000)
 }
 

@@ -85,7 +85,13 @@ class SwarmUTP(control.DaemonHarness):
             self.assertIn(b"typebt_utp_buffered_bytes 65536\n", stats)
             self.assertIn(f"typebt_upload_pending_bytes {waiting}\n".encode(), stats)
             self.assertIn(f"typebt_upload_buffered_bytes {suffix}\n".encode(), stats)
-            control.until(lambda: "local transport" in self.transfer()["reason"])
+            self.assertIn("local transport", row["reason"])
+            self.assertEqual(row["upload_state"], "transport")
+            self.assertIn(b'typebt_upload_transfers{state="transport"} 1\n', self.request("/metrics"))
+            # A positive speed sample must not mask a blocked send.
+            control.until(lambda: self.transfer()["up_rate"] > 0)
+            self.assertEqual(self.transfer()["upload_state"], "transport")
+            self.assertIn(b'typebt_upload_transfers{state="transport"} 1\n', self.request("/metrics"))
             status = self.cli("status", "--viewer")
             self.assertIn(f"Upload queue: {waiting} B".encode(), status)
             self.assertIn(f"{suffix} B buffered".encode(), status)
@@ -98,20 +104,48 @@ class SwarmUTP(control.DaemonHarness):
             self.assertEqual((row["pending"], row["io"]["buffered_bytes"], row["io"]["pending_bytes"]), (0, 0, 0))
             self.assertEqual(row["uploaded"], 6 * BLOCK)
 
+    def partial(self, a, b):
+        test_swarm.Swarm.start(self, "v1")
+        reader, source = Peer(a, self.peer), Peer(b, self.peer)
+        for peer, identity, bits in [(reader, LEECH_ID, 0), (source, SEED_ID, 0x40)]:
+            peer.handshake(self.f.info_hash, identity, True)
+            peer.message(bytes([5, bits]))
+            self.expect(peer, b"\x05\x00")
+        reader.message(b"\x02")
+        control.until(lambda: self.transfer()["interested"] == 1)
+        source.message(b"\x01")
+        list(self.feed(source, 1))
+        self.expect(reader, pack("!BI", 4, 1), b"\x01")
+        return reader, source
+
+    def test_download_requests_behind_an_upload_are_still_local(self):
+        with self.server("--utp", "--metrics"), endpoint() as a, endpoint() as b:
+            reader, _ = self.partial(a, b)
+            reader.window = 0
+            blocks = [key for key in self.f.requests() if key[0] == 1]
+            reader.send(b"".join(pack("!IBIII", 13, 6, *key) for key in blocks))
+            control.until(lambda: self.transfer()["io"]["buffered_bytes"] > 0)
+            reader.message(pack("!BI", 4, 0))
+            reader.message(b"\x01")
+            control.until(lambda: self.transfer()["outstanding"] == 4)
+            row = self.transfer()
+            self.assertEqual((row["download_queued"], row["upload_state"]), (4, "transport"))
+            self.assertIn("4 download requests are queued locally.", row["reason"])
+            self.assertNotIn("Waiting for 4 requested blocks", row["reason"])
+            self.assertIn(b"typebt_download_queued 4\n", self.request("/metrics"))
+            reader.window = 65536
+            reader.emit(STATE)
+            for index, begin, length in blocks:
+                body = self.f.pieces[index][begin:begin + length]
+                self.assertEqual(reader.receive(), pack("!BII", 7, index, begin) + body)
+            list(self.feed(reader, 0))
+            control.until(lambda: self.transfer()["verified_pieces"] == 2)
+            self.assertNotIn("download_queued", self.transfer())
+            self.assertIn(b"typebt_download_queued 0\n", self.request("/metrics"))
+
     def test_upload_while_next_piece_is_in_flight(self):
         with self.server("--utp", "--metrics"), endpoint() as a, endpoint() as b:
-            test_swarm.Swarm.start(self, "v1")
-            reader, source = Peer(a, self.peer), Peer(b, self.peer)
-            for peer, identity, bits in [(reader, LEECH_ID, 0), (source, SEED_ID, 0x40)]:
-                peer.handshake(self.f.info_hash, identity, True)
-                peer.message(bytes([5, bits]))
-                self.expect(peer, b"\x05\x00")
-            reader.message(b"\x02")
-            control.until(lambda: self.transfer()["interested"] == 1)
-            source.message(b"\x01")
-            list(self.feed(source, 1))
-            self.expect(reader, pack("!BI", 4, 1), b"\x01")
-
+            reader, source = self.partial(a, b)
             source.message(pack("!BI", 4, 0))
             blocks = self.feed(source, 0)
             next(blocks)

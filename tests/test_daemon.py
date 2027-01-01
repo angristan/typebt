@@ -17,7 +17,7 @@ from contextlib import contextmanager, ExitStack
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from lab import HOST, LEECH_ID, Fixture, Leecher, Seeder, Wire, bencode, connect, listen, tracker
+from lab import HOST, LEECH_ID, PROTOCOL, Fixture, Leecher, Seeder, Wire, bencode, connect, listen, tracker
 
 DAEMON = Path(sys.argv.pop(1)).resolve(strict=True)
 CLI = Path(sys.argv.pop(1)).resolve(strict=True)
@@ -348,6 +348,7 @@ class Daemon(DaemonHarness):
             self.assertIn("rejected", row["tracker_status"])
             self.assertNotIn("do-not-log", str(row))
             self.assertIn("private tracker", row["reason"])
+            self.assertEqual((row["upload_state"], row["inspect"]), ("private_tracker", "sources"))
             with connect(self.peer) as later:
                 later.sendall(b"\x13BitTorrent protocol" + bytes(8) + digest + LEECH_ID)
                 self.assertEqual(later.recv(1), b"")
@@ -759,6 +760,7 @@ class Daemon(DaemonHarness):
                     self.assertIn("saving", row["reason"])
                 else:
                     self.assertGreater(io["unread_bytes"], 0)
+                    self.assertEqual(row["upload_state"], "reading")
                     self.assertLessEqual(io["unread_bytes"], count)
                     self.assertIn("checking data for upload", row["reason"])
                     self.assertEqual(io["pending_bytes"], count)
@@ -1015,6 +1017,25 @@ class Daemon(DaemonHarness):
             result = subprocess.run([CLI, "verify", self.meta, dest, "--json"], capture_output=True, timeout=5)
             self.assertEqual(result.returncode, 0, result.stderr[:240])
 
+    def test_choked_allowed_fast_reader_counts_without_explicit_interest(self):
+        with self.server("--metrics"):
+            self.add()
+            self.transfer("seeding")
+            with connect(self.peer) as sock:
+                wire = Wire(sock)
+                wire.send(PROTOCOL + bytes(7) + b"\x04" + self.f.info_hash + LEECH_ID)
+                self.assertEqual(wire.read(68)[27] & 4, 4)
+                self.assertEqual(wire.receive(), b"\x0e")
+                grants = [struct.unpack("!BI", wire.receive()) for _ in self.f.pieces]
+                self.assertEqual(sorted(grants), [(17, i) for i in range(len(self.f.pieces))])
+                wire.message(b"\x0f")
+                wire.message(struct.pack("!BIII", 6, 0, 0, 16384))
+                self.assertEqual(wire.receive()[9:], self.f.pieces[0][:16384])
+                row = self.transfer()
+                self.assertEqual((row["interested"], row["unchoked"], row["upload_state"]), (0, 0, "sending"))
+                self.assertIn(b'typebt_upload_transfers{state="sending"} 1\n', self.request("/metrics"))
+                until(lambda: self.transfer()["upload_state"] == "no_interest")
+
     def test_real_peer_snapshot_metrics_cache_and_remove(self):
         with self.server("--metrics"):
             self.request("/metrics", role=None, status=401)
@@ -1024,6 +1045,8 @@ class Daemon(DaemonHarness):
             self.assertEqual((row["peers"], row["verified_bytes"], row["seed_read_bytes"]), (0, len(self.f.data), 0))
             self.assertEqual(row["file_count"], 3)
             self.assertIn("unknown", row["reason"])
+            self.assertEqual((row["heading"], row["inspect"], row["upload_state"]),
+                             ("Peer discovery", "sources", "no_peers"))
             self.assertNotIn("io", row)
             with connect(self.peer) as sock:
                 wire = Wire(sock)
@@ -1035,7 +1058,9 @@ class Daemon(DaemonHarness):
                 row = self.transfer()
                 self.assertEqual((row["peers"], row["interested"], row["unchoked"]), (1, 1, 1))
                 self.assertEqual(row["peer_list"][0]["direction"], "inbound")
-                self.assertIn("no requests", row["reason"])
+                self.assertIn("no upload requests", row["reason"])
+                self.assertEqual((row["heading"], row["inspect"], row["upload_state"]),
+                                 ("Waiting for requests", "peers", "waiting_request"))
                 self.assertIsNone(row["io"].get("request_age_ms"))
                 self.assertIsNone(row["io"].get("upload_age_ms"))
                 self.assertIsNone(row["io"].get("read_age_ms"))
@@ -1058,15 +1083,22 @@ class Daemon(DaemonHarness):
                 until(lambda: self.transfer()["up_rate"] > 0)
                 until(lambda: self.transfer()["peer_list"][0]["up_rate"] > 0)
                 wire.message(b"\x03")
+                until(lambda: not self.transfer()["interested"])
+                self.assertEqual(self.transfer()["upload_state"], "no_interest")
                 until(lambda: (row := self.transfer())["up_rate"] == 0 and not row["interested"])
                 row = self.transfer()
                 self.assertIn("Last upload request", row["reason"])
                 self.assertIn("currently wants", row["reason"])
                 self.assertGreaterEqual(row["io"]["request_age_ms"], 1000)
-                self.assertIn(b"Last upload request", self.cli("status", "--viewer"))
+                report = self.cli("status", "--viewer")
+                self.assertIn(b"No interested peers: ", report)
+                self.assertIn(b"Last upload request", report)
+                self.assertIn(b"Snapshot ages: upload ", report)
+                self.assertIn(b"verified read ", report)
                 self.action("pause")
                 self.assertEqual(sock.recv(1), b"")
             self.assertEqual(self.transfer("paused")["peers"], 0)
+            self.assertNotIn("upload_state", self.transfer("paused"))
             self.action("remove")
             self.assertEqual(self.request()["transfers"], [])
             text = self.request("/metrics", role="viewer-token").decode()
@@ -1210,20 +1242,44 @@ class Daemon(DaemonHarness):
     def test_two_transfers_remove_keeps_second_peer_and_job(self):
         other = Fixture(True)
         path = other.write(self.data, "http://127.0.0.1:1/announce")
-        with self.server():
+        with self.server("--metrics"):
             self.add()
             self.add(metadata=str(path))
             self.transfer("seeding", other.info_hash.hex())
-            with connect(self.peer) as sock:
+            with connect(self.peer) as sock, connect(self.peer) as first:
+                reader = Wire(first)
+                reader.handshake(self.f.info_hash, LEECH_ID, True)
+                self.assertEqual(reader.receive(), b"\x05" + self.f.bitfield)
+                reader.message(b"\x02")
+                self.assertEqual(reader.receive(), b"\x01")
                 wire = Wire(sock)
                 wire.handshake(other.info_hash, LEECH_ID, True)
                 self.assertEqual(wire.receive(), b"\x05" + other.bitfield)
+                rows = {r["id"]: r for r in self.request()["transfers"]}
+                self.assertEqual(rows[self.hash]["upload_state"], "waiting_request")
+                self.assertEqual(rows[other.info_hash.hex()]["upload_state"], "no_interest")
+                metrics = self.request("/metrics")
+                self.assertIn(b'typebt_upload_transfers{state="waiting_request"} 1\n', metrics)
+                self.assertIn(b'typebt_upload_transfers{state="no_interest"} 1\n', metrics)
+                labels = [line.split() for line in metrics.splitlines() if line.startswith(b"typebt_upload_transfers{")]
+                self.assertEqual(len(labels), 12)
+                self.assertEqual(len({name for name, value in labels}), 12)
+                self.assertEqual(sum(int(value) for name, value in labels), 2)
                 self.action("remove")
+                self.assertEqual(first.recv(1), b"")
+                metrics = self.request("/metrics")
+                self.assertIn(b'typebt_upload_transfers{state="waiting_request"} 0\n', metrics)
+                self.assertIn(b'typebt_upload_transfers{state="no_interest"} 1\n', metrics)
                 wire.message(b"\x02")
                 self.assertEqual(wire.receive(), b"\x01")
                 wire.message(struct.pack("!BIII", 6, 2, 0, 4096))
                 self.assertEqual(wire.receive()[9:], other.pieces[2][:4096])
                 self.assertEqual(self.transfer("seeding", other.info_hash.hex())["uploaded"], 4096)
+                self.add()
+                fresh = self.transfer("seeding")
+                self.assertEqual(fresh["upload_state"], "no_peers")
+                self.assertNotIn("io", fresh)
+                self.action("remove")
         with self.server():
             self.assertEqual(self.request()["transfers"][0]["id"], other.info_hash.hex())
 

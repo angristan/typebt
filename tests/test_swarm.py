@@ -134,6 +134,9 @@ class Swarm(control.DaemonHarness):
                 control.until(lambda: self.transfer()["downloaded"] >= BLOCK)
                 row = self.transfer()
                 self.assertEqual((row["verified_bytes"], row["unchoked"]), (0, 0))
+                self.assertEqual(row["upload_state"], "no_pieces")
+                self.assertIn("ready to upload", row["reason"])
+                self.assertIn(b'typebt_upload_transfers{state="no_pieces"} 1\n', self.request("/metrics"))
                 if rejects:
                     self.block(reader, 1, first, reject=True)
                 if proofs:

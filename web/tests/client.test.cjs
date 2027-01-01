@@ -438,6 +438,25 @@ test('TypeBT local lab',async t=>{
     assert.ok(await $('#add').isEnabled());
     assert.ok(await $('#dialog').isHidden());
   });
+  await example('daemon selects the finding and a local inspection target for duplex traffic',async(p,$,api)=>{
+    const row=api.items[1];
+    Object.assign(row,{heading:'Receiving data',inspect:'peers',upload_state:'reading',up_rate:0,
+      reason:'Receiving blocks and verifying each finished piece. Reading and checking data for upload.',
+      io:{pending_bytes:16384,buffered_bytes:0,pending_proofs:0,reads:1,unread_bytes:32768,writes:0,uncommitted_bytes:0}});
+    await $('#rows button').nth(1).click();
+    await p.getByText('Receiving data',{exact:true}).waitFor();
+    await p.getByText(row.reason,{exact:true}).waitFor();
+    assert.equal(await $('.finding button').getAttribute('data-jump'),'1');
+    assert.match(await $('.io-observation').innerText(),/1 read, 32.0 KiB left/);
+    row.heading=hostile;
+    row.inspect='files';
+    await p.getByText(hostile,{exact:true}).waitFor();
+    assert.equal(await $('#x').count(),0);
+    assert.equal(await $('.finding button').getAttribute('data-jump'),'3');
+    row.inspect='other';
+    await $('#connection').getByText(/Cannot read daemon snapshot/).waitFor();
+    assert.ok(await $('#act').isDisabled());
+  });
   await example('upload demand, storage waits and transport progress across widths',async(p,$,api)=>{
     const row=api.items[0];
     assert.ok(await $('.io-observation').isHidden());

@@ -485,7 +485,10 @@ def exercise(client, lab, port, directory, peer_binary):
         check(page["offset"] == offset and len(page["files"]) == size and page["file_count"] == 129,
               "wrong file page")
     with reader(port, first):
-        rows = lab.wait(lambda rows: rows[0]["up_rate"] > 0 and rows[0]["interested"] == 1)
+        rows = lab.wait(lambda rows: rows[0]["up_rate"] > 0 and rows[0]["interested"] == 1
+                        and rows[0]["upload_state"] == "sending")
+        check((rows[0]["heading"], rows[0]["inspect"], rows[0]["upload_state"]) ==
+              ("Uploading", "peers", "sending"), "unexpected upload diagnosis")
         io = rows[0]["io"]
         check(all(isinstance(io.get(key), int) and io[key] >= 0
                   for key in ("request_age_ms", "upload_age_ms", "read_age_ms")),
