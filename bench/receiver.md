@@ -18,6 +18,46 @@ package list and pass `--references`. All runs are saturated.
 Use [seed.py](README.md) for rate-matched comparisons. Keep JSON Lines
 outside the checkout and record the source tree and toolchain with them.
 
+## Compare two TypeBT releases
+
+Build each revision with the same pinned toolchain and release command
+above. Place the resulting CLIs at `build/base` and `build/candidate`
+in the same offline Dogrun workspace. Run:
+
+```sh
+python3 -I -B bench/paired.py build/base build/candidate \
+  --mib 64 --piece-kib 1024 --depth 32 --trials 6 --replays 3
+```
+
+For affinity, list allowed logical CPUs with
+`python3 -I -c 'import os; print(sorted(os.sched_getaffinity(0)))'`.
+Append `--cpus SENDER RECEIVER` with two distinct IDs. The driver sets
+and reads back both masks before each timed transfer. Choose CPUs with
+the host topology in mind. Pinning leaves other workloads free to run
+on those CPUs. Omit the option to inherit the current mask.
+
+Each trial runs both binaries serially, base first on odd trials and
+candidate first on even trials. Use an even count to balance order.
+Each binary starts a fresh seed, fills once and replays sequentially
+on that same process with a fresh native receiver per pass. The example
+verifies 1,536 MiB per binary. Any mismatch aborts: sender `rchar` must
+equal the image size on fill and zero on every replay. Receiver `rchar`
+must cover exactly one start byte and one 13-byte header per block plus
+the payload. These checks assume the current Linux read paths and no
+extra control frames.
+
+JSON Lines include binary hashes, settings, raw passes (`index` zero
+for fill), then paired results per trial and final medians by phase.
+Inspect both endpoints' `runqueue_s` and `off_cpu_s` for scheduling
+noise. Each trial contributes one change per phase, `100 × (candidate /
+base − 1)`. Within each sender's warm passes, throughput uses total
+verified bytes over total timed seconds, CPU uses total CPU seconds
+per verified GiB and PSS uses the median end snapshot in KiB. PSS
+misses transient peaks. Both endpoints must be single-threaded at the
+sampling barriers and expose Linux `schedstat` and PSS. Short saturated
+loopback transfers can vary with receiver speed and host load; the
+paired medians describe this run without estimating uncertainty.
+
 ## What changes between cases
 
 - `native` and `python` each start a fresh direct TypeBT seed per trial.
@@ -70,7 +110,7 @@ excess UNCHOKE messages and duplicate requests at the framed sender. Any error a
 run. The parent allows 60 seconds for each timed transfer and kills unfinished
 workers on cleanup.
 
-## Reading the output
+## Reading the `receiver.py` output
 
 The first line identifies both binaries, the workload and any reference
 client versions. Each qBittorrent repetition also reports the libtorrent
@@ -145,3 +185,46 @@ Transmission 4.1.4. Release SHA-256:
 
 - TypeBT (`a75631d`): `e7a12ddb69759aa4cb3e4a89b2b68d4e4ca0b3f1b738e40b3919cd0a1d4dfe73`
 - Native probe: `5c9ef8e8f97e1db9cfebb343235dc4ea4b2a866d86132aa6a66c393e724bfb12`
+
+## Cache experiment: stable page slots
+
+We kept the ordered map. In an isolated [cache probe](cache_probe.md),
+replacing it with an index and a circular list of reusable slots cut
+the median cost of promoting one of 8,192 pages in the mixed trace
+from 38.04 to 9.05 ns. With 16 KiB pieces and depth 32, the resident
+request probe fell from 89.86 to 64.96 ns per block. Timed allocations
+fell from 24,966 to zero per 262,144 requests. At 16 KiB per block the
+saving amounts to about 1.63 ms per GiB. Live TCP results varied in
+both directions.
+
+| Piece (KiB) | Depth | Warm MiB/s change | 11th to 22nd of 32 | Faster pairs | Sender CPU/GiB change | Sender PSS change (KiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 32 | +1.93% | −1.20 to +6.99% | 17 | −1.50% | +119 |
+| 64 | 32 | +2.67% | −1.69 to +5.91% | 21 | −0.31% | +93.5 |
+| 1,024 | 32 | −1.42% | −14.56 to +2.84% | 15 | +0.70% | +1 |
+| 16 | 1 | −1.33% | −18.45 to +16.83% | 14 | +1.47% | +132.5 |
+| 16 | 64 | −2.37% | −6.25 to +12.91% | 15 | +1.69% | +122.5 |
+
+This pilot used the [paired comparison](#compare-two-typebt-releases)
+method above, with 128 MiB images, alternating executable order, one
+fill and three warm passes per seed. All **1,280 transfers** matched
+the image. Raw counters showed exactly one image read per fill, zero
+reads per replay and the expected bytes at the receiver. Each row
+summarizes 32 pairs of processes. The table gives median paired changes
+after pooling all three warm passes per process. Memory uses the
+difference of the two within-process median PSS samples. The 16 KiB
+cases also used 408–418.5 KiB more PSS at the end of fill.
+
+The two middle bounds are ordered throughput changes. They would give
+about 95% coverage for the median with independent, identically
+distributed continuous pairs. The shared host had substantial scheduling
+variation. We switched CPU pairs (2/3 and 6/7) after every two trials.
+For example, at 1 MiB the two groups' median changes were −10.41% and
++2.06%. Every pooled interval includes zero. A faster isolated lookup
+alone does not justify the extra memory and implementation complexity.
+
+Blood 0.0.28, Clang 21.1.8, release builds, native probe as above. The
+candidate was an experimental build. CLI SHA-256:
+
+- Ordered map: `8cebd6d9a219c137e3015e51e6b7bcfbf4737300a12a23d630f8377590443ed5`
+- Stable slots: `34a4e652b3ca10a4f134e1571ab5e291b14f91d7a4725c90b307289b53af1eb5`

@@ -120,7 +120,7 @@ def memory(probe, path, size, piece, depth):
                     return measure(sender, receiver, size, memory=True)
 
 
-def receive(sender, port, image, phase, probe, path, depth, python):
+def receive(sender, port, image, phase, probe, path, depth, python, *, cpus=None):
     with seed.connect(port) as sock:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         wire = seed.Wire(sock, seed.LIMIT)
@@ -130,6 +130,10 @@ def receive(sender, port, image, phase, probe, path, depth, python):
         wire.message(b"\x02")
         seed.check(wire.receive() == b"\x01", "expected unchoke")
         with worker(probe, sock, path, image.size, depth, python) as receiver:
+            if cpus:
+                for child, cpu in zip((sender, receiver), cpus, strict=True):
+                    os.sched_setaffinity(child.pid, {cpu})
+                    seed.check(os.sched_getaffinity(child.pid) == {cpu}, "affinity mismatch")
             sample = measure(sender, receiver, len(image.data))
             seed.check(not select.select([sock], [], [], 0.02)[0], "trailing data or EOF")
             return sample
