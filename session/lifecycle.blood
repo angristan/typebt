@@ -27,9 +27,7 @@ pub fn Engine.suspend(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Po
     e.jobs[index].retry_seconds = 1
 }
 
-pub fn Engine.recheck(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Poll } {
-    if index >= e.jobs.len() { return }
-    e.suspend(index)
+priv fn clear_verification(mut e: Engine, index: u64) {
     e.jobs[index].choosing = false
     e.jobs[index].failure = ""
     e.jobs[index].bitfield.clear()
@@ -41,6 +39,12 @@ pub fn Engine.recheck(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Po
     e.jobs[index].verified_pieces = 0
     e.jobs[index].reused_bytes = 0
     e.jobs[index].reused_pieces = 0
+}
+
+pub fn Engine.recheck(mut e: Engine, index: u64) needs { std.sys.Net, std.sys.Poll } {
+    if index >= e.jobs.len() { return }
+    e.suspend(index)
+    clear_verification(mut e, index)
     e.jobs[index].state = .Checking
     if e.jobs[index].dht.bootstrap.is_some() {
         e.jobs[index].dht.phase = .Waiting

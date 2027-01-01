@@ -13,16 +13,6 @@ pub enum Preview {
     Checked(Report)
 }
 
-// Inspect the leaf without opening it: even an O_NONBLOCK open of a device
-// could have side effects. Intermediates are directory descriptors throughout.
-priv fn preview_stat(dir: std.os.DirFd, parts: [str]) -> std.sys.Stat
-    needs { std.os.Libc } fails { std.os.Errno } {
-    if parts.len() == 1 { return std.sys.stat_meta(dir.fstatat_bytes(parts[0], std.os.AT_SYMLINK_NOFOLLOW)?) }
-    let child = dir.open_dir_at_nofollow(parts[0])?
-    defer child.close_quiet()
-    preview_stat(child, parts[1..])?
-}
-
 /// Check a single original layout under a pinned data root. No checkpoint,
 /// stage, or saved progress participates, even for an apparently complete seed.
 pub fn preview(m: torrent.Meta, dir: std.os.DirFd, verify: bool) -> Preview
@@ -36,7 +26,7 @@ pub fn preview(m: torrent.Meta, dir: std.os.DirFd, verify: bool) -> Preview
         let path = m.relative_path(i)
         let lower = std.text.ascii_lower_str(path)
         if lower.ends_with(".fastresume") || lower.ends_with(".resume") { return .Reserved(i) }
-        let st = preview_stat(dir, path.split("/")) catch {
+        let st = stat_beneath(dir, path.split("/")) catch {
             std.os.Errno { code } => {
                 if code == std.os.ENOENT { return .Missing(i) }
                 return .Unavailable(i)

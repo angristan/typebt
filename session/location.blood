@@ -1,0 +1,35 @@
+namespace session
+
+/// Stable during one Engine admission, including across dense slot removal.
+pub fn Job.admission(j: Job) -> u64 { j.generation }
+
+pub fn Job.check_pending(j: Job) -> bool { j.checking.is_some() }
+
+pub fn Job.paused_seed(j: Job) -> bool {
+    j.mode == .Seed && j.state == .Paused && !j.recovering && !j.choosing &&
+        !j.selection.partial() && j.stage.is_none() && j.initialization.is_none()
+}
+
+/// Reserve a normal verification turn. Stay paused, without discovery,
+/// peer access or any reusable proof of completion for the new path.
+pub fn Engine.check_candidate(mut e: Engine, i: u64) needs { std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError } {
+    if i >= e.jobs.len() || !e.jobs[i].paused_seed() || e.jobs[i].checking.is_some() {
+        fail std.sys.io(.Invalid, "location requires a paused seed")
+    }
+    e.suspend(i)
+    clear_verification(mut e, i)
+    work_schedule(mut e.work, i)
+}
+
+/// Use only on the reserved turn, with the original admission and root.
+/// A successful result permits a location change, never immediate sharing.
+pub fn Job.check_at(mut j: Job, admission: u64, root: str) -> (bool, storage.Report)
+    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    if j.generation != admission || !j.paused_seed() { fail std.sys.io(.Invalid, "location changed") }
+    let dir = storage.open_root(root)?
+    defer dir.close_quiet()
+    let (done, report, reused) = advance_seed(mut j, dir, true)?
+    if reused != 0 || report.reused != 0 { fail std.sys.io(.Invalid, "location requires a fresh check") }
+    (done, report)
+}

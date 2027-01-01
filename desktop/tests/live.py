@@ -270,6 +270,8 @@ def history_recovery(client, lab, directory):
                     if "priority_version" in replacement:
                         replacement["priority_version"] = replacement["action_version"]
                     payload.update(transfers=[replacement] + snapshot["transfers"][1:])
+            elif name in ("location", "compact-location", "held-location") and self.path == location_route:
+                payload = detail
             elif self.path == route:
                 if paths.count(route) == 1:
                     # No headers: the history deadline must release the worker.
@@ -334,6 +336,31 @@ def history_recovery(client, lab, directory):
                     stream.seek(16)
                     size = (2640, 1680) if name == "labels" else (1920, 1280)
                     check(struct.unpack("!II", stream.read(8)) == size, "unexpected labels viewport")
+            snapshot["locations"] = True
+            snapshot["read_only"] = False
+            transfers = snapshot["transfers"]
+            sample = next(t for t in transfers if t["name"] == "Transit network.osm")
+            sample["location"] = dict(kind="file", status="ready", checked_bytes=0)
+            snapshot["transfers"] = [sample] + [t for t in transfers if t is not sample]
+            location_route = f"/v1/transfers/{sample['id']}/location"
+            detail = dict(id=sample["id"], name=sample["name"], version=sample["action_version"],
+                          root="/data/Field recordings/Originals", location=sample["location"],
+                          target="", ticket="", message="")
+            for name in ("location", "compact-location", "held-location"):
+                if name == "held-location":
+                    sample["location"]["status"] = "held"
+                    sample["state"] = "error"
+                    detail.update(target="/data/Archive/Coastal survey/Verified copies", ticket="cccccccccccccccc")
+                paths.clear()
+                png = directory / (name + ".png")
+                args = [client, url, token, "--headless-render", png, "--" + name]
+                result = subprocess.run(args, timeout=15, stderr=subprocess.PIPE, text=True)
+                check(result.returncode == 0 and paths == ["/v1/snapshot", location_route]
+                      and "/data/" not in result.stderr, f"{name}: expected a private read-only preview")
+                with png.open("rb") as stream:
+                    stream.seek(16)
+                    size = (2640, 1680) if name == "location" else (1920, 1280)
+                    check(struct.unpack("!II", stream.read(8)) == size, "unexpected location viewport")
         finally:
             server.shutdown()
             thread.join()
@@ -545,6 +572,9 @@ def native_actions(lab, directory, port, node_port, magnet, address):
     # Compile a test-only entry alongside the real reducer and HTTP transport.
     (directory / "state-alias").symlink_to(lab.state, target_is_directory=True)
     lab.add("Operator controls.bin", 2, stage_only=True)
+    for folder in ("copy", "moved"):
+        (lab.data / folder).mkdir()
+    shutil.copyfile(lab.data / "Operator controls.bin", lab.data / "copy/Operator controls.bin")
     private_info = {"name": "Private.bin", "length": BLOCK, "piece length": BLOCK,
                     "pieces": hashlib.sha1(DATA).digest(), "private": 1}
     (lab.data / "Private.bin.torrent").write_bytes(encode({
@@ -773,6 +803,10 @@ def main():
             with daemon(binary, lab):
                 capabilities = lab.request("snapshot")
                 discovery(binary, lab, directory, args.client.resolve())
+                if capabilities.get("locations"):
+                    check((lab.data / "moved/Operator controls.bin").read_bytes() == DATA * 2,
+                          "native move changed the verified copy")
+                    print("Desktop location: operator relink and move, viewer denial and stale retry verified")
                 if capabilities.get("transfer_labels"):
                     print("Desktop labels: operator edits, rotation, delta, viewer read, 403 and stale 409 verified")
                 if "limits" in capabilities:
@@ -805,7 +839,7 @@ def main():
         if args.review:
             review = DESKTOP / ".tools/review"
             review.mkdir(exist_ok=True)
-            names = ["labels", "compact-labels", "label-conflict", "history", "compact-activity",
+            names = ["location", "compact-location", "held-location", "labels", "compact-labels", "label-conflict", "history", "compact-activity",
                      "activity", "dark", "files", "viewer", "add", "add-error", "magnet", "limits",
                      "priorities", "sharing"]
             if args.native_actions:

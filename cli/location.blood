@@ -1,0 +1,139 @@
+namespace typebt
+
+priv struct LocationOptions {
+    state: str = ""
+    json: bool = false
+    change: control.LocationChange = control.LocationChange { operation: "", root: "", version: "" }
+}
+
+priv fn location_options(args: [str]) -> LocationOptions fails { Usage } {
+    if args.len() < 2 || !control.transfer_id(args[1]) { fail Usage {} }
+    let opts = LocationOptions {}
+    let i: u64 = 2
+    if args[0] == "move" || args[0] == "relink" {
+        // Never resolve a symlink or silently normalize the intended path.
+        if args.len() < 3 || !control.location_root(args[2]) { fail Usage {} }
+        opts.change.operation = args[0].clone()
+        opts.change.root = args[2].clone()
+        i += 1
+    } else if args[0] != "location" { fail Usage {} }
+    while i < args.len() {
+        match args[i] {
+            "--json" if !opts.json => opts.json = true
+            "--cancel" | "--recover" if opts.change.operation.is_empty() => opts.change.operation = args[i][2..].clone()
+            "--state" if opts.state.is_empty() && i + 1 < args.len() => {
+                i += 1
+                if args[i].is_empty() || args[i].starts_with("--") { fail Usage {} }
+                opts.state = args[i].clone()
+            }
+            "--version" if opts.change.version.is_empty() && i + 1 < args.len() => {
+                i += 1
+                if !control.hex(args[i], 16) { fail Usage {} }
+                opts.change.version = args[i].clone()
+            }
+            _ => fail Usage {}
+        }
+        i += 1
+    }
+    if opts.state.is_empty() || (opts.change.operation.is_empty() && !opts.change.version.is_empty()) { fail Usage {} }
+    move opts
+}
+
+priv fn read_location(body: [u8], id: str) -> control.LocationPage fails { std.sys.IoError } {
+    let error = "invalid location from daemon"
+    let p = std.json.decode_bytes<control.LocationPage>(body) catch { _ => fail std.sys.io(.Invalid, error) }
+    let l = p.location
+    if p.id != id || !control.hex(p.version, 16) || (l.kind != "file" && l.kind != "folder") ||
+        p.name.is_empty() || p.name.contains("/") || p.name == "." || p.name == ".." {
+        fail std.sys.io(.Invalid, error)
+    }
+    let valid = match l.status {
+        "unavailable" | "ready" => p.ticket.is_empty() && p.target.is_empty() && l.checked_bytes == 0
+        "moving" | "relinking" | "held" => control.hex(p.ticket, 16) && control.location_root(p.target) &&
+            control.location_root(std.path.join(p.target, p.name)) && p.target != p.root &&
+            (l.kind == "file" || l.status == "relinking")
+        "moved" | "relinked" | "failed" | "cancelled" => control.hex(p.ticket, 16) && p.target.is_empty() &&
+            (l.kind == "file" || l.status != "moved")
+        _ => false
+    }
+    if !valid || (l.status != "unavailable" &&
+        (!control.location_root(p.root) || !control.location_root(std.path.join(p.root, p.name)))) {
+        fail std.sys.io(.Invalid, error)
+    }
+    move p
+}
+
+priv fn show_location(p: control.LocationPage, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json { std.sys.Stdio.write_out("${std.json.encode(p)}\n")?; return }
+    let out = std.bytes.Bytes.new()
+    out.push_str("${p.id}  ${p.location.status}  ·  ${p.location.checked_bytes} bytes checked\n")
+    out.push_str(if p.location.status == "held" || p.location.status == "moving" { "Original     " } else { "Current      " })
+    preview_quote(mut out, std.path.join(p.root, p.name))
+    if !p.target.is_empty() {
+        out.push_str("\nDestination  ")
+        preview_quote(mut out, std.path.join(p.target, p.name))
+    }
+    out.push_str("\nVersion      ${p.version}\n")
+    if !p.message.is_empty() {
+        preview_quote(mut out, p.message)
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+priv fn location_ticket(body: [u8]) -> str fails { std.sys.IoError } {
+    let uncertain = "location change unconfirmed; inspect the transfer before retrying"
+    let ack = std.json.decode_bytes<control.LocationAck>(body) catch { _ => fail std.sys.io(.Invalid, uncertain) }
+    if !ack.ok || !control.hex(ack.ticket, 16) { fail std.sys.io(.Invalid, uncertain) }
+    move ack.ticket
+}
+
+priv fn location_success(edit: control.LocationChange, before: control.LocationPage, p: control.LocationPage) -> bool {
+    if p.version == before.version { return false }
+    match edit.operation {
+        "move" => p.location.status == "moved" && p.root == edit.root
+        "relink" => p.location.status == "relinked" && p.root == edit.root
+        "cancel" => before.location.busy() && p.ticket == before.ticket && p.location.status == "cancelled" && p.root == before.root
+        "recover" => before.location.status == "held" && p.ticket == before.ticket &&
+            ((p.location.status == "cancelled" && p.root == before.root) ||
+             (p.location.status == "moved" && p.root == before.target))
+        _ => false
+    }
+}
+
+priv fn location(args: [str]) -> u8
+    needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+    fails { Usage, std.sys.IoError } {
+    let opts = location_options(args)?
+    let path = "/v1/transfers/${args[1]}/location"
+    let before = control.request(opts.state, .Read, path, "")?
+    if before.status != 200 { return remote_error(before)? }
+    let current = read_location(before.body, args[1])?
+    if opts.change.operation.is_empty() { show_location(current, opts.json)?; return 0 }
+    if opts.change.version.is_empty() { opts.change.version = current.version.clone() }
+    if opts.change.version != current.version { fail std.sys.io(.Invalid, "transfer changed; review its location") }
+    let reply = control.request(opts.state, .Write, path, std.json.encode(opts.change))?
+    if reply.status != 200 { return remote_error(reply)? }
+    let ticket = location_ticket(reply.body)?
+    let existing = opts.change.operation == "cancel" || opts.change.operation == "recover"
+    if existing != (ticket == current.ticket) {
+        fail std.sys.io(.Invalid, "operation changed; inspect the transfer location")
+    }
+    // A queued request can outlive this client. Never retry a write, and
+    // never claim the outcome of another operator's request as our own.
+    let delay: i64 = 40
+    loop {
+        let response = control.request(opts.state, .Read, path, "")?
+        if response.status != 200 { return remote_error(response)? }
+        let page = read_location(response.body, args[1])?
+        if page.ticket != ticket || page.name != current.name || page.location.kind != current.location.kind {
+            fail std.sys.io(.Invalid, "operation no longer available; inspect the transfer location")
+        }
+        if !page.location.busy() {
+            show_location(page, opts.json)?
+            return if location_success(opts.change, current, page) { 0 } else { 1 }
+        }
+        std.sys.Clock.sleep(std.time.millis(delay))
+        delay = std.num.min(1000, delay * 2)
+    }
+}

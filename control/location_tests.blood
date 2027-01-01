@@ -1,0 +1,11 @@
+namespace control
+
+test "locations are literal physical parent paths on the daemon host" {
+    for path in ["/data", "/data/Librairie 2026", "/資料", "/${std.text.repeat("a", 4094)}"] {
+        assert location_root(path)
+    }
+    for path in ["", "/", "./data", "data", "/data/", "/data/../elsewhere", "/data/.", "/data//images",
+        "/data/\x00ok", "/x\nchanged", "/x\u{202e}txt", "/${std.text.repeat("a", 4095)}"] {
+        assert !location_root(path)
+    }
+}

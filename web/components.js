@@ -227,7 +227,7 @@ function reasonBody(t){
     <p>${esc(t.reason)||`${count(t.verified_pieces)} of ${count(requiredPieces(t))} ${t.selection?'required ':''}pieces verified.`}</p>
     ${t.can_select_files?'<p>File selection locks permanently on resume or recheck.</p>':''}
     <div class="io-observation">${t.upload_limited||t.download_limited?`<div>Session limit: ${[t.upload_limited&&'upload',t.download_limited&&'download'].filter(Boolean).join(' and ')}</div>`:''}${workDetails(t)}</div>
-    <button class="link with-icon" data-jump="${target}">${action}${icon('right',15)}</button>${labelsBody(t)}</div>`;
+    <button class="link with-icon" data-jump="${target}">${action}${icon('right',15)}</button>${locationBody(t)}${labelsBody(t)}</div>`;
 }
 const priorityOptions=t=>t.can_select_files?[...priorities,'skip']:priorities;
 function filePriority(f,index,t){

@@ -538,3 +538,146 @@ test('real daemon: cancel a pending magnet, then select and publish a subset',as
   assert.ok(await viewer.locator('#act').isDisabled());
   if(process.env.REVIEW)await viewer.locator('#inspector').screenshot({path:'build/web-live/served.png'});
 });
+
+test('real daemon: verified location relink and move file stay paused and preserve the original copy',async t=>{
+  const root=fs.realpathSync(fs.mkdtempSync('/tmp/typebt-location-'));
+  const hooks=[];
+  t.after(async()=>{
+    try{await hooks[1]?.()}
+    finally{
+      try{await hooks[0]?.()}
+      finally{fs.rmSync(root,{recursive:true,force:true})}
+    }
+  });
+  const name='Survey.bin',copy=`${root}/copy`,destination=`${root}/archive`;
+  const payload=Buffer.alloc(16384,71);
+  const info={name,length:payload.length,'piece length':16384,pieces:createHash('sha1').update(payload).digest()};
+  fs.writeFileSync(`${root}/survey.torrent`,encode({info}));
+  fs.mkdirSync(copy);fs.mkdirSync(destination);
+  for(const parent of [root,copy])fs.writeFileSync(`${parent}/${name}`,payload);
+  const {origin}=await start(root,hooks);
+  const browser=await chromium.launch();
+  hooks.push(()=>browser.close());
+  const page=await browser.newPage();
+  const $=selector=>page.locator(selector);
+  page.setDefaultTimeout(10000);
+  await page.goto(origin);
+  try{
+    await $('#auth input').fill(fs.readFileSync(`${root}/state/token`,'utf8').trim());
+    await $('#auth .primary').click();
+  }catch{throw Error('Local credential entry failed')}
+  await $('#add').click();
+  await $('[name=metadata]').fill(`${root}/survey.torrent`);
+  await $('[name=root]').fill(root);
+  await $('#import .primary').click();
+  await $('#rows .status.seed').waitFor();
+  await $('#rows button').click();
+  await $('#act').click();
+  await $('#rows .status.stop').waitFor();
+  for(const [operation,parent,success] of [['relink',copy,'Data verified and relinked'],['move',destination,'File moved']]){
+    await $('#location').click();
+    if(operation==='move')await $('#location-change').click();
+    await $('#location-draft select').selectOption(operation);
+    await $('#location-draft textarea').fill(parent);
+    await $('#location-editor .primary').click();
+    assert.ok(await $('#location-message').isHidden());
+    assert.ok(!(await $('#location-editor').innerText()).includes('Location updated.'));
+    assert.equal(await $('#proposed-path').textContent(),`${parent}/${name}`);
+    if(operation==='move')await $('#location-editor input').check();
+    await $('#location-editor .primary').click();
+    await $('#location-editor [role=status]').filter({hasText:success}).waitFor();
+    assert.equal(await $('#current-path').textContent(),`${parent}/${name}`);
+    await page.keyboard.press('Escape');
+    assert.ok(await $('#rows .status.stop').isVisible());
+    assert.ok(fs.readFileSync(`${root}/${name}`).equals(payload));
+    assert.ok(fs.readFileSync(`${parent}/${name}`).equals(payload));
+    assert.equal(fs.existsSync(`${copy}/${name}`),operation==='relink');
+  }
+  await $('#act').click();
+  await $('#rows .status.seed').waitFor();
+});
+
+test('real daemon: cancel a running check and resolve a different interrupted move',async t=>{
+  const root=fs.realpathSync(fs.mkdtempSync('/tmp/typebt-location-recovery-'));
+  const hooks=[];
+  t.after(async()=>{
+    try{await hooks[1]?.()}
+    finally{
+      try{await hooks[0]?.()}
+      finally{fs.rmSync(root,{recursive:true,force:true})}
+    }
+  });
+  const state=`${root}/state`,source=`${root}/original`,target=`${root}/destination`;
+  for(const path of [state,source,target])fs.mkdirSync(path,{mode:0o700});
+  const sha=(algorithm,bytes)=>createHash(algorithm).update(bytes).digest('hex');
+  function paused(info){
+    const meta=encode({info}),digest=sha('sha256',meta);
+    fs.writeFileSync(`${state}/${digest}.torrent`,meta);
+    return {id:sha('sha1',encode(info)),digest,root:source,mode:'seed',connect:'',announce:false,
+      paused:true,publishing:false};
+  }
+  // Model an interrupted rename with the expected inode at the destination
+  // and a different file obstructing the original name. Keep mtime exact.
+  const payload=Buffer.alloc(16384,71),name='Survey.bin';
+  const info={name,length:payload.length,'piece length':16384,pieces:createHash('sha1').update(payload).digest()};
+  const held=paused(info);
+  const moved=`${target}/${name}`,old=`${source}/${name}`;
+  fs.writeFileSync(moved,payload);fs.utimesSync(moved,1,1);
+  fs.writeFileSync(old,'retain');
+  const stat=fs.statSync(moved);
+  const identity={dev:stat.dev,source:fs.statSync(source).ino,source_hi:0,target:fs.statSync(target).ino,
+    target_hi:0,leaf:stat.ino,leaf_hi:0,length:payload.length,modified:1000000000,
+    commitment:sha('sha256',`${sha('sha256',encode(info))}:${name}`)};
+  const intent={identity,ticket:'1234567890abcdef',digest:held.digest,source,target};
+  // A sparse file leaves enough work for an actual cancellation over HTTP.
+  const width=1<<20,count=16384,large='Contour data.bin';
+  const hash=createHash('sha1').update(Buffer.alloc(width)).digest();
+  const other=paused({name:large,length:width*count,'piece length':width,pieces:Buffer.alloc(count*20,hash)});
+  fs.writeFileSync(`${source}/${large}`,'');fs.truncateSync(`${source}/${large}`,width*count);
+  const session=`${state}/session.json`;
+  fs.writeFileSync(session,JSON.stringify({version:9,limits:{upload_kib_s:0,download_kib_s:0},
+    transfers:[other,held],pending_moves:{[held.id]:intent}}));
+  const {origin}=await start(root,hooks);
+  const browser=await chromium.launch();
+  hooks.push(()=>browser.close());
+  const page=await browser.newPage();
+  page.setDefaultTimeout(7500);
+  const $=selector=>page.locator(selector);
+  const writes=[];
+  page.on('request',req=>{
+    if(req.method()==='POST')writes.push(req.postDataJSON().operation);
+  });
+  await page.goto(origin);
+  try{
+    await $('#auth input').fill(fs.readFileSync(`${state}/token`,'utf8').trim());
+    await $('#auth .primary').click();
+  }catch{throw Error('Local credential entry failed')}
+  await $('#rows button').filter({hasText:large}).click();
+  await $('#location').click();
+  const submit=$('#location-editor .primary');
+  await $('#location-draft select').selectOption('move');
+  await $('#location-draft textarea').fill(target);
+  await submit.click();await $('#location-editor input').check();await submit.click();
+  await submit.filter({hasText:'Cancel check'}).click();
+  await $('#location-editor [role=status]').filter({hasText:'cancelled'}).waitFor();
+  assert.equal(fs.statSync(`${source}/${large}`).size,width*count);
+  assert.ok(!fs.existsSync(`${target}/${large}`));
+  await page.keyboard.press('Escape');
+  await $('#rows button').filter({hasText:name}).click();
+  await $('#location').click();
+  await submit.filter({hasText:'Check again'}).waitFor();
+  assert.equal(await $('#current-path').textContent(),old);
+  assert.equal(await $('#location-target').textContent(),moved);
+  assert.match(await $('#location-editor').innerText(),/may already have moved/);
+  fs.renameSync(old,`${source}/retained`);
+  await submit.click();
+  await $('#location-editor [role=status]').filter({hasText:'File moved'}).waitFor();
+  assert.equal(await $('#current-path').textContent(),moved);
+  assert.equal(fs.statSync(moved).ino,stat.ino);
+  assert.equal(fs.readFileSync(`${source}/retained`,'utf8'),'retain');
+  const saved=JSON.parse(fs.readFileSync(session));
+  assert.ok(!saved.pending_moves);
+  assert.equal(saved.transfers.find(t=>t.id===held.id).root,target);
+  assert.ok(saved.transfers.every(t=>t.paused));
+  assert.deepEqual(writes,['move','cancel','recover']);
+});

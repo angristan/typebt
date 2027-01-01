@@ -199,7 +199,11 @@ class Labels(control.DaemonHarness):
             self.assertEqual(path.read_bytes(), original)
             self.action("pause")
             self.assertEqual(json.loads(path.read_bytes())["version"], 1)
-            self.put(["saved"], version=before["version"])
+            paused = self.read()
+            self.assertEqual(paused["labels"], before["labels"])
+            self.assertNotEqual(paused["version"], before["version"])
+            self.put(["saved"], version=before["version"], status=409)
+            self.put(["saved"], version=paused["version"])
             self.cli("limits", "--download-kib-s", "42")
             saved = self.read()
             limits = self.request()["limits"]

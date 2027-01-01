@@ -14,6 +14,11 @@ priv struct LabelDraft {
     stale: bool = false
 }
 
+priv fn unsafe_character(c: u32) -> bool {
+    c < 32 || (c >= 127 && c <= 159) || c == 0x061c || c == 0x200e || c == 0x200f ||
+        (c >= 0x2028 && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) || c == 0xfeff
+}
+
 priv fn valid_label(value: str) -> bool {
     if value.is_empty() || value.len() > 48 || value.contains(",") { return false }
     let first = true
@@ -101,10 +106,10 @@ priv fn refresh_labels(mut s: State) {
 }
 
 priv fn open_labels(mut s: State) {
-    if !s.online || s.writing || s.queued.is_some() || !s.data.transfer_labels.is_set() { return }
+    if selected_locked(s) || !s.online || s.writing || s.queued.is_some() || !s.data.transfer_labels.is_set() { return }
     if s.panel is .Labels && !s.labels.stale { return }
     if s.pending_versions.contains(s.selected) {
-        s.notice = "Waiting for updated labels."
+        s.notice = "Waiting for transfer update."
         return
     }
     for t in s.data.transfers {
@@ -120,7 +125,7 @@ priv fn open_labels(mut s: State) {
 }
 
 priv fn pending_labels(s: State) -> Option<LabelChange> {
-    if !(s.panel is .Labels) || s.viewer || s.data.read_only || !s.data.transfer_labels.is_set() ||
+    if !(s.panel is .Labels) || selected_locked(s) || s.viewer || s.data.read_only || !s.data.transfer_labels.is_set() ||
         s.labels.stale || s.selected != s.labels.id || s.pending_versions.contains(s.selected) { return .None }
     let .Some(labels) = parse_labels(s.labels.text) else { return .None }
     for t in s.data.transfers {

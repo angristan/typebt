@@ -136,6 +136,17 @@ assert the lifecycle events TypeBT sends.
   of an identical v2 file. On publication the daemon keeps readers
   connected, drops idle complete sources and updates its PEX upload flag.
   The standalone downloader exits after publication.
+- **Seed locations:** [Linux CLI and API tests](../tests/test_location.py)
+  cover single-file moves, relinking existing files and folders, v1, pure
+  v2 and hybrid checks, and refusal to overwrite or move a shared file.
+  [Recovery tests](../tests/test_location_recovery.py) reconstruct interrupted
+  moves, restart with conflicting or missing data, exercise 32 concurrent
+  holds and cancel a check during an unrelated upload. [Storage tests](../storage/move_tests.blood)
+  exercise separate filesystems and failed directory barriers.
+  [Daemon tests](../daemon/location_fault_tests.blood) inject file and
+  manifest sync errors. See [path requirements and recovery](control.md#change-a-seeds-location).
+  Physical moves cover single files on one filesystem. Concurrent outside
+  writers and mount aliases are outside the tested contract.
 - **Storage failures:** [native tests](../storage/failure_tests.blood)
   interrupt writes and syncs on real staged files, including the two ends
   of a skipped file. They inject an error at each directory sync after

@@ -1,0 +1,196 @@
+namespace typebtd
+
+// One live check at a time. Interrupted moves only reserve their own
+// two paths. Bound recovery I/O even if several drives go offline in turn.
+priv const MOVE_LIMIT: u64 = 32
+
+// Only the short interval from a verified source to a durable new root
+// needs a journal. Restart never executes a queued request to rename.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MoveIntent {
+    digest: str
+    source: str
+    target: str
+    identity: storage.MoveIdentity
+    ticket: str
+}
+
+priv fn valid_intents(manifest: Manifest) -> bool {
+    let moves = manifest.pending_moves
+    if moves.is_empty() { return true }
+    if manifest.version < 9 || moves.len() > MOVE_LIMIT { return false }
+    let found: u64 = 0
+    for entry in manifest.transfers {
+        if moves.get_view(entry.id) is .Some(intent) {
+            if entry.digest != intent.digest || entry.mode != "seed" || !entry.paused || entry.publishing ||
+                entry.root != intent.source || !control.hex(intent.ticket, 16) || !intent.identity.valid() ||
+                !control.location_root(intent.source) || !control.location_root(intent.target) ||
+                intent.source == intent.target { return false }
+            found += 1
+        }
+    }
+    found == moves.len()
+}
+
+priv fn save_intent(mut lib: Library, id: str, move intent: MoveIntent, limits: session.Limits)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if lib.manifest.pending_moves.contains(id) || lib.manifest.pending_moves.len() >= MOVE_LIMIT {
+        fail std.sys.io(.Invalid, "move already pending")
+    }
+    let version = lib.manifest.version
+    let old = lib.manifest.limits
+    lib.manifest.version = if lib.manifest.interface.is_empty() { 9 } else { 10 }
+    lib.manifest.limits = .Some(limits)
+    lib.manifest.pending_moves.insert(id.clone(), move intent)
+    save(mut lib) catch {
+        err => {
+            lib.manifest.version = version
+            lib.manifest.limits = old
+            let _ = lib.manifest.pending_moves.remove(id)
+            fail err
+        }
+    }
+}
+
+// A pre-publication save failure after rename must leave the *intent*
+// live. A published but unconfirmed manifest fences the whole writer.
+priv fn commit_location(mut lib: Library, i: u64, root: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let previous = std.mem.replace(mut lib.manifest.transfers[i].root, root.clone())
+    let id = lib.manifest.transfers[i].id.clone()
+    let intent = lib.manifest.pending_moves.remove(id)
+    save(mut lib) catch {
+        err => {
+            lib.manifest.transfers[i].root = move previous
+            if move intent is .Some(item) { lib.manifest.pending_moves.insert(move id, move item) }
+            fail err
+        }
+    }
+}
+
+priv fn eligible_parent(lib: Library, parent: str, m: torrent.Meta) -> bool {
+    if !source_ok(lib, parent, m) || !control.location_root(std.path.join(parent, m.name)) { return false }
+    for part in parent.split("/") {
+        if std.text.ascii_lower_str(part).starts_with(".typebt-") { return false }
+    }
+    true
+}
+
+priv fn intersects(a: str, b: str) -> bool { inside(a, b) || inside(b, a) }
+
+// Reserve payload names, not an entire download directory. All transfer
+// modes count, even an empty download which has yet to create its stage.
+priv fn location_conflict(lib: Library, e: session.Engine, i: u64, target: str, physical: bool) -> bool {
+    let j = e.jobs[i]
+    let source = std.path.join(j.root, j.meta.name)
+    let dest = std.path.join(target, j.meta.name)
+    if intersects(source, dest) { return true }
+    for k in 0..e.jobs.len() {
+        if k == i { continue }
+        let job = e.jobs[k]
+        let other = std.path.join(job.root, job.meta.name)
+        if intersects(dest, other) || (physical && intersects(source, other)) { return true }
+        if lib.manifest.pending_moves.get_view(job.id) is .Some(intent) {
+            let reserved = std.path.join(intent.target, job.meta.name)
+            if intersects(dest, reserved) || (physical && intersects(source, reserved)) { return true }
+        }
+    }
+    false
+}
+
+priv fn location_reserved(lib: Library, e: session.Engine, parent: str, m: torrent.Meta) -> bool {
+    if lib.relocation.is_none() && lib.manifest.pending_moves.is_empty() { return false }
+    let payload = std.path.join(parent, m.name)
+    if lib.relocation is .Some(boxed) {
+        let w = boxed.view()
+        let .Some(i) = e.find(w.id) else { return true }
+        let j = e.jobs[i]
+        if intersects(payload, std.path.join(w.target, j.meta.name)) ||
+            (w.plan.is_some() && intersects(payload, std.path.join(j.root, j.meta.name))) { return true }
+    }
+    for id in lib.manifest.pending_moves.keys_view() {
+        let .Some(intent) = lib.manifest.pending_moves.get_view(id) else { return true }
+        let .Some(i) = e.find(id) else { return true }
+        let name = e.jobs[i].meta.name
+        if intersects(payload, std.path.join(intent.source, name)) ||
+            intersects(payload, std.path.join(intent.target, name)) { return true }
+    }
+    false
+}
+
+priv fn install_location(mut lib: Library, mut e: session.Engine, i: u64, w: LocationWork) -> LocationOutcome
+    needs { std.os.Libc, std.sys.Fs, storage.PublishPosix } {
+    let entry = lib.manifest.transfers[i]
+    if !location_eligible(lib, e, i) || e.jobs[i].action_version != w.version ||
+        entry.id != w.id || e.jobs[i].admission() != w.admission ||
+        location_conflict(lib, e, i, w.target, w.plan.is_some()) { return .Conflict }
+    if w.plan is .Some(plan) {
+        let fresh = storage.plan_move(e.jobs[i].meta, entry.root, w.target) catch {
+            std.sys.IoError {} => return .Conflict
+        }
+        if fresh != plan { return .Conflict }
+        let intent = MoveIntent {
+            digest: entry.digest.clone(), source: entry.root.clone(),
+            target: w.target.clone(), identity: plan.identity.clone(), ticket: w.ticket.clone()
+        }
+        save_intent(mut lib, w.id, move intent, e.limits()) catch { std.sys.IoError {} => return .SaveFailed }
+        // After crossing this boundary even an error can mean the new
+        // name is visible. Neither side may be shared until reconciled.
+        plan.rename(e.jobs[i].meta, e.jobs[i].root, w.target) catch {
+            std.sys.IoError {} => {
+                // A failed file sync or a denied rename can leave both
+                // names untouched. Only clear this intent after confirming
+                // the complete original stamp and an absent destination.
+                let old = storage.plan_move(e.jobs[i].meta, e.jobs[i].root, w.target) catch {
+                    std.sys.IoError {} => return .Held
+                }
+                if old != plan { return .Held }
+                commit_location(mut lib, i, e.jobs[i].root) catch { std.sys.IoError {} => return .Held }
+                return .RenameFailed
+            }
+        }
+    }
+    commit_location(mut lib, i, w.target) catch {
+        std.sys.IoError {} => return if w.plan.is_some() { .Held } else { .SaveFailed }
+    }
+    e.jobs[i].root = w.target.clone()
+    if w.plan.is_some() { .Moved } else { .Relinked }
+}
+
+// Called after the whole library has loaded, before the first peer or
+// tracker turn, and on an explicit operator request to retry a held move.
+priv fn resolve_move(mut lib: Library, mut e: session.Engine, i: u64, intent: MoveIntent) -> LocationOutcome
+    needs { std.os.Libc, std.sys.Fs } {
+    if !eligible_parent(lib, intent.source, e.jobs[i].meta) ||
+        !eligible_parent(lib, intent.target, e.jobs[i].meta) ||
+        location_conflict(lib, e, i, intent.target, true) { return .Held }
+    let position = storage.recover_move(intent.identity, e.jobs[i].meta, intent.source, intent.target) catch {
+        std.sys.IoError {} => return .Held
+    }
+    invalidate_checkpoint(lib.state, intent.digest) catch { std.sys.IoError {} => return .Held }
+    let root = if position == .Original { intent.source.clone() } else { intent.target.clone() }
+    commit_location(mut lib, i, root) catch { std.sys.IoError {} => return .Held }
+    e.jobs[i].root = move root
+    if position == .Original { .Cancelled } else { .Moved }
+}
+
+priv fn recover_locations(mut lib: Library, mut e: session.Engine)
+    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    // Resolution removes a journal entry. Iterate a snapshot of its keys,
+    // validating all layouts before saving any recovery decisions.
+    let ids = lib.manifest.pending_moves.keys_view().to_vec()
+    for id in ids {
+        let .Some(i) = e.find(id) else { fail std.sys.io(.Invalid, "unknown pending transfer") }
+        if e.jobs[i].meta.multi || e.jobs[i].mode != .Seed || !lib.manifest.transfers[i].paused {
+            fail std.sys.io(.Invalid, "invalid move layout")
+        }
+    }
+    for id in ids {
+        let .Some(i) = e.find(id) else { fail std.sys.io(.Invalid, "unknown pending transfer") }
+        let .Some(saved) = lib.manifest.pending_moves.get_cloned(id) else { fail std.sys.io(.Invalid, "missing intent") }
+        let outcome = resolve_move(mut lib, mut e, i, saved)
+        if lib.unconfirmed { fail std.sys.io(.Invalid, "cannot confirm location recovery") }
+        lib.locations.insert(e.jobs[i].admission(), LocationResult { ticket: move saved.ticket, outcome })
+    }
+}

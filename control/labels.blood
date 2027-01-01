@@ -27,10 +27,7 @@ pub fn valid_labels(labels: [str]) -> bool {
         let first = true
         let space = false
         for c in label.chars() {
-            let n: u32 = c
-            if n < 0x20 || (n >= 0x7f && n <= 0x9f) || n == 0x61c ||
-                n == 0x200e || n == 0x200f || (n >= 0x2028 && n <= 0x202e) ||
-                (n >= 0x2066 && n <= 0x2069) || n == 0xfeff { return false }
+            if unsafe_display(c) { return false }
             space = std.text.is_whitespace(c)
             if first && space { return false }
             first = false

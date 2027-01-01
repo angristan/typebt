@@ -8,7 +8,7 @@ function staleTransfer(id){
   return staleLabels.has(id)||stalePriorities.has(id);
 }
 function transferControl(t){
-  $('#act').disabled=!online||pending||readOnly!==false||!t||staleTransfer(t.id);
+  $('#act').disabled=!online||pending||readOnly!==false||!t||lockedLocation(t)||staleTransfer(t.id);
 }
 function controls(){
   pauseOption();
@@ -19,7 +19,8 @@ function controls(){
   $('#speed')?.refresh?.();
   $('#label-editor')?.refresh?.();
   $('#edit-labels')?.setAttribute('aria-disabled',String(!canLabel(selectedItem())));
-  if(staleTransfer(selected))for(const button of $$('#recheck,#remove,#confirm'))button.disabled=true;
+  $('#location-editor')?.refresh?.();
+  if(lockedLocation(selectedItem())||staleTransfer(selected))for(const button of $$('#recheck,#remove,#confirm'))button.disabled=true;
 }
 function connection(text,snapshot){
   const bar=$('#connection');
@@ -52,6 +53,14 @@ async function request(path,method,signal,body){
     method,headers,body:JSON.stringify(body),signal,mode:'same-origin',credentials:'omit',
     cache:'no-store',redirect:'error',referrerPolicy:'same-origin'
   });
+  if(path.endsWith('/location')&&response.status!==200){
+    const error=new ApiError('Location unavailable.',response.status);
+    if(response.status===409){
+      const conflict=await response.json().catch(()=>null);
+      error.locationBusy=conflict?.ok===false&&conflict.code==='location_busy';
+    }
+    throw error;
+  }
   if(response.status===401)throw new ApiError('Token rejected.',response.status);
   // A conflict invalidates the captured version even without a JSON error body.
   if(response.status===409&&path.endsWith('/labels'))throw new ApiError('Labels changed.',409);
@@ -77,6 +86,8 @@ function reconnect(message=''){
   resetFiles();
   resetActivity();
   daemonHistory=false;
+  $('#location-editor')?.remove();
+  awaitingLocation.clear();locations=false;
   stalePriorities.clear();
   staleLabels.clear();transferLabels=false;
   readOnly=null;pausedImport=false;limits=null;awaitingLimits=null;
@@ -129,6 +140,12 @@ async function poll(){
     connection(`${message} ${observed===null?'':`Last observation: ${stamp()}. `}Retrying…`);
   }
   reading=null;
+  // Only a completed poll can invalidate access here. Writes also set
+  // online=false briefly while awaiting their first fresh observation.
+  if(!online&&$('#location-editor')){
+    dialog.close();
+    $('#location-editor').remove();
+  }
   render();
   if(restoreFocus)focusSelection();
   timer=setTimeout(poll,Math.max(online?0:1000,1000-(performance.now()-start)));
@@ -136,6 +153,7 @@ async function poll(){
 // Serialize writes and discard in-flight reads. Never replay a mutation on timeout.
 async function mutate(action,t,body,cancel){
   if(pending||!online||readOnly!==false)return;
+  if(t&&lockedLocation(data[positions.get(t.id)]))return;
   if(t&&action!=='priority'&&action!=='labels'){
     const current=data.find(row=>row.id===t.id);
     if(!current||staleTransfer(t.id)||t.action_version!==current.action_version||!sameFileContext(t,current)){
@@ -232,7 +250,7 @@ function resetFiles(){
   filePage=null;
 }
 function canPrioritize(t=selectedItem()){
-  return online&&!pending&&readOnly===false&&view===3&&t?.priority_version&&
+  return online&&!pending&&readOnly===false&&view===3&&!lockedLocation(t)&&t?.priority_version&&
     filePage?.ready&&filePage.id===t.id&&sameFileContext(filePage,t)&&!staleTransfer(t.id);
 }
 function priorityControls(){

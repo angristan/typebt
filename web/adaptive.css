@@ -268,3 +268,14 @@ dialog code{display:block;font:var(--xs)/1.5 var(--mono);color:var(--secondary);
 .file-nav span{margin-right:auto}
 .files [role=alert]{color:var(--alert)}
 @media(max-width:760px){.file-nav .control{height:38px}}
+
+.location-line{display:flex;align-items:baseline;gap:12px;grid-column:1/-1;color:var(--secondary);font-size:var(--sm)}
+.location-line button{flex:none}
+#location-editor :is([role],#location-message):empty{display:none}
+#location-info>div:not(#location-draft),#location-editor :is(strong,p):not(:empty){display:block;margin-block:10px}
+#location-info>div,#location-editor p{font-size:var(--sm)}
+#location-editor code{white-space:break-spaces;margin:3px 0;color:var(--ink);font-size:var(--sm)}
+#location-editor textarea{resize:vertical;line-height:1.4}
+#location-draft label:last-of-type{margin-bottom:4px}
+#location-editor #parent-help{margin-top:0;color:var(--muted)}
+#location-editor .modal-end{flex-wrap:wrap}

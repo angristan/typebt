@@ -1,6 +1,6 @@
 namespace ribbon
 
-priv enum Panel { Activity, Peers, Trackers, Files, Labels, Limits, AddForm, Confirm(str) }
+priv enum Panel { Activity, Peers, Trackers, Files, Location, Labels, Limits, AddForm, Confirm(str) }
 
 priv enum Msg {
     Sort(str)
@@ -24,6 +24,7 @@ priv enum Msg {
     Priority(str, u64, Priority)
     Page(u64)
     Limit(bool, str)
+    Location(LocationEdit)
     LabelText(str)
     SaveLabels
     SaveLimits
@@ -57,6 +58,8 @@ priv struct State {
     reveal: bool = false
     activity: Activity = Activity {}
     history: Vec<Point> = []
+    reading_location: bool = false
+    location: LocationDraft = LocationDraft {}
     labels: LabelDraft = LabelDraft {}
     pending_versions: Map<str, str> = Map.new<str, str>()
     draft: LimitDraft = LimitDraft {}
@@ -155,7 +158,7 @@ priv fn choose(mut s: State, id: str) {
 priv fn reconcile(mut s: State) {
     // Keep an open editor attached to its original transfer until dismissal,
     // including when a filter, a completed download or a removal hides it.
-    if s.panel is .Labels { return }
+    if s.panel is .Labels || s.panel is .Location { return }
     let first = ""
     for i in 0..s.data.transfers.len() {
         if matches(s, i) {
@@ -190,6 +193,7 @@ priv fn poll_request(s: State) -> Request {
 priv fn merge_delta(mut current: Snapshot, mut snap: Snapshot) -> bool {
     let .Set(count) = snap.transfer_count else { return false }
     let .Set(elapsed) = snap.elapsed_ms else { return false }
+    if snap.locations.is_set() != current.locations.is_set() { return false }
     if snap.transfer_labels.is_set() != current.transfer_labels.is_set() { return false }
     if snap.limits.is_set() != current.limits.is_set() { return false }
     if (snap.activity_history is .Set(true)) != (current.activity_history is .Set(true)) { return false }
@@ -269,7 +273,9 @@ priv fn accept(mut s: State, move snap: Snapshot, now: u64) {
     }
     s.data = move snap
     if sort { refresh_labels(mut s) }
+    if s.panel is .Labels && selected_locked(s) { s.labels = LabelDraft {}; s.panel = .Activity }
     if sort { reorder(mut s); index_search(mut s) }
+    refresh_location(mut s)
     reconcile(mut s)
     // Small sessions can resume sending the first page inline. Detach any
     // old file request, but let the worker finish before sending another one.
@@ -292,7 +298,7 @@ priv fn accept(mut s: State, move snap: Snapshot, now: u64) {
         s.queued = .None
     }
     s.online = now - s.last_change < 5_000_000_000
-    if !s.online { s.resync = true }
+    if !s.online { s.resync = true; close_location(mut s) }
     s.connection = if s.online { "" } else { "Snapshot unchanged. Retrying…" }
     if advertised(s) {
         s.history.clear()
@@ -514,6 +520,10 @@ priv fn set_priority(mut s: State, id: str, change: Priority) {
 }
 
 priv fn can_dispatch(s: State, req: Request) -> bool {
+    if req.path.ends_with("/location") {
+        let .Some(change) = location_change(s) else { return false }
+        return req.path == "transfers/${s.selected}/location" && req.revision == .Some(s.revision) && req.body == std.json.encode(change)
+    }
     if req.path.ends_with("/labels") {
         let .Some(change) = pending_labels(s) else { return false }
         return req.path == "transfers/${s.selected}/labels" && req.revision == .Some(s.revision) && req.body == std.json.encode(change)
@@ -524,13 +534,13 @@ priv fn can_dispatch(s: State, req: Request) -> bool {
     }
     if req.path == "transfers" { return true }
     if req.path == "transfers/paused" { return supports_paused(s.data) }
-    if s.pending_versions.contains(s.selected) || !req.path.starts_with("transfers/${s.selected}/") { return false }
+    if selected_locked(s) || s.pending_versions.contains(s.selected) || !req.path.starts_with("transfers/${s.selected}/") { return false }
     req.revision.is_none() || req.revision == .Some(s.revision)
 }
 
 priv fn writable(s: State) -> bool { !s.data.read_only && s.online && !s.writing && s.queued.is_none() }
 
-priv fn transfer_writable(s: State) -> bool { writable(s) && !s.pending_versions.contains(s.selected) }
+priv fn transfer_writable(s: State) -> bool { writable(s) && !selected_locked(s) && !s.pending_versions.contains(s.selected) }
 
 priv fn update(mut s: State, move msg: Msg) {
     // A submitted form stays fixed until its acknowledgement. Navigation and
@@ -543,7 +553,7 @@ priv fn update(mut s: State, move msg: Msg) {
             clear_discovery(mut s)
             if is_magnet(s) { s.metadata = "" }
         }
-    } else if (s.queued.is_some() || s.writing) && (s.panel is .AddForm || s.panel is .Limits || s.panel is .Labels) { return }
+    } else if (s.queued.is_some() || s.writing) && (s.panel is .AddForm || s.panel is .Limits || s.panel is .Labels || s.panel is .Location) { return }
     match move msg {
         .Theme => s.colors = if s.colors.dark { Palette {} } else { dark_palette() }
         .Scrub(seconds) => {
@@ -564,21 +574,24 @@ priv fn update(mut s: State, move msg: Msg) {
         .Search(q) => { s.search = move q; index_search(mut s); reconcile(mut s); s.reveal = true }
         .Filter(f) => { s.filter = move f; reconcile(mut s); s.reveal = true }
         .Select(id) => {
+            if s.panel is .Location { return }
             if s.panel is .Labels {
                 if id != s.selected { s.notice = "Close Labels before switching transfers." }
                 return
             }
             choose(mut s, id); reconcile(mut s); s.reveal = true
         }
-        .Step(forward) => if !(s.panel is .Labels) { step(mut s, forward) }
+        .Step(forward) => if !(s.panel is .Labels || s.panel is .Location) { step(mut s, forward) }
         .Cancel => {
             s.labels = LabelDraft {}
-            let editing = s.panel is .Labels
+            s.location = LocationDraft {}
+            let editing = s.panel is .Labels || s.panel is .Location
             if s.panel is .Activity { s.search = ""; s.hits.clear(); reconcile(mut s); s.reveal = true }
             s.panel = .Activity
             if editing { reconcile(mut s) }
             s.notice = ""
         }
+        .Location(edit) => edit_location(mut s, move edit)
         .LabelText(text) => if s.panel is .Labels && writable(s) && !s.labels.stale {
             s.labels.text = move text
             s.notice = ""
@@ -595,6 +608,8 @@ priv fn update(mut s: State, move msg: Msg) {
             s.queued = .Some(Request { path: "limits", body: std.json.encode(limits) })
         }
         .Open(p) => {
+            if p is .Location && !(s.panel is .Labels) { open_location(mut s); return }
+            if s.panel is .Location { return }
             if p is .Labels { open_labels(mut s); return }
             if s.panel is .Labels { return }
             if p is .Limits {
@@ -633,7 +648,7 @@ priv fn update(mut s: State, move msg: Msg) {
         .Priority(id, generation, change) => if generation == s.generation { set_priority(mut s, id, change) }
         .Submit => { let _ = submit_import(mut s) }
         .Change(id, action) => {
-            if s.panel is .Labels || s.panel is .Limits || !transfer_writable(s) || s.selected != id { return }
+            if s.panel is .Location || s.panel is .Labels || s.panel is .Limits || !transfer_writable(s) || s.selected != id { return }
             if action == "remove" {
                 let .Confirm(target) = s.panel else { return }
                 if target != id { return }

@@ -26,6 +26,16 @@ pub fn read_metadata(path: str) -> std.bytes.Bytes needs { std.os.Libc, std.sys.
     std.sys.Fs.read_regular_bounded_fd(fd, torrent.META_LIMIT)?
 }
 
+// Inspect the leaf without opening it: even an O_NONBLOCK open of a device
+// could have side effects. Intermediates are directory descriptors throughout.
+priv fn stat_beneath(dir: std.os.DirFd, parts: [str]) -> std.sys.Stat
+    needs { std.os.Libc } fails { std.os.Errno } {
+    if parts.len() == 1 { return std.sys.stat_meta(dir.fstatat_bytes(parts[0], std.os.AT_SYMLINK_NOFOLLOW)?) }
+    let child = dir.open_dir_at_nofollow(parts[0])?
+    defer child.close_quiet()
+    stat_beneath(child, parts[1..])?
+}
+
 priv fn open_beneath(dir: std.os.DirFd, parts: [str], flags: i32) -> std.os.Fd
     needs { std.os.Libc } fails { std.os.Errno } {
     if parts.len() == 1 { return dir.open_at_bytes(parts[0], flags, 0)? }

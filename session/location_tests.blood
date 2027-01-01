@@ -1,0 +1,24 @@
+namespace session
+
+test "preparing a new seed location clears verified state and authorization before the first turn" {
+    provide { std.sys.Host, NoDevice } {
+        let e = Engine.open(std.sys.SocketAddr.localhost(0))?
+        defer { let _ = try e.close() }
+        let j = priority_job()?
+        j.generation = 0
+        j.state = .Paused
+        j.mode = .Seed
+        j.bitfield = full_bitmap(j.meta.piece_count())
+        j.authorized = true
+        j.verified_bytes = j.meta.total
+        j.verified_pieces = j.meta.piece_count()
+        e.add(move j)?
+        e.check_candidate(0)?
+        assert e.jobs[0].verified_bytes == 0 && e.jobs[0].verified_pieces == 0
+        assert e.jobs[0].bitfield.is_empty() && !e.jobs[0].authorized
+        assert e.jobs[0].state == .Paused && !e.jobs[0].active()
+        assert e.next_check() == .Some(0) && e.work.active.len() == 1
+        e.suspend(0)
+        assert e.next_check().is_none()
+    }
+}

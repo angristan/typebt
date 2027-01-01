@@ -1,0 +1,239 @@
+namespace typebtd
+
+// Keep real descriptors, exclusive rename and directory names. Interrupt
+// the session file, session directory and payload file syncs in order.
+// The storage suite exercises both descriptor-relative directory barriers.
+priv layer LocationCut(cut: u64, retry: u64): std.sys.Fs needs { std.sys.Fs } {
+    let order: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let n = order.fetch_add(1, .Relaxed)
+        if n == cut || n == retry { fail std.sys.io(.Other { code: std.os.ENOSPC }, "file") }
+        std.sys.Fs.sync(fd, how)?
+    }
+
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        let n = order.fetch_add(1, .Relaxed)
+        if n == cut || n == retry { fail std.sys.io(.Other { code: std.os.EIO }, "directory") }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+priv fn prepare_location(mut lib: Library, mut e: session.Engine, root: str, physical: bool, name: str = "test")
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError, std.json.Bad } {
+    std.sys.Fs.make_dir_all(lib.state)?
+    std.sys.Fs.make_dir_all("$root/source")?
+    std.sys.Fs.make_dir_all("$root/target")?
+    std.sys.write_text("$root/source/$name", "abc")?
+    if !physical { std.sys.write_text("$root/target/$name", "abc")? }
+    let b = std.bytes.Bytes.new()
+    b.push_str("d4:infod6:lengthi3e4:name${name.len()}:$name")
+    b.push_str("12:piece lengthi4e6:pieces20:")
+    b.push_bytes(std.crypto.sha1("abc"))
+    b.push_str("ee")
+    let args = control.Import { metadata: "", root: "$root/source", mode: "seed" }
+    assert import_bytes(mut lib, mut e, move args, b, true).status == 200
+    let i = e.jobs.len() - 1
+    let id = e.jobs[i].id.clone()
+    let edit = control.LocationChange {
+        operation: if physical { "move" } else { "relink" },
+        root: "$root/target", version: e.jobs[i].action_version.clone()
+    }
+    let checkpoint = "${lib.state}/${lib.manifest.transfers[i].digest}.tbv"
+    std.sys.write_text(checkpoint, "prior")?
+    let reply = change_location(mut lib, mut e, id, std.json.encode(edit))
+    if reply.status != 200 { fail std.sys.io(.Invalid, reply.body.to_str() ?? "invalid reply") }
+    assert !std.sys.Fs.exists(checkpoint)?
+    let ack = std.json.decode_bytes<control.LocationAck>(reply.body)?
+    let assert .Some(work) = lib.relocation
+    assert ack.ok && ack.ticket == work.view().ticket && ack.ticket != e.jobs[i].action_version
+    assert e.jobs[i].action_version != edit.version
+    assert e.jobs[i].state == .Paused && !e.jobs[i].active()
+}
+
+test "a move restart selects the only durable location at each session and payload sync" {
+    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live, storage.PublishPosix } {
+        for cut in 0..=5 {
+            let base = if std.os.target() == .MacOs { "/private/tmp" } else { "/tmp" }
+            let tmp = std.r#test.TempDir.new_in(base, "move-cut")?
+            defer tmp.close_quiet()
+            let root = tmp.path()
+            let state = "$root/state"
+            let lib = Library { state: state.clone(), allowed: root.clone(), trust: .FileGeneration }
+            let e = session.Engine.open(std.sys.SocketAddr.localhost(0))?
+            defer { let _ = try e.close() }
+            prepare_location(mut lib, mut e, root, true)?
+            let queued = e.jobs[0].action_version.clone()
+            let fenced = cut == 1 || cut == 4
+            provide { LocationCut(cut, cut) } {
+                let result = try advance(mut lib, mut e)
+                assert result.is_err() == fenced
+            }
+            assert lib.unconfirmed == fenced
+            assert e.jobs[0].state == .Paused && !e.jobs[0].active()
+            assert e.jobs[0].verified_bytes == 0 && e.jobs[0].reused_bytes == 0
+            if !fenced {
+                assert e.jobs[0].action_version != queued && e.next_check().is_none()
+                let assert .Some(last) = lib.locations.get_view(e.jobs[0].admission())
+                if cut == 0 { assert last.outcome == .SaveFailed }
+                else if cut == 2 { assert last.outcome == .RenameFailed && !location_locked(lib, e.jobs[0].id) }
+                else if cut == 5 { assert last.outcome == .Moved }
+                else {
+                    assert last.outcome == .Held && location_locked(lib, e.jobs[0].id)
+                    // Even an unrelated durable write must preserve the intent.
+                    save_limits(mut lib, session.Limits.unlimited())?
+                }
+            }
+            let moved = cut >= 3
+            let parent = if moved { "$root/target" } else { "$root/source" }
+            let other = if moved { "$root/source" } else { "$root/target" }
+            let visible = read_manifest(state)?
+            assert visible.pending_moves.contains(e.jobs[0].id) == (cut == 1 || cut == 3)
+            assert visible.transfers[0].root == (if cut >= 4 { "$root/target" } else { "$root/source" })
+            assert !std.sys.Fs.exists("$other/test")? && std.sys.Fs.read_text("$parent/test")? == "abc"
+            let restarted = Library { state: state.clone(), allowed: root.clone(), manifest: move visible, trust: .FileGeneration }
+            let fresh = session.Engine.open(std.sys.SocketAddr.localhost(0))?
+            defer { let _ = try fresh.close() }
+            restore(mut restarted, mut fresh)?
+            recover_locations(mut restarted, mut fresh)?
+            assert fresh.jobs[0].state == .Paused && fresh.jobs[0].root == parent && fresh.next_check().is_none()
+            assert fresh.jobs[0].read_bytes == 0 && !fresh.jobs[0].active()
+            let after = read_manifest(state)?
+            assert after.transfers[0].root == parent && after.transfers[0].paused && after.pending_moves.is_empty()
+            assert !std.sys.Fs.exists("$other/test")? && std.sys.Fs.read_text("$parent/test")? == "abc"
+            let id = fresh.jobs[0].id.clone()
+            let version = fresh.jobs[0].action_version.clone()
+            assert change(mut restarted, mut fresh, id, "resume", version).status == 200
+            assert advance(mut restarted, mut fresh)?
+            assert fresh.jobs[0].state == .Seeding && fresh.jobs[0].read_bytes == 3 && fresh.jobs[0].reused_bytes == 0
+        }
+    }
+}
+
+test "failed durable cancellation after file sync failure retains the intent or fences the writer" {
+    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live, storage.PublishPosix } {
+        for retry in 3..=4 {
+            let base = if std.os.target() == .MacOs { "/private/tmp" } else { "/tmp" }
+            let tmp = std.r#test.TempDir.new_in(base, "move-retry")?
+            defer tmp.close_quiet()
+            let root = tmp.path()
+            let state = "$root/state"
+            let lib = Library { state: state.clone(), allowed: root.clone() }
+            let e = session.Engine.open(std.sys.SocketAddr.localhost(0))?
+            defer { let _ = try e.close() }
+            prepare_location(mut lib, mut e, root, true)?
+            provide { LocationCut(2, retry) } {
+                let result = try advance(mut lib, mut e)
+                assert result.is_err() == (retry == 4)
+            }
+            assert lib.unconfirmed == (retry == 4)
+            assert lib.manifest.pending_moves.contains(e.jobs[0].id)
+            let visible = read_manifest(state)?
+            assert visible.pending_moves.contains(e.jobs[0].id) == (retry == 3)
+            assert visible.transfers[0].root == "$root/source" && visible.transfers[0].paused
+            assert std.sys.Fs.read_text("$root/source/test")? == "abc" && !std.sys.Fs.exists("$root/target/test")?
+            if !lib.unconfirmed {
+                let assert .Some(last) = lib.locations.get_view(e.jobs[0].admission())
+                assert last.outcome == .Held
+                assert retry_location(mut lib, mut e, 0).status == 200
+                assert read_manifest(state)?.pending_moves.is_empty() && !lib.unconfirmed
+                assert !location_locked(lib, e.jobs[0].id) && e.jobs[0].state == .Paused
+            }
+        }
+    }
+}
+
+test "recovery isolates failed checkpoint and manifest syncs until publication fences all writes" {
+    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live, storage.PublishPosix } {
+        // The first resolution syncs the checkpoint deletion, the manifest
+        // file, then the state directory. Only the last failure stops startup.
+        for cut in 0..3 {
+            let base = if std.os.target() == .MacOs { "/private/tmp" } else { "/tmp" }
+            let tmp = std.r#test.TempDir.new_in(base, "move-pair")?
+            defer tmp.close_quiet()
+            let root = tmp.path()
+            let state = "$root/state"
+            let lib = Library { state: state.clone(), allowed: root.clone() }
+            let e = session.Engine.open(std.sys.SocketAddr.localhost(0))?
+            defer { let _ = try e.close() }
+            for name in ["one", "two"] {
+                prepare_location(mut lib, mut e, root, true, name)?
+                provide { LocationCut(3, 3) } {
+                    assert advance(mut lib, mut e)?
+                }
+                assert !lib.unconfirmed && std.sys.Fs.read_text("$root/target/$name")? == "abc"
+            }
+            let both = read_manifest(state)?
+            assert both.pending_moves.len() == 2
+            let first = both.pending_moves.keys_view()[0].clone()
+            let second = both.pending_moves.keys_view()[1].clone()
+            for entry in both.transfers { std.sys.write_text("$state/${entry.digest}.tbv", "prior")? }
+            let next = Library { state: state.clone(), allowed: root.clone(), manifest: move both }
+            let fresh = session.Engine.open(std.sys.SocketAddr.localhost(0))?
+            defer { let _ = try fresh.close() }
+            restore(mut next, mut fresh)?
+            provide { LocationCut(cut, cut) } {
+                let started = try recover_locations(mut next, mut fresh)
+                assert started.is_err() == (cut == 2)
+            }
+            let visible = read_manifest(state)?
+            assert next.unconfirmed == (cut == 2)
+            assert visible.pending_moves.len() == 1
+            assert visible.pending_moves.contains(first) == (cut != 2)
+            assert visible.pending_moves.contains(second) == (cut == 2)
+            assert location_locked(next, first) && location_locked(next, second) == (cut == 2)
+            if cut == 2 {
+                assert next.locations.is_empty()
+                let assert .Some(i) = fresh.find(second)
+                assert std.sys.Fs.exists("$state/${visible.transfers[i].digest}.tbv")?
+            } else {
+                let assert .Some(i) = fresh.find(first)
+                let assert .Some(j) = fresh.find(second)
+                let assert .Some(a) = next.locations.get_view(fresh.jobs[i].admission())
+                let assert .Some(b) = next.locations.get_view(fresh.jobs[j].admission())
+                assert a.outcome == .Held && b.outcome == .Moved
+            }
+            let last = Library { state: state.clone(), allowed: root.clone(), manifest: move visible }
+            let check = session.Engine.open(std.sys.SocketAddr.localhost(0))?
+            defer { let _ = try check.close() }
+            restore(mut last, mut check)?
+            recover_locations(mut last, mut check)?
+            assert read_manifest(state)?.pending_moves.is_empty() && !last.unconfirmed
+            for j in check.jobs {
+                assert j.root == "$root/target" && j.state == .Paused && !j.active()
+                assert std.sys.Fs.read_text("${j.root}/${j.meta.name}")? == "abc"
+            }
+        }
+    }
+}
+
+test "relink cannot change either payload and a failed session sync rolls back or fences a published root" {
+    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live, storage.PublishPosix } {
+        for cut in 0..=2 {
+            let base = if std.os.target() == .MacOs { "/private/tmp" } else { "/tmp" }
+            let tmp = std.r#test.TempDir.new_in(base, "relink-cut")?
+            defer tmp.close_quiet()
+            let root = tmp.path()
+            let state = "$root/state"
+            let lib = Library { state: state.clone(), allowed: root.clone(), trust: .FileGeneration }
+            let e = session.Engine.open(std.sys.SocketAddr.localhost(0))?
+            defer { let _ = try e.close() }
+            prepare_location(mut lib, mut e, root, false)?
+            let a = std.sys.Fs.stat("$root/source/test")?
+            let b = std.sys.Fs.stat("$root/target/test")?
+            provide { LocationCut(cut, cut) } {
+                let result = try advance(mut lib, mut e)
+                assert result.is_err() == (cut == 1)
+            }
+            assert lib.unconfirmed == (cut == 1)
+            assert std.sys.Fs.stat("$root/source/test")? == a && std.sys.Fs.stat("$root/target/test")? == b
+            assert e.jobs[0].state == .Paused && e.jobs[0].verified_bytes == 0 && e.jobs[0].read_bytes == 3
+            assert e.jobs[0].root == (if cut == 2 { "$root/target" } else { "$root/source" })
+            let visible = read_manifest(state)?
+            assert visible.pending_moves.is_empty() && visible.version == 1
+            assert visible.transfers[0].root == (if cut == 0 { "$root/source" } else { "$root/target" })
+        }
+    }
+}

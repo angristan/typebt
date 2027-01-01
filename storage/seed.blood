@@ -5,6 +5,7 @@ namespace storage
 pub struct SeedCheck {
     priv check: Check
     priv path: str
+    priv candidate: bool = false
     priv data: Vec<u8> = []
     priv restoring: bool = false
     priv accounted: u64 = 0
@@ -38,10 +39,45 @@ pub fn SeedCheck.begin(m: torrent.Meta, move path: str) -> SeedCheck
 
 pub fn SeedCheck.report(s: SeedCheck) -> Report { s.check.report }
 
+/// Check a proposed location from scratch without creating or consulting
+/// a checkpoint. Screen every candidate leaf before the first payload read.
+pub fn SeedCheck.candidate(m: torrent.Meta) -> SeedCheck {
+    SeedCheck { check: Check.begin(m), path: "", candidate: true }
+}
+
+/// Check the top-level name synchronously. Inspect descendants in bounded
+/// batches on the ordinary verification queue.
+pub fn require_candidate(m: torrent.Meta, parent: str) needs { std.os.Libc } fails { std.sys.IoError } {
+    let dir = open_root(parent)?
+    defer dir.close_quiet()
+    let st = stat_beneath(dir, [m.name.clone()]) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, m.name)
+    }
+    if m.multi {
+        if st.kind != .Dir { fail std.sys.io(.Invalid, m.name) }
+    } else if st.kind != .File || st.len != m.total { fail std.sys.io(.Invalid, m.name) }
+}
+
+priv fn candidate_stamps(mut c: Check, m: torrent.Meta, dir: std.os.DirFd)
+    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let first = c.stamps.len()
+    let end = batch_end(m, first, FILE_BATCH)
+    for i in first..end {
+        if m.files[i].padding { c.stamps.push(file_stamp(m, dir, i)?); continue }
+        let path = m.relative_path(i)
+        let st = stat_beneath(dir, path.split("/")) catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, path)
+        }
+        if st.kind != .File || st.len != m.files[i].length { fail std.sys.io(.Invalid, path) }
+        c.stamps.push(st)
+    }
+}
+
 // Update the generation table in place while collecting the snapshot.
 // Each file is fingerprinted once, even across thousands of durable saves.
 priv fn seed_stamps(mut s: SeedCheck, m: torrent.Meta, dir: std.os.DirFd)
     needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    if s.candidate { candidate_stamps(mut s.check, m, dir)?; return }
     let first = s.check.stamps.len()
     collect_batch(mut s.check, m, dir)?
     if s.path.is_empty() { return }

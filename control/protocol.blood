@@ -47,6 +47,14 @@ pub fn hex(s: str, length: u64) -> bool {
 
 pub fn transfer_id(s: str) -> bool { hex(s, 40) || hex(s, 64) }
 
+// Keep controls and invisible direction changes out of editable names and
+// paths that an operator needs to review on one line.
+priv fn unsafe_display(n: u32) -> bool {
+    n < 0x20 || (n >= 0x7f && n <= 0x9f) || n == 0x61c ||
+        n == 0x200e || n == 0x200f || (n >= 0x2028 && n <= 0x202e) ||
+        (n >= 0x2066 && n <= 0x2069) || n == 0xfeff
+}
+
 pub fn action(s: str) -> bool {
     s == "pause" || s == "resume" || s == "remove" || s == "recheck"
 }

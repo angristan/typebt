@@ -1,0 +1,258 @@
+namespace typebtd
+
+// Keep one relocation in the ordinary verification queue. Both admission
+// and version must still match when its last turn crosses into publication.
+priv struct LocationWork {
+    admission: u64
+    id: str
+    version: str
+    finish: str
+    ticket: str
+    target: str
+    plan: Option<storage.MovePlan>
+    checked_bytes: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum LocationOutcome { Moved, Relinked, Cancelled, Held, Conflict, Unreadable, Mismatch, SaveFailed, RenameFailed }
+
+priv struct LocationResult {
+    ticket: str
+    outcome: LocationOutcome
+    checked_bytes: u64 = 0
+}
+
+priv fn LocationOutcome.status(outcome: LocationOutcome) -> str {
+    match outcome {
+        .Moved => "moved"
+        .Relinked => "relinked"
+        .Cancelled => "cancelled"
+        .Held => "held"
+        .Conflict | .Unreadable | .Mismatch | .SaveFailed | .RenameFailed => "failed"
+    }
+}
+
+priv fn LocationOutcome.explain(outcome: LocationOutcome) -> str {
+    match outcome {
+        .Moved => "File moved. Resume to verify and share it."
+        .Relinked => "Location updated. Resume to verify and share the files."
+        .Cancelled => "Location unchanged. The original path is still selected."
+        .Held => "The file may already have moved. Check both paths and their permissions, then check again. Recovery never moves or deletes files."
+        .Conflict => "The file or its location changed during verification. Check both paths."
+        .Unreadable => "Cannot verify the data. Check file types, sizes and permissions."
+        .Mismatch => "The data failed piece verification. Location unchanged."
+        .SaveFailed => "Cannot save the new location. Check free space and session permissions."
+        .RenameFailed => "Could not sync or rename the file. The original path is unchanged. Check disk health, space and permissions."
+    }
+}
+
+priv fn location_locked(lib: Library, id: str) -> bool {
+    if lib.relocation is .Some(work) && work.view().id == id { return true }
+    lib.manifest.pending_moves.contains(id)
+}
+
+priv fn location_eligible(lib: Library, e: session.Engine, i: u64) -> bool {
+    let j = e.jobs[i]
+    let entry = lib.manifest.transfers[i]
+    j.paused_seed() && !lib.held.get(i) && entry.paused && entry.mode == "seed" &&
+        !entry.publishing && entry.id == j.id && entry.root == j.root && eligible_parent(lib, j.root, j.meta)
+}
+
+// A listener conflict can survive a successful recovery. Keep the ticket
+// and the chosen path observable without enabling another relocation.
+priv fn location_visible(lib: Library, e: session.Engine, i: u64) -> bool {
+    let j = e.jobs[i]
+    location_locked(lib, j.id) || location_eligible(lib, e, i) ||
+        (lib.held.get(i) && lib.locations.contains(j.admission()))
+}
+
+priv fn location_state(lib: Library, j: session.Job) -> control.Location {
+    let kind = if j.meta.multi { "folder" } else { "file" }
+    if lib.relocation is .Some(boxed) && boxed.view().admission == j.admission() {
+        let w = boxed.view()
+        return control.Location {
+            kind, status: if w.plan.is_some() { "moving" } else { "relinking" }, checked_bytes: w.checked_bytes
+        }
+    }
+    if lib.locations.get_view(j.admission()) is .Some(last) {
+        return control.Location { kind, status: last.outcome.status(), checked_bytes: last.checked_bytes }
+    }
+    control.Location { kind, status: "ready", checked_bytes: 0 }
+}
+
+priv fn location_page(lib: Library, e: session.Engine, id: str) -> Reply {
+    let .Some(i) = e.find(id) else { return problem(404, "Unknown transfer.") }
+    let j = e.jobs[i]
+    let page = control.LocationPage {
+        id: id.clone(), version: j.action_version.clone(), root: j.root.clone(), name: j.meta.name.clone(),
+        location: location_state(lib, j), ticket: "", target: "", message: ""
+    }
+    if page.location.busy() && lib.relocation is .Some(boxed) {
+        page.ticket = boxed.view().ticket.clone()
+        page.target = boxed.view().target.clone()
+        page.message = "Verifying the complete payload. The transfer will stay paused."
+    } else if !location_visible(lib, e, i) {
+        page.location.status = "unavailable"
+        page.location.checked_bytes = 0
+        page.message = "Choose a paused full seed to change its location."
+    } else if lib.locations.get_view(j.admission()) is .Some(last) {
+        if last.outcome == .Held && lib.manifest.pending_moves.get_view(id) is .Some(intent) {
+            page.target = intent.target.clone()
+        }
+        page.ticket = last.ticket.clone()
+        page.message = last.outcome.explain()
+        if lib.held.get(i) && last.outcome != .Held {
+            let result = if last.outcome == .Moved { "File moved." } else { "The original path is still selected." }
+            page.message = "$result Resolve the listener conflict before resuming."
+        }
+    }
+    let body = std.bytes.Bytes.new()
+    body.push_str(std.json.encode(page))
+    Reply { body: move body }
+}
+
+priv fn location_ack(ticket: str) -> Reply {
+    let body = std.bytes.Bytes.new()
+    body.push_str(std.json.encode(control.LocationAck { ok: true, ticket: ticket.clone() }))
+    Reply { body: move body }
+}
+
+priv fn finish_location(mut lib: Library, mut e: session.Engine, i: u64, move w: LocationWork, result: LocationOutcome)
+    needs { std.sys.Net, std.sys.Poll } {
+    e.suspend(i)
+    e.jobs[i].action_version = move w.finish
+    lib.locations.insert(w.admission, LocationResult {
+        ticket: move w.ticket, outcome: result, checked_bytes: w.checked_bytes
+    })
+    lib.revision += 1
+}
+
+priv fn cancel_location(mut lib: Library, mut e: session.Engine, i: u64) -> Reply
+    needs { std.sys.Net, std.sys.Poll } {
+    let conflict = "No check in progress for this transfer."
+    let .Some(current) = lib.relocation else { return problem(409, conflict) }
+    if current.view().admission != e.jobs[i].admission() { return problem(409, conflict) }
+    let .Some(boxed) = std.mem.replace(mut lib.relocation, .None) else { return problem(409, conflict) }
+    let w = boxed.into_inner()
+    let reply = location_ack(w.ticket)
+    finish_location(mut lib, mut e, i, move w, .Cancelled)
+    move reply
+}
+
+priv fn retry_location(mut lib: Library, mut e: session.Engine, i: u64) -> Reply
+    needs { std.os.Libc, std.sys.Fs, std.sys.Random } {
+    let conflict = "No unconfirmed move for this transfer."
+    let .Some(saved) = lib.manifest.pending_moves.get_cloned(e.jobs[i].id) else { return problem(409, conflict) }
+    let version = new_version() catch { std.sys.IoError {} => return problem(503, "Cannot refresh transfer version.") }
+    let outcome = resolve_move(mut lib, mut e, i, saved)
+    if lib.unconfirmed { return problem(503, "Restart the daemon to confirm the location.") }
+    let reply = location_ack(saved.ticket)
+    let checked = if lib.locations.get_view(e.jobs[i].admission()) is .Some(last) { last.checked_bytes } else { 0 }
+    e.jobs[i].action_version = move version
+    lib.locations.insert(e.jobs[i].admission(), LocationResult { ticket: move saved.ticket, outcome, checked_bytes: checked })
+    lib.revision += 1
+    move reply
+}
+
+priv fn change_location(mut lib: Library, mut e: session.Engine, id: str, body: [u8]) -> Reply
+    needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll } {
+    let edit = std.json.decode_bytes<control.LocationChange>(body) catch {
+        std.json.Bad {} => return problem(400, "Supply the operation, root and current transfer version.")
+    }
+    if !control.hex(edit.version, 16) { return problem(400, "Invalid transfer version.") }
+    let physical = edit.operation == "move"
+    if physical || edit.operation == "relink" {
+        if !control.location_root(edit.root) { return problem(400, "Use an absolute parent directory on the daemon host.") }
+    } else if !edit.root.is_empty() || (edit.operation != "cancel" && edit.operation != "recover") {
+        return problem(400, "Use move or relink with a parent directory, or cancel or recover with an empty root.")
+    }
+    let .Some(i) = e.find(id) else { return problem(404, "Unknown transfer.") }
+    if e.jobs[i].action_version != edit.version { return problem(409, "Transfer changed. Review its location again.") }
+    if edit.operation == "cancel" { return cancel_location(mut lib, mut e, i) }
+    if edit.operation == "recover" { return retry_location(mut lib, mut e, i) }
+    if lib.relocation.is_some() {
+        return problem(409, "Finish the pending location change first.", "location_busy")
+    }
+    if lib.manifest.pending_moves.contains(id) {
+        return problem(409, "Resolve the interrupted move first.")
+    }
+    if physical && lib.manifest.pending_moves.len() >= MOVE_LIMIT {
+        return problem(409, "Resolve an interrupted move before moving another file.", "location_busy")
+    }
+    if !location_eligible(lib, e, i) { return problem(409, "Choose a paused full seed.") }
+    if !eligible_parent(lib, edit.root, e.jobs[i].meta) {
+        return problem(400, "Use a permitted parent directory outside private state and staging paths.")
+    }
+    if location_conflict(lib, e, i, edit.root, physical) { return problem(409, "The payload path overlaps this or another transfer.") }
+    let plan: Option<storage.MovePlan> = .None
+    if physical {
+        if e.jobs[i].meta.multi { return problem(409, "Move only supports single files. Use Relink for an existing folder.") }
+        let prepared = storage.plan_move(e.jobs[i].meta, e.jobs[i].root, edit.root) catch {
+            std.sys.IoError {} => return problem(409, "Check ownership, permissions and the file. The destination must be free on the same filesystem.")
+        }
+        plan = .Some(move prepared)
+    } else {
+        storage.require_candidate(e.jobs[i].meta, edit.root) catch {
+            std.sys.IoError {} => return problem(409, "Choose the existing parent of a matching file or folder.")
+        }
+    }
+    // Reserve all versions before changing the checkpoint or scheduling work.
+    // A later random-source failure cannot strand an already renamed file.
+    let (version, finish, ticket) = try { (new_version()?, new_version()?, new_version()?) } catch {
+        std.sys.IoError {} => return problem(503, "Cannot start a location change.")
+    }
+    invalidate_checkpoint(lib.state, lib.manifest.transfers[i].digest) catch {
+        std.sys.IoError {} => return problem(503, "Cannot clear earlier verification state.")
+    }
+    e.check_candidate(i) catch { std.sys.IoError {} => return problem(409, "Transfer no longer paused.") }
+    let reply = location_ack(ticket)
+    let admission = e.jobs[i].admission()
+    let _ = lib.locations.remove(admission)
+    e.jobs[i].action_version = version.clone()
+    lib.relocation = .Some(Box.new(LocationWork {
+        admission, id: id.clone(), version: move version, finish: move finish,
+        ticket: move ticket, target: move edit.root, plan: move plan
+    }))
+    lib.revision += 1
+    move reply
+}
+
+@derive(Copy)
+priv enum CandidateStep { Pending, Verified, Failed(LocationOutcome) }
+
+priv fn check_location(mut j: session.Job, source: str, mut w: LocationWork) -> CandidateStep
+    needs { std.os.Libc, std.sys.Fs } {
+    let (done, report) = try {
+        if w.plan.is_some() { j.check_at(w.admission, source)? } else { j.check_at(w.admission, w.target)? }
+    } catch { std.sys.IoError {} => return .Failed(.Unreadable) }
+    w.checked_bytes = report.verified_bytes
+    if report.failed != 0 { return .Failed(.Mismatch) }
+    if !done { return .Pending }
+    if report.unchecked != 0 || report.verified != j.meta.piece_count() || report.verified_bytes != j.meta.total {
+        return .Failed(.Mismatch)
+    }
+    .Verified
+}
+
+priv fn advance_location(mut lib: Library, mut e: session.Engine, i: u64)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, storage.PublishPosix }
+    fails { std.sys.IoError } {
+    let active = std.mem.replace(mut lib.relocation, .None)
+    let .Some(boxed) = move active else { fail std.sys.io(.Invalid, "missing location check") }
+    let w = boxed.view()
+    if w.admission != e.jobs[i].admission() || e.jobs[i].id != w.id || e.jobs[i].action_version != w.version {
+        fail std.sys.io(.Invalid, "unexpected location check owner")
+    }
+    let items = boxed.view_of_mut()
+    let step = check_location(mut e.jobs[i], lib.manifest.transfers[i].root, mut items[0])
+    let outcome = match step {
+        .Pending => {
+            lib.relocation = .Some(move boxed)
+            return
+        }
+        .Verified => install_location(mut lib, mut e, i, boxed.view())
+        .Failed(error) => error
+    }
+    if lib.unconfirmed { fail std.sys.io(.Invalid, "cannot confirm location save; reload required") }
+    finish_location(mut lib, mut e, i, boxed.into_inner(), outcome)
+}

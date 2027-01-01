@@ -133,6 +133,11 @@ priv fn route(mut s: Server, mut lib: Library, mut e: session.Engine,
     }
     let parts = path.split("/")
     if parts.len() == 5 && parts[1] == "v1" && parts[2] == "transfers" && control.transfer_id(parts[3]) {
+        if parts[4] == "location" {
+            if request.access != .Operator { return problem(403, "Location details require operator access.") }
+            if request.post { return change_location(mut lib, mut e, parts[3], body) }
+            return location_page(lib, e, parts[3])
+        }
         if parts[4] == "labels" {
             if request.post { return change_labels(mut lib, mut e, parts[3], body) }
             return label_page(lib, e, parts[3])

@@ -2,6 +2,7 @@ namespace ribbon
 
 priv fn read_failed(mut s: State, move message: str) {
     s.activity = Activity {}
+    close_location(mut s)
     s.resync = true
     s.connection = move message
     s.online = false
@@ -20,6 +21,7 @@ priv fn receive(mut s: State, move reply: Reply, now: u64) {
         return
     }
     s.reading = false
+    s.reading_location = false
     if std.mem.replace(mut s.fetching, .None) is .Some(request) {
         // Authentication and connection failures apply to the session.
         // An ordinary page failure belongs only to its original selection.
@@ -48,6 +50,9 @@ priv fn receive(mut s: State, move reply: Reply, now: u64) {
     match move reply {
         .Files | .PageFailed | .History | .CredentialChanged => ()
         .Data(data) => accept(mut s, move data, now)
+        .Location(page) => receive_location(mut s, move page)
+        .LocationAccepted(ticket) => accepted_location(mut s, move ticket)
+        .LocationError(hint) => location_error(mut s, move hint)
         .LabelsChanged => {
             s.resync = true
             invalidate_labels(mut s)
@@ -82,6 +87,7 @@ priv fn receive(mut s: State, move reply: Reply, now: u64) {
         }
         .Failed(message) => {
             if s.writing {
+                close_location(mut s)
                 s.resync = true
                 s.notice = if s.panel is .AddForm && is_magnet(s) { magnet_error(message) } else { move message }
             }
@@ -133,11 +139,16 @@ priv fn pump(mut s: State, requests: std.sync.Sink<Request>, replies: std.sync.C
                 s.activity = Activity {}
                 s.writing = requests.try_send(move req).is_ok()
                 s.notice = if !s.writing { "Worker unavailable" }
-                    else if s.panel is .AddForm && is_magnet(s) { "" } else { "Working…" }
+                    else if s.panel is .Location || s.panel is .AddForm && is_magnet(s) { "" } else { "Working…" }
             } else {
                 redraw = true
                 s.notice = "Session or selection changed. Action cancelled."
             }
+        } else if s.panel is .Location && s.location.load && writable(s) && !s.viewer && !s.pending_versions.contains(s.selected) {
+            s.location.load = false
+            s.reading = requests.try_send(Request { path: "transfers/${s.selected}/location" }).is_ok()
+            s.reading_location = s.reading
+            if !s.reading { read_failed(mut s, "Worker unavailable"); redraw = true }
         } else if need_page(s) {
             let path = "transfers/${s.selected}/files?offset=${s.offset}"
             s.reading = requests.try_send(Request { page: true, path: move path }).is_ok()
@@ -221,14 +232,14 @@ priv fn captured_priorities(s: State, scene: ui.Scene<Msg>, page: FilePage) -> s
 }
 
 @derive(Copy)
-priv enum Capture { None, Activity, CompactActivity, Labels, CompactLabels, LabelConflict, Limits, Files, Priorities, Dark, Add, AddError, Magnet, Trackers, Peers, CompactPeers }
+priv enum Capture { None, Activity, CompactActivity, Location, CompactLocation, HeldLocation, Labels, CompactLabels, LabelConflict, Limits, Files, Priorities, Dark, Add, AddError, Magnet, Trackers, Peers, CompactPeers }
 
 priv fn run(move target: Endpoint, path: str, viewer: bool, capture: Capture) -> u8
     needs { ui.WindowHost, std.sys.Stdio, std.sys.Threads, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let peers = capture is .Peers || capture is .CompactPeers
     let add = capture is .Add || capture is .AddError || capture is .Magnet
     let files = capture is .Files || capture is .Priorities
-    let compact = capture is .CompactLabels || capture is .LabelConflict || capture is .CompactActivity || capture is .Limits || capture is .Priorities || capture is .CompactPeers || add || capture is .Trackers
+    let compact = capture is .HeldLocation || capture is .CompactLocation || capture is .CompactLabels || capture is .LabelConflict || capture is .CompactActivity || capture is .Limits || capture is .Priorities || capture is .CompactPeers || add || capture is .Trackers
     let width: f32 = if compact { 960.0 } else { 1320.0 }
     let height: f32 = if compact { 640.0 } else { 840.0 }
     let window = ui.Window.open(width, height, "TypeBT · Transfers", .Light,
@@ -265,6 +276,16 @@ priv fn run(move target: Endpoint, path: str, viewer: bool, capture: Capture) ->
         let before = s.data.observed_ms
         if pump(mut s, requests, replies, now) {
             if before != s.data.observed_ms { snapshots += 1 }
+            if (capture is .Location || capture is .CompactLocation || capture is .HeldLocation) && writable(s) {
+                if !(s.panel is .Location) { update(mut s, .Open(.Location)) }
+                if s.location.page.is_some() && !(capture is .HeldLocation) {
+                    update(mut s, .Location(.Parent("/data/Archive/Coastal survey/Verified copies")))
+                    if capture is .CompactLocation {
+                        update(mut s, .Location(.Physical(true)))
+                        update(mut s, .Location(.Review(true)))
+                    }
+                }
+            }
             if capture is .Labels && s.online { update(mut s, .Search("label:Research")) }
             if capture is .CompactLabels && writable(s) {
                 update(mut s, .Open(.Labels))
@@ -324,7 +345,10 @@ priv fn run(move target: Endpoint, path: str, viewer: bool, capture: Capture) ->
             if now - started > 10_000_000_000 || !s.page_error.is_empty() { break }
             let ready = if files {
                 !s.selected.is_empty() && s.fetching.is_none() && !need_page(s)
-            } else if capture is .Labels { s.data.read_only && s.data.transfer_labels.is_set() && !s.selected.is_empty() }
+            } else if capture is .Location { s.location.page.is_some() }
+            else if capture is .HeldLocation { s.location.page is .Some(p) && p.location.status == "held" }
+            else if capture is .CompactLocation { s.location.review && s.location.physical }
+            else if capture is .Labels { s.data.read_only && s.data.transfer_labels.is_set() && !s.selected.is_empty() }
             else if capture is .CompactLabels { pending_labels(s).is_some() }
             else if capture is .LabelConflict { s.panel is .Labels && s.labels.stale && !s.labels.text.is_empty() }
             else if capture is .Limits { s.panel is .Limits && pending_limits(s).is_some() }
@@ -371,6 +395,9 @@ pub fn main() -> u8 {
         let extra = render && args.len() == 5
         let capture: Capture = if extra {
             match args[4] {
+                "--location" => .Location
+                "--held-location" => .HeldLocation
+                "--compact-location" => .CompactLocation
                 "--labels" => .Labels
                 "--compact-labels" => .CompactLabels
                 "--label-conflict" => .LabelConflict

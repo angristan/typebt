@@ -36,7 +36,7 @@ commands load credentials from files.
 
 Use one HTTP/1.1 request per connection. Send request bodies as UTF-8
 JSON with `Content-Type: application/json` and `Content-Length` in bytes.
-Imports and changes to priorities, labels or speed limits require a body.
+Imports and changes to priorities, labels, locations or speed limits require a body.
 Pause, resume, recheck and remove accept an optional version.
 The server closes each connection. Chunked requests,
 upgrades and compressed bodies are unsupported.
@@ -50,11 +50,13 @@ upgrades and compressed bodies are unsupported.
 | `GET /v1/transfers/ID/files?offset=N` | Up to 128 files starting at zero-based index N |
 | `GET /v1/transfers/ID/history` | Up to 60 observations of demand, payload and queues, oldest first |
 | `GET /v1/transfers/ID/labels` | The transfer ID, ordered labels and current transfer version |
+| `GET /v1/transfers/ID/location` | Operator only: current or original parent, proposed parent and check result |
 | `GET /metrics` | Prometheus text when `--metrics` is enabled |
 | `POST /v1/transfers` | `{"ok":true}` after saving and admitting the transfer |
 | `POST /v1/transfers/paused` | Imports a download in the paused state |
 | `POST /v1/transfers/ID/priority` | Saves a file's inclusion or request priority |
 | `POST /v1/transfers/ID/labels` | Replaces the transfer's labels at the supplied version |
+| `POST /v1/transfers/ID/location` | Accepts a move, relink, cancellation or recovery request and returns its ticket |
 | `POST /v1/transfers/ID/pause` | Stops transfer activity and records the paused state |
 | `POST /v1/transfers/ID/resume` | Resumes through a check of local data |
 | `POST /v1/transfers/ID/recheck` | Discards current piece trust and schedules verification |
@@ -199,9 +201,12 @@ Every row also carries `action_version`. It equals `priority_version` when
 that field is present and remains available for seeds and locked subsets.
 For pause, resume, recheck or remove, send the value you reviewed, for
 example `{"version":"e37bc647fe09a243"}`. This checks the admission,
-file choices and labels. Rates and pause state can change independently.
-A stale version returns
-409 before the daemon locks selection or starts work. The web and desktop
+file choices and labels. For full seeds, an effective pause, resume,
+recheck or location transition also changes the version. An ordinary
+download keeps its file-plan version across pause and resume unless the
+operation locks selection. Rates can change independently.
+A stale version returns 409 before the daemon locks selection or starts
+work. The web and desktop
 clients send this condition when supported. An empty body applies to the
 current transfer unconditionally.
 
@@ -302,6 +307,123 @@ Graphical search includes label substrings. The lowercase prefix
 With no name, it selects transfers with an empty list. Older daemons
 omit the capability and labels; clients hide the editor and search
 transfer names literally, including the prefix.
+
+### Change a seed's location
+
+Pause the full seed first. A transfer with unpublished data, a selected
+subset or an unresolved listener conflict cannot start a location change.
+Use the operator credential. Both methods on `/v1/transfers/ID/location`
+return 403 to viewers.
+
+| Action | Data to supply | Effect on files |
+| --- | --- | --- |
+| `relink` | An existing copy of the complete file or folder under the new parent | Reads and verifies the copy. The old data can already be missing. |
+| `move` | A single file at its original path and a free destination on the same filesystem | Verifies the source and renames it exclusively. No overwrite, copy or delete fallback. |
+
+Use existing absolute parent directories under `--allow-root` on the
+daemon host. Append the **unchanged** torrent name to each parent to
+see the affected paths. The complete paths must fit in 4,095 UTF-8 bytes.
+Avoid symlinks, `.` or `..` segments, repeated or trailing slashes, control
+characters, `.typebt-` directories and the daemon's private state.
+The destination cannot overlap another transfer's payload or the original.
+A move also requires exclusive use of the original path. Both immediate
+parents and the single-linked regular file must belong to the daemon
+account and disallow writes by group and others.
+
+Use stable, trusted directories. Keep other writers, mount aliases and
+access grants that allow outside changes out of the lab. The daemon
+checks the source file and parent identities again before the rename.
+The OS cannot make that rename conditional on the source inode.
+
+```sh
+typebt location ID --state DIR [--json]
+typebt relink ID PARENT --state DIR [--version HEX] [--json]
+typebt move ID PARENT --state DIR [--version HEX] [--json]
+typebt location ID --state DIR --cancel [--version HEX] [--json]
+typebt location ID --state DIR --recover [--version HEX] [--json]
+```
+
+The CLI reads the latest version before submitting. Pass `--version` to
+require the exact one you reviewed. It waits for the result and never
+repeats the write. Closing the CLI or inspector does not cancel a check.
+Use **Cancel check** or `--cancel` while verification is in progress.
+Once the daemon starts the rename, cancellation is too late.
+
+Full and incremental snapshots advertise `locations: true`. Participating
+rows include `location` with `kind` (`file` or `folder`), `status` and
+`checked_bytes`. This progress counts data verified for the change.
+It grants no upload availability. Paths and tickets stay out of snapshots.
+Older daemons omit the capability; clients hide the controls.
+
+For private details use `GET /v1/transfers/ID/location`. For example:
+
+```json
+{
+  "id": "1389a6d2d963c274884afe7a0544f71a68da8ed9",
+  "version": "e37bc647fe09a243",
+  "root": "/lab/data",
+  "name": "typebt-v1-boundary",
+  "location": {"kind":"folder","status":"ready","checked_bytes":0},
+  "ticket": "",
+  "target": "",
+  "message": ""
+}
+```
+
+Send exactly these three fields to `POST /v1/transfers/ID/location`:
+
+```json
+{"operation":"relink","root":"/lab/data/archive","version":"e37bc647fe09a243"}
+```
+
+`version` is the current `action_version`. Use `root: ""` for `cancel`
+and `recover`. HTTP 200 with `{"ok":true,"ticket":"79abcdef76543210"}`
+acknowledges acceptance. Check the same transfer again and match the
+ticket and final path before reporting success. Cancellation and recovery
+retain the original ticket. A lost reply or a new ticket calls for a
+fresh inspection. Do not retry the write automatically.
+
+| Status | Meaning |
+| --- | --- |
+| `ready` / `unavailable` | Ready for review / ineligible. `unavailable` appears only in private details. |
+| `moving` / `relinking` | Checking the original / proposed data. `target` holds the proposed parent. |
+| `moved` / `relinked` | The daemon saved the new `root`. Resume rechecks the data before sharing. |
+| `cancelled` / `failed` | The original parent remains selected. Read `message` for the outcome. |
+| `held` | The file may already have moved. `root` and `target` identify the original and destination parents. |
+
+The daemon clears prior checkpoint trust before queueing work, even
+with `--trust-stat`. It checks every required hash from scratch, including
+both families for hybrids. One location check at a time shares the four
+verification slots with normal work. During a check or hold, changes to
+that transfer, including labels and removal, return 409. Overlapping
+imports are also blocked. An unrelated transfer can continue serving data.
+`409` with `code: "location_busy"` means another check is active or all
+32 move records are occupied. A stale version, path conflict or
+ineligible operation can also return 409. Inspect before resubmitting.
+
+#### Recover an interrupted move
+
+1. Read `typebt location ID --state DIR`. Check **both complete paths**
+   on the daemon host, including their parent directories and permissions.
+   Preserve both copies if there is any ambiguity.
+2. Restore access to the original directories. With exactly the expected
+   file at one of the two names, choose **Check again** or use `--recover`.
+   Recovery only observes the layout. It never performs or reverses a rename.
+3. Expect `cancelled` at the original or `moved` at the destination.
+   If both names exist, both are missing, or identity checks fail, the
+   move stays `held`. Other transfers keep their own reservations.
+   Resolve any separate listener error before resuming.
+
+An interrupted check alone leaves no instruction to move data. After a
+successful check, a physical move saves a durable intent, syncs and
+revalidates the file, renames it, then syncs the destination and original
+parents in that order. A final manifest write records the new root and
+removes the intent. If a manifest replacement is visible but its directory
+sync fails, the daemon stops writing. Restart to reload the visible state.
+Startup checks outstanding intents before serving peers. Recovery syncs
+both parents, starting with the one that contains the file. It checks
+both paths again before clearing the intent. Completed results are
+temporary; the chosen parent and paused state survive restart.
 
 ### Session speed limits
 
@@ -415,15 +537,20 @@ separate state directory for an unpinned experiment.
 | Supports file selection | 3 | 4 |
 | Supports file selection and requires saved speed limits | 5 | 6 |
 | Also supports transfer labels | 7 | 8 |
+| Also supports interrupted file moves | 9 | 10 |
 
 The first import that allows selection upgrades 1 to 3 or 2 to 4.
 The first speed limit change upgrades versions 1–4 to 5 or 6.
 The first effective label edit upgrades versions 1–6 to 7 or 8 and
-saves both current rates. Adding a pin upgrades an odd version to the
+saves both current rates. The first durable move intent upgrades older
+versions to 9 or 10, even if the rename later fails. Relinking alone
+keeps the existing version. Adding a pin upgrades an odd version to the
 next even version. A missing or unrecognized interface in an even
-version stops startup. Versions 5–8 require both saved rates, including
+version stops startup. Versions 5–10 require both saved rates, including
 when both are zero. Versions 1–4 default to unlimited. Versions 1–6
-reject nonempty labels. An omitted label list means no labels.
+reject nonempty labels. An omitted label list means no labels. Versions
+1–8 reject pending moves. The optional `pending_moves` object in 9–10
+maps at most 32 paused seed IDs to independent recovery records.
 
 **Older binaries reject unsupported versions.** Clearing labels, removing
 transfers or returning both rates to zero keeps the upgraded version.
@@ -477,7 +604,7 @@ and desktop clients poll once a second while connected. The CLI asks for
 a full list each time you run `status`.
 
 A snapshot contains `sequence`, `observed_ms` (Unix milliseconds),
-`read_only`, `paused_import`, `activity_history`, `transfer_labels`,
+`read_only`, `paused_import`, `activity_history`, `transfer_labels`, `locations`,
 `limits`, `transfers`, `transfer_count` and `cursor`. With
 `transfer_labels: true`, every returned row includes `labels`, even when
 empty. The capability is the same in a delta and its base snapshot.

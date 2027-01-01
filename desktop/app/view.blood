@@ -170,7 +170,7 @@ priv fn rail(s: State, mut v: ui.View<Msg>) {
             label(mut v, "↓   ${rate(down)}", 14.0, rate_color(s.colors, down, false), true)
             label(mut v, "↑   ${rate(up)}", 14.0, rate_color(s.colors, up, true), true)
             if s.data.limits.is_set() {
-                if s.panel is .Labels || s.panel is .Limits || s.panel is .AddForm || s.panel is .Confirm || !s.online || s.writing || s.queued.is_some() {
+                if s.panel is .Location || s.panel is .Labels || s.panel is .Limits || s.panel is .AddForm || s.panel is .Confirm || !s.online || s.writing || s.queued.is_some() {
                     label(mut v, "Speed limits", 13.0, if s.panel is .Limits { s.colors.down } else { s.colors.muted }, true)
                 } else {
                     button(s, mut v, "limits", "Speed limits", .Open(.Limits))
@@ -251,7 +251,7 @@ priv fn library(s: State, mut v: ui.View<Msg>, scroll: f32) {
         label(mut v, "$count", 14.0, s.colors.muted)
         v.rect("space", ui.Box {})
         field(s, mut v, "query", if s.data.transfer_labels.is_set() { "Search names or labels" } else { "Search transfers" }, s.search, .fixed(220.0), { move q => Msg.Search(move q) })
-        if writable(s) && !(s.panel is .AddForm || s.panel is .Limits || s.panel is .Labels) { button(s, mut v, "add", "+  Add torrent", .Open(.AddForm), true) }
+        if writable(s) && !(s.panel is .AddForm || s.panel is .Limits || s.panel is .Labels || s.panel is .Location) { button(s, mut v, "add", "+  Add torrent", .Open(.AddForm), true) }
     }
     let row = ui.Box { align: .Center, pad: ui.Insets.xy(24.0, 0.0), gap: 8.0 }
     v.row("headers", ui.Box { h: .fixed(36.0), style: fill(mut v, s.colors.well), ..row }) { mut v =>
@@ -294,7 +294,7 @@ priv fn draw_at(s: State, mut v: ui.View<Msg>, scroll: f32) {
         if s.panel is .Labels { v.key(.Enter, ui.Mods { cmd: true }, .SaveLabels) }
         if s.panel is .Limits { v.key(.Enter, ui.Mods { cmd: true }, .SaveLimits) }
         v.key(.Char { ch: 102 }, ui.Mods { cmd: true }, .Find)
-        if !(s.panel is .Labels) {
+        if !(s.panel is .Labels || s.panel is .Location) {
             v.key(.Down, ui.Mods {}, .Step(true))
             v.key(.Up, ui.Mods {}, .Step(false))
         }

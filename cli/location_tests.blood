@@ -1,0 +1,60 @@
+namespace typebt
+
+test "location controls require a literal parent for writes and reserve empty roots for cancellation and recovery" {
+    let id = "0123456789abcdef0123456789abcdef01234567"
+    let version = "1234567890abcdef"
+    let options = location_options(["relink", id.clone(), "/data/Librairie 東京", "--version", version.clone(), "--state", "dir", "--json"])?
+    assert options.change.operation == "relink" && options.json && options.state == "dir"
+    assert options.change.root == "/data/Librairie 東京" && options.change.version == version
+    for action in ["cancel", "recover"] {
+        let flags = location_options(["location", id.clone(), "--state", "s", "--$action"])?
+        assert flags.change.operation == action && flags.change.root.is_empty() && flags.change.version.is_empty()
+    }
+    for path in ["", "/", "./data", "/data/../elsewhere", "/data//seeds", "/a/\x00b", "/data/"] {
+        assert (try location_options(["move", id.clone(), path.clone(), "--state", "dir"])).is_err()
+    }
+    assert (try location_options(["location", id.clone(), "--state", "dir", "--cancel", "--recover"])).is_err()
+    assert (try location_options(["relink", id.clone(), "/data", "--state", "dir", "--cancel"])).is_err()
+    assert (try location_options(["location", id.clone(), "--state", "dir", "--version", version.clone()])).is_err()
+    assert (try location_options(["location", id.clone(), "--state", "dir", "--json", "--json"])).is_err()
+}
+
+test "a location response cannot acknowledge another transfer, another root, or an unfinished move" {
+    let id = "0123456789abcdef0123456789abcdef01234567"
+    let ticket = "1234567890abcdef"
+    let ok = std.json.encode(control.LocationAck { ok: true, ticket: ticket.clone() })
+    assert location_ticket(ok)? == ticket
+    assert (try location_ticket(ok.replace("true", "false"))).is_err()
+    assert (try location_ticket(ok.replace(ticket, ""))).is_err()
+    assert (try location_ticket(r#"{"ok":true}"#)).is_err()
+    let page = control.LocationPage {
+        id: id.clone(), name: "test", root: "/old", version: "0123456789abcdef", target: "/new",
+        ticket: ticket.clone(), message: "", location: control.Location { kind: "file", status: "moving", checked_bytes: 50 }
+    }
+    let change = control.LocationChange { operation: "move", root: "/new", version: "" }
+    let json = std.json.encode(page)
+    let before = page.clone()
+    assert !location_success(change, before, read_location(json, id)?)
+    assert (try read_location(json, "${id}000000000000000000000000")).is_err()
+    assert (try read_location(json.replace("/new", "/old"), id)).is_err()
+    assert (try read_location(json.replace("file", "folder"), id)).is_err()
+    assert (try read_location(json.replace(ticket, "abc"), id)).is_err()
+    assert (try read_location(json.replace("moving", "moved"), id)).is_err()
+    page.location.status = "moved"
+    page.target = ""
+    assert !location_success(change, before, page)
+    page.root = "/new"
+    assert !location_success(change, before, page)
+    page.version = "1234567890abcdef"
+    assert location_success(change, before, read_location(std.json.encode(page), id)?)
+    change.operation = "recover"
+    assert !location_success(change, before, page)
+    before.location.status = "held"
+    assert location_success(change, before, page)
+    page.root = "/old"
+    assert !location_success(change, before, page)
+    page.location.status = "cancelled"
+    assert location_success(change, before, page)
+    page.ticket = "abcdef0123456789"
+    assert !location_success(change, before, page)
+}

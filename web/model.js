@@ -184,7 +184,20 @@ function transfer(t){
 const timeline=[],traces=new Map();
 // A successful edit can precede publication of the new action or priority version.
 const stalePriorities=new Map(),staleLabels=new Map();
-let transferLabels=false;
+let transferLabels=false,locations=false;
+const awaitingLocation=new Map();
+const checkingLocation=l=>l?.status==='moving'||l?.status==='relinking';
+const waitingLocation=id=>!!awaitingLocation.get(id)?.version;
+const lockedLocation=t=>checkingLocation(t?.location)||t?.location?.status==='held'||waitingLocation(t?.id);
+function validLocation(l,t){
+  return l&&['file','folder'].includes(l.kind)&&(l.kind!=='file'||t.file_count===1)&&
+    ['ready','moving','relinking','moved','relinked','failed','cancelled','held'].includes(l.status)&&
+    (l.kind==='file'||!['moving','moved','held'].includes(l.status))&&
+    (l.status!=='ready'||l.checked_bytes===0)&&
+    integers(l,['checked_bytes'])&&l.checked_bytes<=t.size&&
+    !t.selection&&!t.can_select_files&&(t.paused||(t.state==='error'&&l.kind==='file'&&
+      ['held','moved','cancelled'].includes(l.status)));
+}
 let limits=null,awaitingLimits=null;
 let readOnly=null,pausedImport=false,daemonHistory=false,cursor=null,positions=new Map();
 const aging=new Set();
@@ -233,6 +246,8 @@ function accept(snapshot,since){
   const {base_cursor:base,cursor:next,transfer_count:total,transfers,elapsed_ms:elapsed}=snapshot;
   const delta=base!==undefined;
   const history=snapshot.activity_history===true;
+  const paths=snapshot.locations===true;
+  if((snapshot.locations!==undefined&&!paths)||(delta&&paths!==locations))throw Error('Invalid location capability');
   const labels=snapshot.transfer_labels===true;
   if((snapshot.transfer_labels!==undefined&&!labels)||(delta&&labels!==transferLabels))
     throw Error('Invalid label capability');
@@ -263,9 +278,10 @@ function accept(snapshot,since){
   const rows=transfers.map(transfer);
   const indices=new Map();
   for(const t of rows){
+    if(t.location!==undefined&&(!paths||!validLocation(t.location,t)))throw Error('Invalid location');
     if(labels?labelError(t.labels):t.labels!==undefined)throw Error('Invalid labels');
-    if((labels||history||next!==undefined)&&!t.action_version)throw Error('Missing action version');
-    if((labels||history||next!==undefined)&&!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(t.id))throw Error('Invalid transfer ID');
+    if((paths||labels||history||next!==undefined)&&!t.action_version)throw Error('Missing action version');
+    if((paths||labels||history||next!==undefined)&&!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(t.id))throw Error('Invalid transfer ID');
     if(indices.has(t.id)||(delta&&!positions.has(t.id)))throw Error('Invalid transfer identity');
     indices.set(t.id,indices.size);
   }
@@ -288,6 +304,14 @@ function accept(snapshot,since){
     if(data[positions.get(id)]?.priority_version!==version)stalePriorities.delete(id);
   if(snapshot.sequence<sequence||snapshot.observed_ms<observed||history!==daemonHistory)resetHistory();
   if(snapshot.sequence<=sequence||snapshot.read_only!==readOnly||history!==daemonHistory)resetActivity();
+  locations=paths;
+  // At most one ticket per present transfer. Publication releases the write
+  // lock; the next private detail read reconciles the operation identity.
+  for(const [id,accepted] of awaitingLocation){
+    const t=data[positions.get(id)];
+    if(!paths||snapshot.read_only||!t?.location)awaitingLocation.delete(id);
+    else if(t.action_version!==accepted.version)accepted.version=null;
+  }
   transferLabels=labels;
   for(const [id,version] of staleLabels)
     if(!labels||data[positions.get(id)]?.action_version!==version)staleLabels.delete(id);

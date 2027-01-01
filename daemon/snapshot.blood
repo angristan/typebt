@@ -31,19 +31,36 @@ priv fn files(mut out: std.bytes.Bytes, j: session.Job, offset: u64) {
     out.push_byte(']')
 }
 
-priv fn row(mut out: std.bytes.Bytes, j: session.Job, labels: [str], a: session.Activity, port: u16, preview: bool) {
+priv fn row(mut out: std.bytes.Bytes, lib: Library, e: session.Engine, i: u64, a: session.Activity) {
+    let j = e.jobs[i]
+    let labels = lib.manifest.transfers[i].labels
+    let port = e.bind.port()
     out.push_str("{\"id\":\"${j.id}\",\"name\":")
     std.json.push_str(mut out, j.meta.name)
     out.push_str(",\"action_version\":\"${j.action_version}\",\"labels\":[")
-    for i in 0..labels.len() {
-        if i != 0 { out.push_byte(',') }
-        std.json.push_str(mut out, labels[i])
+    for k in 0..labels.len() {
+        if k != 0 { out.push_byte(',') }
+        std.json.push_str(mut out, labels[k])
     }
     out.push_byte(']')
+    let d = j.diagnosis(a)
+    if location_visible(lib, e, i) {
+        let l = location_state(lib, j)
+        out.push_str(",\"location\":${std.json.encode(l)}")
+        if l.busy() {
+            d.heading = "Checking location"
+            d.reason = "Verifying the complete payload. This transfer will stay paused."
+        } else if l.status == "held" {
+            d.heading = "Move unconfirmed"
+            d.reason = "An operator must check both paths before this transfer can resume."
+        } else if l.status == "failed" {
+            d.heading = "Location unchanged"
+            d.reason = "The location change failed. An operator can review the details."
+        }
+    }
     out.push_str(",\"format\":\"${j.meta.format.label()}\"")
     if j.meta.format != .V1 { out.push_str(",\"info_hash_v2\":\"${std.enc.hex_str(j.meta.layout_hash)}\"") }
     out.push_str(",\"state\":\"${j.state.label()}\",\"reason\":")
-    let d = j.diagnosis(a)
     std.json.push_str(mut out, d.reason)
     out.push_str(",\"heading\":")
     std.json.push_str(mut out, d.heading)
@@ -91,7 +108,7 @@ priv fn row(mut out: std.bytes.Bytes, j: session.Job, labels: [str], a: session.
     out.push_byte(',')
     // Keep file lists out of the one-second observation stream for larger
     // sessions. All files remain available from the paged detail endpoint.
-    if preview && j.meta.files.len() <= 8 {
+    if e.jobs.len() <= 64 && j.meta.files.len() <= 8 {
         files(mut out, j, 0)
     } else {
         file_version(mut out, j)
@@ -110,7 +127,7 @@ priv fn snapshot(mut history: SnapshotHistory, e: session.Engine, access: Access
     let batch = e.observations(now, true)
     body.push_str("{\"sequence\":${history.sequence},\"observed_ms\":$observed_ms,\"read_only\":${access == .Viewer},\"paused_import\":true,")
     body.push_str("\"cursor\":\"$cursor\",\"transfer_count\":${e.jobs.len()},\"activity_history\":true,")
-    body.push_str("\"transfer_labels\":true,\"limits\":${std.json.encode(limit_view(e, lib.limit_version))},")
+    body.push_str("\"transfer_labels\":true,\"locations\":true,\"limits\":${std.json.encode(limit_view(e, lib.limit_version))},")
     if base != 0 { body.push_str("\"base_cursor\":\"$since\",\"elapsed_ms\":$elapsed,") }
     if e.interface_required() {
         let status = if e.network_held() { "held" } else { "bound" }
@@ -123,7 +140,7 @@ priv fn snapshot(mut history: SnapshotHistory, e: session.Engine, access: Access
         if !include_row(mut history, i, e.jobs[i], a, base) { continue }
         if rows != 0 { body.push_byte(',') }
         rows += 1
-        row(mut body, e.jobs[i], lib.manifest.transfers[i].labels, a, e.bind.port(), e.jobs.len() <= 64)
+        row(mut body, lib, e, i, a)
         if body.len() + 2 > RESPONSE_LIMIT {
             history.recent.clear()
             return problem(503, "Snapshot size limit exceeded.")

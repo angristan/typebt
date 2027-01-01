@@ -1,0 +1,73 @@
+namespace typebtd
+
+priv fn location_job(root: str, name: str, count: u64) -> session.Job
+    needs { std.sys.Random, std.sys.Clock, std.sys.Fs } fails { torrent.Error, std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("d4:infod6:lengthi${count}e4:name${name.len()}:$name")
+    b.push_str("12:piece lengthi1e6:pieces${20 * count}:")
+    let h = std.crypto.sha1("a")
+    for _ in 0..count { b.push_bytes(h) }
+    b.push_str("ee")
+    let path = "$root/$name.torrent"
+    std.sys.Fs.write(path, b.view_of().to_vec())?
+    let job = session.Job.new(torrent.inspect(b)?, root, .Seed, .None)?
+    job.saved_copy(path, .FileGeneration)
+    job.state = .Paused
+    move job
+}
+
+test "a paused candidate uses a bounded checking slot across dense removal without gaining trust" {
+    provide { std.sys.Host, std.os.Libc, swarmnet.Device.Live } {
+        let base = if std.os.target() == .MacOs { "/private/tmp" } else { "/tmp" }
+        let tmp = std.r#test.TempDir.new_in(base, "typebt-locations")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        let count: u64 = 20_001
+        let e = session.Engine.open(std.sys.SocketAddr.localhost(0))?
+        defer { let _ = try e.close() }
+        e.add(location_job(root, "first", 1)?)?
+        e.add(location_job(root, "sample", count)?)?
+        let generation = e.jobs[1].admission()
+        let other = e.jobs[0].admission()
+        std.sys.write_text("$root/sample", std.text.repeat("a", count))?
+        std.sys.write_text("$root/sample.tbv", "untouched")?
+        e.jobs[1].reused_bytes = count
+        e.jobs[1].verified_pieces = count
+        e.check_candidate(1)?
+        assert e.next_check() == .Some(1)
+        assert (try e.jobs[1].check_at(other, root)).is_err()
+        let (ready, page) = e.jobs[1].check_at(generation, root)?
+        assert !ready && page.bytes_read == 0
+        assert (try e.check_candidate(1)).is_err()
+        e.remove(0)
+        let turns: u64 = 0
+        loop {
+            turns += 1
+            assert turns < 200 && e.next_check() == .Some(0)
+            let before = e.jobs[0].read_bytes
+            let (done, report) = e.jobs[0].check_at(generation, root)?
+            assert e.jobs[0].read_bytes - before <= 256
+            assert e.jobs[0].state == .Paused && !e.jobs[0].active()
+            assert e.jobs[0].reused_bytes == 0 && e.jobs[0].verified_pieces == 0
+            if done {
+                assert report.verified == count && report.verified_bytes == count && report.reused == 0
+                break
+            }
+        }
+        assert turns > 70 && e.jobs[0].read_bytes == count
+        e.suspend(0)
+        assert e.next_check().is_none()
+        assert std.sys.Fs.read_text("$root/sample.tbv")? == "untouched"
+        e.check_candidate(0)?
+        let _ = e.jobs[0].check_at(generation, root)?
+        e.suspend(0)
+        assert e.next_check().is_none()
+        e.recheck(0)
+        assert (try e.check_candidate(0)).is_err()
+        e.suspend(0)
+        for mode in [session.Mode.Download, session.Mode.Selected] {
+            e.jobs[0].mode = mode
+            assert (try e.check_candidate(0)).is_err()
+        }
+    }
+}

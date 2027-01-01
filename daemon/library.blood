@@ -18,6 +18,7 @@ priv fn import_bytes(mut lib: Library, mut e: session.Engine, move args: control
         torrent.Error { reason, .. } => return problem(400, "Invalid metadata: $reason.")
     }
     if !source_ok(lib, args.root, meta) { return problem(400, "The data path conflicts with daemon state.") }
+    if location_reserved(lib, e, args.root, meta) { return problem(409, "A pending location change reserves this path.") }
     let dir = storage.open_root(args.root) catch { std.sys.IoError { .. } => return problem(400, "The data directory is unavailable.") }
     defer dir.close_quiet()
     if meta.private_torrent && (!args.announce || addr.is_some() || args.pex || args.web_seed || !args.dht.is_empty()) {
@@ -88,6 +89,7 @@ priv fn change(mut lib: Library, mut e: session.Engine, id: str, action: str, ex
     if !expected.is_empty() && e.jobs[index].action_version != expected {
         return problem(409, "Transfer changed. Review it before continuing.")
     }
+    if location_locked(lib, id) { return problem(409, "Resolve the location change before continuing.") }
     let prior = lib.manifest.transfers[index].paused
     if action == "remove" {
         let removed = lib.manifest.transfers.swap_remove(index) catch { std.NotFound {} => return problem(500, "Invalid session.") }
@@ -100,6 +102,7 @@ priv fn change(mut lib: Library, mut e: session.Engine, id: str, action: str, ex
             }
         }
         e.stop_tracking(index)
+        let _ = lib.locations.remove(e.jobs[index].admission())
         e.remove(index)
         // Keep runtime listener conflicts aligned with both swap-removals.
         let _ = lib.held.clear(index)
@@ -121,22 +124,25 @@ priv fn change(mut lib: Library, mut e: session.Engine, id: str, action: str, ex
                 std.sys.IoError {} => return problem(503, "Cannot inspect the publication destination.")
             }
         }
+        if action != "recheck" && paused == prior && (e.jobs[index].state == .Paused) == paused && e.jobs[index].state != .Error {
+            return ack()
+        }
+        let lock = lib.manifest.transfers[index].choosing == .Some(true) && action != "pause"
+        // A seed's earlier location draft must not survive a resume/pause
+        // cycle. An ordinary paused download retains its file-plan version.
+        let version = ""
+        if lock || lib.manifest.transfers[index].mode == "seed" {
+            version = new_version() catch { std.sys.IoError {} => return problem(503, "Cannot refresh transfer version.") }
+        }
         if action == "recheck" {
             invalidate_checkpoint(lib.state, lib.manifest.transfers[index].digest) catch {
                 std.sys.IoError { .. } => return problem(503, "Could not discard prior verification. Recheck did not start.")
             }
-        } else if paused == prior && (e.jobs[index].state == .Paused) == paused && e.jobs[index].state != .Error {
-            return ack()
         }
         // Persist the lock with the first activation. A paused recheck can
         // also create a stage, so it must cross the same durable boundary.
-        let lock = lib.manifest.transfers[index].choosing == .Some(true) && action != "pause"
         if action != "recheck" || lock {
-            let version = ""
-            if lock {
-                version = new_version() catch { std.sys.IoError {} => return problem(503, "Cannot refresh priorities.") }
-                lib.manifest.transfers[index].choosing = .None
-            }
+            if lock { lib.manifest.transfers[index].choosing = .None }
             lib.manifest.transfers[index].paused = paused
             save(mut lib) catch {
                 std.sys.IoError { .. } => {
@@ -145,8 +151,9 @@ priv fn change(mut lib: Library, mut e: session.Engine, id: str, action: str, ex
                     return problem(503, "Could not confirm the session write.")
                 }
             }
-            if lock { e.jobs[index].action_version = move version }
         }
+        if !version.is_empty() { e.jobs[index].action_version = move version }
+        let _ = lib.locations.remove(e.jobs[index].admission())
         e.stop_tracking(index)
         if action == "pause" { e.suspend(index) } else {
             e.jobs[index].mode = next
@@ -176,6 +183,10 @@ priv fn advance(mut lib: Library, mut e: session.Engine) -> bool
     needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, storage.PublishPosix }
     fails { std.sys.IoError } {
     let .Some(i) = e.next_check() else { return false }
+    if lib.relocation is .Some(boxed) && boxed.view().admission == e.jobs[i].admission() {
+        advance_location(mut lib, mut e, i)?
+        return true
+    }
     if e.jobs[i].state == .Checking {
         e.jobs[i].check_next()
         if e.jobs[i].state == .Checking { return true }

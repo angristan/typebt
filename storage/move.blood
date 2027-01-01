@@ -1,0 +1,178 @@
+namespace storage
+
+priv layer MoveSync: DirectorySync needs { std.os.Libc } {
+    fn sync(dir: std.os.DirFd) fails { std.os.Errno } { dir.sync()? }
+}
+
+@derive(Copy, Eq)
+pub enum MovePosition { Original, Destination }
+
+// One device for all three objects. The commitment binds the exact leaf
+// spelling and metainfo without recording any path in the journal.
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct MoveIdentity {
+    priv dev: u64
+    priv source: u64
+    priv source_hi: u64
+    priv target: u64
+    priv target_hi: u64
+    priv leaf: u64
+    priv leaf_hi: u64
+    priv length: u64
+    priv modified: i64
+    priv commitment: str
+}
+
+pub fn MoveIdentity.valid(x: MoveIdentity) -> bool {
+    x.dev != 0 && (x.source != 0 || x.source_hi != 0) &&
+        (x.target != 0 || x.target_hi != 0) && (x.leaf != 0 || x.leaf_hi != 0) &&
+        (x.source != x.target || x.source_hi != x.target_hi) &&
+        (x.source != x.leaf || x.source_hi != x.leaf_hi) &&
+        (x.target != x.leaf || x.target_hi != x.leaf_hi) &&
+        x.commitment.len() == 64 && (try std.enc.hex_decode_vec(x.commitment)).is_ok()
+}
+
+// Compare the full stamp (including ctime) through verification and up to
+// rename. Rename itself can change ctime, so restart uses only identity.
+@derive(Eq)
+pub struct MovePlan {
+    pub identity: MoveIdentity
+    priv stamp: std.sys.Stat
+}
+
+priv fn move_stat(raw: std.sys.CStat, name: str) -> std.sys.Stat fails { std.sys.IoError } {
+    if std.os.current_euid() != .Some(std.sys.stat_uid(raw)) || (std.sys.stat_mode(raw) & 0o022) != 0 {
+        fail std.sys.io(.Denied, name)
+    }
+    std.sys.stat_meta(raw)
+}
+
+priv fn inspect_move(m: torrent.Meta, src: std.os.DirFd, dst: std.os.DirFd) -> (MovePlan, MovePosition)
+    needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    let name = m.name
+    if m.multi || m.files.len() != 1 || m.files[0].padding || m.files[0].offset != 0 ||
+        m.files[0].path != name || m.files[0].length != m.total || m.address_size != m.total ||
+        name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\x00") {
+        fail std.sys.io(.Invalid, name)
+    }
+    let a = move_stat(src.fstatat_bytes(".", std.os.AT_SYMLINK_NOFOLLOW)?, name)?
+    let b = move_stat(dst.fstatat_bytes(".", std.os.AT_SYMLINK_NOFOLLOW)?, name)?
+    let position = MovePosition.Original
+    let raw = src.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW) catch {
+        e => {
+            if e.code != std.os.ENOENT { fail e }
+            position = .Destination
+            dst.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)?
+        }
+    }
+    if position == .Original { require_absent(dst, name)? }
+    let stamp = move_stat(raw, name)?
+    if stamp.kind != .File || stamp.nlink != 1 || stamp.len != m.total ||
+        a.dev != b.dev || a.dev != stamp.dev {
+        fail std.sys.io(.Invalid, name)
+    }
+    let fd = if position == .Original { open_input(src, name)? } else { open_input(dst, name)? }
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.stat_fd(fd)? != stamp { fail std.sys.io(.Invalid, name) }
+    let x = MoveIdentity {
+        dev: a.dev, source: a.inode, source_hi: a.inode_hi, target: b.inode, target_hi: b.inode_hi,
+        leaf: stamp.inode, leaf_hi: stamp.inode_hi, length: stamp.len, modified: stamp.modified.ns,
+        commitment: std.enc.hex_str(std.crypto.sha256("${std.enc.hex_str(m.layout_hash)}:$name"))
+    }
+    if !x.valid() { fail std.sys.io(.Invalid, name) }
+    (MovePlan { identity: move x, stamp }, position)
+}
+
+priv fn observe_move(m: torrent.Meta, source: str, target: str) -> (MovePlan, MovePosition)
+    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let src = open_root(source)?
+    defer src.close_quiet()
+    let dst = open_root(target)?
+    defer dst.close_quiet()
+    inspect_move(m, src, dst) catch {
+        std.os.Errno { code } => fail std.sys.io(.Other { code }, m.name)
+        err => fail err
+    }
+}
+
+/// The caller supplies clean absolute paths in a trusted, stable tree.
+/// Mode checks cover both immediate parents and the leaf. Ancestor changes,
+/// ACLs, mount aliases and other writers must be excluded by the operator.
+pub fn plan_move(m: torrent.Meta, source: str, target: str) -> MovePlan
+    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let (plan, position) = observe_move(m, source, target)?
+    if position != .Original { fail std.sys.io(.Invalid, m.name) }
+    move plan
+}
+
+priv fn confirm_position(x: MoveIdentity, m: torrent.Meta, source: str, target: str,
+    src: std.os.DirFd, dst: std.os.DirFd, expected: MovePosition)
+    needs { std.os.Libc, std.sys.Fs, DirectorySync } fails { std.os.Errno, std.sys.IoError } {
+    // Make the observed name durable first. Even the original may be
+    // the result of an operator restoring the file just before a retry.
+    if expected == .Destination {
+        DirectorySync.sync(dst)?
+        DirectorySync.sync(src)?
+    } else {
+        DirectorySync.sync(src)?
+        DirectorySync.sync(dst)?
+    }
+    // Reopen both paths: a pinned directory may have been displaced.
+    let (actual, position) = observe_move(m, source, target)?
+    if position != expected || actual.identity != x { fail std.sys.io(.Invalid, m.name) }
+}
+
+priv fn rename_move(p: MovePlan, m: torrent.Meta, source: str, target: str)
+    needs { std.os.Libc, std.sys.Fs, PublishPosix, DirectorySync } fails { std.os.Errno, std.sys.IoError } {
+    let src = open_root(source)?
+    defer src.close_quiet()
+    let dst = open_root(target)?
+    defer dst.close_quiet()
+    let (before, position) = inspect_move(m, src, dst)?
+    if position != .Original || before != p { fail std.sys.io(.Invalid, m.name) }
+    let fd = open_input(src, m.name)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.stat_fd(fd)? != p.stamp { fail std.sys.io(.Invalid, m.name) }
+    std.sys.Fs.sync(fd, .Stable)?
+    // renameat2/renameatx_np cannot predicate the source on an inode.
+    // Rewalk the paths after the potentially slow sync. The plan binds
+    // both names to the still-pinned directories and the open file.
+    if plan_move(m, source, target)? != p { fail std.sys.io(.Invalid, m.name) }
+    publish_exclusive(src, m.name, dst, m.name)?
+    confirm_position(p.identity, m, source, target, src, dst, .Destination)?
+}
+
+pub fn MovePlan.rename(p: MovePlan, m: torrent.Meta, source: str, target: str)
+    needs { std.os.Libc, std.sys.Fs, PublishPosix } fails { std.sys.IoError } {
+    provide { MoveSync } {
+        rename_move(p, m, source, target) catch {
+            std.os.Errno { code } => fail std.sys.io(.Other { code }, m.name)
+            err => fail err
+        }
+    }
+}
+
+priv fn recover_position(x: MoveIdentity, m: torrent.Meta, source: str, target: str) -> MovePosition
+    needs { std.os.Libc, std.sys.Fs, DirectorySync } fails { std.os.Errno, std.sys.IoError } {
+    let src = open_root(source)?
+    defer src.close_quiet()
+    let dst = open_root(target)?
+    defer dst.close_quiet()
+    let (actual, position) = inspect_move(m, src, dst)?
+    if actual.identity != x { fail std.sys.io(.Invalid, m.name) }
+    confirm_position(x, m, source, target, src, dst, position)?
+    position
+}
+
+/// Never rename on recovery. Sync both parents and confirm the same
+/// position and identity before allowing the caller to retire the intent.
+pub fn recover_move(x: MoveIdentity, m: torrent.Meta, source: str, target: str) -> MovePosition
+    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    provide { MoveSync } {
+        recover_position(x, m, source, target) catch {
+            std.os.Errno { code } => fail std.sys.io(.Other { code }, m.name)
+            err => fail err
+        }
+    }
+}

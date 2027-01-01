@@ -27,12 +27,15 @@ priv struct Entry {
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct Manifest {
     version: u64
     @std.Json(omit_empty)
     interface: str = ""
     @std.Json(omit_empty)
     limits: Option<session.Limits> = .None
+    @std.Json(omit_empty)
+    pending_moves: Map<str, MoveIntent> = Map.new()
     transfers: Vec<Entry>
 }
 
@@ -45,6 +48,8 @@ priv struct Library {
     unconfirmed: bool = false
     revision: u64 = 0
     limit_version: str = ""
+    relocation: Option<Box<LocationWork>> = .None
+    locations: Map<u64, LocationResult> = Map.new()
 }
 
 priv fn inside(path: str, parent: str) -> bool {
@@ -160,8 +165,8 @@ priv fn read_manifest(state: str) -> Manifest needs { std.sys.Fs } fails { std.s
     // Paired versions prevent a missing field from silently turning off a
     // required interface or the session's bandwidth limits.
     let supported = match manifest.version {
-        1 | 3 | 5 | 7 => manifest.interface.is_empty()
-        2 | 4 | 6 | 8 => manifest.interface == "lo"
+        1 | 3 | 5 | 7 | 9 => manifest.interface.is_empty()
+        2 | 4 | 6 | 8 | 10 => manifest.interface == "lo"
         _ => false
     }
     if !supported || (manifest.version >= 5) != manifest.limits.is_some() ||
@@ -169,6 +174,9 @@ priv fn read_manifest(state: str) -> Manifest needs { std.sys.Fs } fails { std.s
         fail std.sys.io(.Invalid, "unsupported session manifest")
     }
     if manifest.limits is .Some(l) && !l.valid() { fail std.sys.io(.Invalid, "invalid saved speed limits") }
+    if !valid_intents(manifest) {
+        fail std.sys.io(.Invalid, "invalid pending move")
+    }
     for entry in manifest.transfers {
         if (manifest.version < 7 && !entry.labels.is_empty()) || !control.valid_labels(entry.labels) {
             fail std.sys.io(.Invalid, "invalid saved transfer labels")

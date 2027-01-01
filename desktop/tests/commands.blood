@@ -147,6 +147,49 @@ test "disposable Unix daemon accepts desktop commands and preserves the payload"
             update(mut state, .Change(id.clone(), action.clone()))
             let .Some(req) = std.mem.replace(mut state.queued, .None) else { assert false; return }
             assert (try exchange(target, path, req, input)) is .Ok(.Accepted)
+            if action == "pause" && state.data.locations.is_set() {
+                let assert .Ok(.Data(paused)) = try exchange(target, path, Request {}, input)
+                let editor = State {}
+                accept(mut editor, move paused, 1)
+                update(mut editor, .Open(.Location))
+                let get = Request { path: "transfers/$id/location" }
+                assert (try exchange(target, viewer, get, input)) is .Ok(.CredentialChanged)
+                for operation in ["relink", "move"] {
+                    let assert .Ok(.Location(current)) = try exchange(target, path, get, input)
+                    let physical = operation == "move"
+                    let parent = if physical { "$dir/data/moved" } else { "$dir/data/copy" }
+                    assert current.root == (if physical { "$dir/data/copy" } else { "$dir/data" })
+                    let version = current.version.clone()
+                    receive(mut editor, .Location(move current), 2)
+                    update(mut editor, .Location(.Parent(parent.clone())))
+                    if physical { update(mut editor, .Location(.Physical(true))) }
+                    update(mut editor, .Location(.Review(true)))
+                    update(mut editor, .Location(.Send(operation.clone(), move version)))
+                    let assert .Some(post) = std.mem.replace(mut editor.queued, .None)
+                    assert can_dispatch(editor, post)
+                    let assert .Ok(.LocationAccepted(ticket)) = try exchange(target, path, post, input)
+                    editor.writing = true
+                    receive(mut editor, .LocationAccepted(ticket.clone()), 3)
+                    assert editor.location.page.is_none() && !editor.online
+                    assert (try exchange(target, path, post, input)) is .Ok(.LocationError)
+                    let finished = false
+                    for i in 0..100 {
+                        let assert .Ok(.Data(next)) = try exchange(target, path, poll_request(editor), input)
+                        receive(mut editor, .Data(move next), 4 + i)
+                        assert editor.online && editor.data.transfers[0].state == "paused"
+                        let assert .Set(l) = editor.data.transfers[0].location
+                        if busy_location(l) { std.time.sleep(std.time.millis(10)); continue }
+                        assert l.status == (if physical { "moved" } else { "relinked" })
+                        let assert .Ok(.Location(result)) = try exchange(target, path, get, input)
+                        assert result.ticket == ticket && result.root == parent && result.location.status == l.status
+                        finished = true
+                        break
+                    }
+                    assert finished
+                }
+                assert !(std.sys.Fs.exists("$dir/data/copy/Operator controls.bin") ?? true)
+                assert std.sys.Fs.exists("$dir/data/moved/Operator controls.bin") ?? false
+            }
         }
         let .Ok(.Data(after)) = try exchange(target, path, Request {}, input) else { assert false; return }
         assert after.transfers.is_empty()

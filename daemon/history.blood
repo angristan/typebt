@@ -103,7 +103,7 @@ priv fn quiet_row(j: session.Job, a: session.Activity) -> Option<QuietRow> {
     if !a.peers.is_empty() || a.connecting != 0 || a.io.busy() ||
         j.rates.up_rate != 0 || j.rates.down_rate != 0 ||
         (j.web.phase != .Off && j.web.phase != .Complete) ||
-        j.state == .Checking || j.ready_to_publish() { return .None }
+        j.state == .Checking || j.check_pending() || j.ready_to_publish() { return .None }
     .Some(QuietRow {
         state: j.state, mode: j.mode, action_version: j.action_version.clone(), editing: editable(j),
         failure: j.failure.clone(), times: j.idle_times(a),

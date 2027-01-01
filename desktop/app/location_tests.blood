@@ -1,0 +1,426 @@
+namespace ribbon
+
+priv fn located(status: str = "ready", kind: str = "file") -> str {
+    labelled(full_body(example(), 1), "[]").replace("downloading", "paused")
+        .replace("\"sequence\":", "\"locations\":true,\"sequence\":")
+        .replace("\"name\":", "\"location\":{\"kind\":\"$kind\",\"status\":\"$status\",\"checked_bytes\":0},\"name\":")
+}
+
+test "location capability and progress validate independently of verified bytes" {
+    let body = located()
+    assert decode(body).is_some()
+    for bad in [located("unexpected"), located("held", "folder"), body.replace("checked_bytes\":0", "checked_bytes\":1"),
+        body.replace("file_count\":1", "file_count\":2"), located("moving", "folder"), body.replace("locations", "legacy"),
+        body.replace("paused\"", "seeding\""), body.replace("checked_bytes\":0", "checked_bytes\":301")] {
+        assert decode(bad).is_none()
+    }
+}
+
+priv fn location_fixture(status: str = "ready", kind: str = "file") -> State {
+    let s = State {}
+    deliver(mut s, located(status, kind), 10)
+    update(mut s, .Open(.Location))
+    assert s.location.load && s.panel is .Location
+    let t = s.data.transfers[0].clone()
+    let assert .Set(l) = t.location
+    let p = LocationPage { id: t.id.clone(), name: t.name.clone(), version: "0123456789abcdef",
+        location: l.clone(), root: "/private/original", target: if locked_location(t) { "/private/copy" } else { "" },
+        ticket: if status == "ready" { "" } else { "cccccccccccccccc" }, message: "" }
+    let req = Request { path: "transfers/${t.id}/location" }
+    assert (wire("typebt", "fixture", req).to_str() ?? "").starts_with("GET /v1/${req.path} HTTP/1.1")
+    receive(mut s, interpret("200", std.json.encode(p), "fixture", req), 11)
+    assert s.location.page.is_some()
+    s
+}
+
+test "location reviews literal parents, relinks folders and requires separate file move confirmation" {
+    for kind in ["file", "folder"] {
+        let s = location_fixture("ready", kind)
+        for bad in ["", " /data", "/data/", "/data/./here", "/private/original", "/data\n"] {
+            update(mut s, .Location(.Parent(bad.clone())))
+            update(mut s, .Location(.Review(true)))
+            assert !s.location.review && location_change(s).is_none()
+        }
+        update(mut s, .Location(.Parent("/data/copy ")))
+        update(mut s, .Location(.Send("relink", "0123456789abcdef")))
+        assert s.queued.is_none()
+        update(mut s, .Location(.Review(true)))
+        let assert .Some(first) = location_change(s)
+        assert first.operation == "relink" && first.root == "/data/copy "
+        update(mut s, .Location(.Review(false)))
+        update(mut s, .Location(.Physical(true)))
+        update(mut s, .Location(.Send("move", "0123456789abcdef")))
+        assert s.queued.is_none()
+        update(mut s, .Location(.Review(true)))
+        update(mut s, .Location(.Parent("/another")))
+        update(mut s, .Location(.Send("move", "ffffffffffffffff")))
+        assert s.queued.is_none() && s.location.root == "/data/copy "
+        let op = if kind == "file" { "move" } else { "relink" }
+        update(mut s, .Location(.Send(op.clone(), "0123456789abcdef")))
+        let assert .Some(post) = s.queued.clone()
+        assert can_dispatch(s, post) && post.body == "{\"operation\":\"$op\",\"root\":\"/data/copy \",\"version\":\"0123456789abcdef\"}"
+        assert (wire("typebt", "fixture", post).to_str() ?? "").starts_with("POST /v1/${post.path} HTTP/1.1")
+        update(mut s, .Cancel)
+        assert !can_dispatch(s, post) && s.location.page.is_none() && s.location.root.is_empty()
+    }
+}
+
+test "only location cancellation or recovery remains available while locked" {
+    for status in ["held", "moving", "relinking"] {
+        let s = location_fixture(status)
+        let op = if status == "held" { "recover" } else { "cancel" }
+        update(mut s, .Location(.Send(op.clone(), "0123456789abcdef")))
+        let assert .Some(post) = s.queued.clone()
+        assert can_dispatch(s, post) && post.body == "{\"operation\":\"$op\",\"root\":\"\",\"version\":\"0123456789abcdef\"}"
+        update(mut s, .Cancel)
+        update(mut s, .Open(.Labels))
+        let selected = s.selected.clone()
+        update(mut s, .Open(.Confirm(move selected)))
+        assert s.panel is .Activity && !transfer_writable(s)
+        for action in ["resume", "pause", "recheck", "remove"] {
+            let id = s.selected.clone()
+            update(mut s, .Change(move id, action.clone()))
+            assert s.queued.is_none()
+        }
+    }
+    assert decode(located("held").replace("\"paused\"", "\"error\"")).is_some()
+}
+
+test "location credentials, unavailable details and a queued write cannot cross a snapshot revision" {
+    let s = location_fixture()
+    update(mut s, .Location(.Parent("/private/copy")))
+    update(mut s, .Location(.Review(true)))
+    update(mut s, .Location(.Send("relink", "0123456789abcdef")))
+    let assert .Some(post) = s.queued.clone()
+    let assert .Some(old) = s.location.page.clone()
+    let changed = located("moving").replace("aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb")
+        .replace("\"action_version\":\"0", "\"action_version\":\"1")
+    deliver(mut s, changed, 12)
+    assert s.online && s.queued.is_none() && !can_dispatch(s, post) && s.location.stale && !s.location.load
+    receive(mut s, .Location(old.clone()), 13)
+    assert s.location.page.is_some() && s.location.root == "/private/copy"
+    update(mut s, .Location(.Send("relink", "0123456789abcdef")))
+    assert s.queued.is_none()
+    receive(mut s, .CredentialChanged, 14)
+    receive(mut s, .Location(move old), 15)
+    assert s.panel is .Activity && s.location.page.is_none() && s.location.root.is_empty() && s.selected.is_empty()
+    for local in [true, false] {
+        let reader = State { viewer: local }
+        deliver(mut reader, if local { located() } else { located().replace("read_only\":false", "read_only\":true") }, 1)
+        update(mut reader, .Open(.Location))
+        assert reader.panel is .Activity && !reader.location.load && reader.online
+    }
+    let legacy = fixture()
+    update(mut legacy, .Open(.Location))
+    assert legacy.panel is .Activity && !legacy.location.load
+}
+
+test "location collision allows a fresh read without a new version and acknowledgement waits for observation" {
+    let s = location_fixture()
+    let assert .Some(page) = s.location.page.clone()
+    for status in ["409", "200"] {
+        update(mut s, .Location(.Parent("/private/copy")))
+        update(mut s, .Location(.Review(true)))
+        update(mut s, .Location(.Send("relink", "0123456789abcdef")))
+        let assert .Some(post) = std.mem.replace(mut s.queued, .None)
+        for body in [r#"{"ok":true}"#, r#"{"ok":false,"ticket":"cccccccccccccccc"}"#, r#"{"ok":true,"ticket":"BAD"}"#] {
+            assert interpret("200", body, "fixture", post) is .LocationError
+        }
+        s.writing = true
+        let body = if status == "409" { r#"{"error":"/private/copy"}"# } else { r#"{"ok":true,"ticket":"cccccccccccccccc"}"# }
+        receive(mut s, interpret(status, body, "fixture", post), 12)
+        assert !s.online && !s.notice.contains("/private")
+        assert !s.location.hint.contains("/private") && !can_dispatch(s, post)
+        let cursor = if status == "409" { "bbbbbbbbbbbbbbbb" } else { "cccccccccccccccc" }
+        deliver(mut s, located().replace("aaaaaaaaaaaaaaaa", cursor), 13)
+        if status == "409" {
+            assert !s.pending_versions.contains(s.selected) && !s.location.hint.is_empty()
+            assert s.location.stale && s.location.root == "/private/copy"
+            update(mut s, .Open(.Location))
+            assert s.location.load && s.location.root.is_empty()
+            receive(mut s, .Location(page.clone()), 14)
+        } else {
+            assert s.pending_versions.contains(s.selected) && s.location.expected is .Some(e) && e.ticket == "cccccccccccccccc"
+        }
+    }
+    deliver(mut s, located("relinked").replace("aaaaaaaaaaaaaaaa", "dddddddddddddddd")
+        .replace("\"action_version\":\"0", "\"action_version\":\"1"), 15)
+    assert !s.pending_versions.contains(s.selected) && s.location.load
+    page.root = "/private/copy"
+    page.version = "1123456789abcdef"
+    page.ticket = "cccccccccccccccc"
+    page.location.status = "relinked"
+    receive(mut s, .Location(move page), 16)
+    assert s.location.page is .Some(p) && p.root == "/private/copy" && p.location.status == "relinked"
+}
+
+test "compact location review scrolls unbroken paths without resizing the library" {
+    let s = location_fixture()
+    let scene = ui.Scene.open<Msg>(256, 960.0, 640.0)
+    let shell = ui.FakeShell {}
+    let form = ui.key("root").child("main").child("inspector")
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let assert .Some(before) = scene.rect_of(transfer_list())
+    let root = "/data"
+    for i in 0..15 {
+        root.push("/$i")
+        for _ in 0..200 { root.push("a") }
+    }
+    update(mut s, .Location(.Parent(move root)))
+    update(mut s, .Location(.Physical(true)))
+    update(mut s, .Location(.Review(true)))
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let assert .Some(paths) = scene.scroll_range_of(form.child("paths-0123456789abcdef-true"))
+    let scroll = form.child("paths-0123456789abcdef-true")
+    let assert .Some(effect) = scene.rect_of(scroll.child("effect"))
+    let assert .Some(area) = scene.rect_of(scroll)
+    let assert .Some(proposed) = scene.rect_of(scroll.child("proposed"))
+    assert effect.y >= area.y && effect.y + effect.h <= area.y + area.h && proposed.h > area.h
+    let assert .Some(confirm) = scene.rect_of(form.child("actions").child("move"))
+    let assert .Some(after) = scene.rect_of(transfer_list())
+    assert paths.most > 0.0 && confirm.y + confirm.h <= 640.0 && before.h == after.h
+}
+
+test "the worker reads paths only on open and discards a late reply after close" {
+    let requests = std.sync.Channel.new<Request>(1)
+    defer requests.release()
+    let sink = requests.sink()
+    defer sink.release()
+    let replies = std.sync.Channel.new<Reply>(1)
+    defer replies.release()
+    let s = location_fixture()
+    let assert .Some(p) = s.location.page.clone()
+    update(mut s, .Cancel)
+    s.next = 100
+    let _ = pump(mut s, sink, replies, 20)
+    assert requests.try_recv().is_err()
+    update(mut s, .Open(.Location))
+    let _ = pump(mut s, sink, replies, 21)
+    let assert .Ok(req) = requests.try_recv()
+    assert location_get(req) && s.reading_location
+    update(mut s, .Cancel)
+    update(mut s, .Open(.Location))
+    assert replies.try_send(.Location(move p)).is_ok()
+    let _ = pump(mut s, sink, replies, 22)
+    assert s.location.page.is_none() && !s.reading_location && s.panel is .Activity
+    update(mut s, .Open(.Location))
+    let _ = pump(mut s, sink, replies, 23)
+    assert requests.try_recv().is_ok()
+    assert replies.try_send(.CredentialChanged).is_ok()
+    let _ = pump(mut s, sink, replies, 24)
+    assert !s.online && s.location.page.is_none() && s.selected.is_empty()
+}
+
+test "operator loses path access on role change, failed poll or missing delta capability" {
+    for mode in ["viewer", "offline", "delta"] {
+        let s = location_fixture()
+        update(mut s, .Location(.Parent("/secret")))
+        if mode == "viewer" {
+            deliver(mut s, located().replace("aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb")
+                .replace("read_only\":false", "read_only\":true"), 12)
+        } else if mode == "offline" { receive(mut s, .Failed("Offline"), 12) }
+        else { deliver(mut s, labelled(idle_body(), "[]"), 12) }
+        assert s.location.page.is_none() && s.location.root.is_empty() && s.panel is .Activity
+        assert !s.online || s.data.read_only
+    }
+}
+
+test "location progress follows a delta without replacing private details or enabling transfer actions" {
+    let s = location_fixture("relinking")
+    let next = located("relinking").replace("checked_bytes\":0", "checked_bytes\":200")
+        .replace("\"sequence\":7", "\"sequence\":11,\"elapsed_ms\":10,\"base_cursor\":\"aaaaaaaaaaaaaaaa\"")
+        .replace("\"cursor\":\"aaaaaaaaaaaaaaaa\"", "\"cursor\":\"bbbbbbbbbbbbbbbb\"")
+    deliver(mut s, next, 12)
+    assert s.online && s.location.page.is_some() && !s.location.load && !transfer_writable(s)
+    let assert .Set(l) = s.data.transfers[0].location
+    assert location_status(l, 300) == "Checking data · 200 B of 300 B"
+    let assert .Some(change) = location_change(s)
+    assert change.operation == "cancel" && change.version == "0123456789abcdef"
+}
+
+test "location lock errors use a structured code and never reflect daemon text" {
+    let post = Request { path: "transfers/entry/location", body: "{}" }
+    let body = r#"{"ok":false,"code":"location_busy","error":"Finish the pending location change first."}"#
+    let assert .LocationError(lock) = interpret("409", body, "fixture", post)
+    assert lock.contains("pending on this daemon") && !lock.contains("permission")
+    for bad in [body.replace("false", "true"), body.replace("location_busy", "other"),
+        r#"{"error":"location_busy /private/secret"}"#] {
+        let assert .LocationError(hint) = interpret("409", bad, "fixture", post)
+        assert hint != lock && !hint.contains("/private") && !hint.contains("location_busy")
+    }
+    let assert .LocationError(other) = interpret("400", body, "fixture", post)
+    assert other != lock
+}
+
+test "location excludes subset and selectable transfers and nonzero ready detail progress" {
+    let assert .Some(subset) = decode(subset_snapshot())
+    let t = subset.transfers[0].clone()
+    t.location = .Set(Location { kind: "folder", status: "ready", checked_bytes: 0 })
+    assert !valid_location(t, true)
+    t.can_select_files = false
+    assert !valid_location(t, true)
+    t.selection = .None
+    t.can_select_files = true
+    assert !valid_location(t, true)
+    let s = location_fixture()
+    let assert .Some(p) = s.location.page.clone()
+    p.location.checked_bytes = 1
+    receive(mut s, .Location(move p), 12)
+    assert s.location.page.is_none() && location_change(s).is_none()
+}
+
+test "cancelling and recovering require the existing ticket and a matching outcome" {
+    for status in ["held", "moving"] {
+        for correct in [false, true] {
+            let s = location_fixture(status)
+            let op = if status == "held" { "recover" } else { "cancel" }
+            let assert .Some(p) = s.location.page.clone()
+            update(mut s, .Location(.Send(op.clone(), p.version.clone())))
+            let assert .Some(req) = std.mem.replace(mut s.queued, .None)
+            assert can_dispatch(s, req)
+            s.writing = true
+            receive(mut s, .LocationAccepted(if correct { p.ticket.clone() } else { "eeeeeeeeeeeeeeee" }), 12)
+            if !correct {
+                assert s.location.stale && s.location.expected.is_none() && location_change(s).is_none()
+                assert !s.pending_versions.contains(s.selected)
+                continue
+            }
+            let assert .Some(e) = s.location.expected
+            assert e.operation == op && e.ticket == p.ticket && e.destination == p.target
+            p.location.status = "cancelled"
+            p.target = ""
+            assert expected_location(e, p)
+            p.location.status = "moved"
+            p.root = e.destination.clone()
+            assert expected_location(e, p) == (op == "recover")
+            p.location.status = "relinked"
+            assert !expected_location(e, p)
+        }
+    }
+}
+
+test "location validates the accepted operation and paths and identifies another ticket as the latest result" {
+    for mode in ["wrong operation", "wrong path", "other ticket", "reopened"] {
+        let s = location_fixture()
+        let assert .Some(p) = s.location.page.clone()
+        update(mut s, .Location(.Parent("/data/new")))
+        update(mut s, .Location(.Review(true)))
+        update(mut s, .Location(.Send("relink", p.version.clone())))
+        let assert .Some(req) = std.mem.replace(mut s.queued, .None)
+        assert can_dispatch(s, req)
+        s.writing = true
+        receive(mut s, .LocationAccepted("cccccccccccccccc"), 12)
+        if mode == "reopened" {
+            update(mut s, .Cancel)
+            assert s.location.expected.is_none() && s.location.page.is_none() && s.location.root.is_empty()
+        }
+        let status = if mode == "wrong path" { "relinked" } else { "moved" }
+        deliver(mut s, located(status).replace("aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb")
+            .replace("\"action_version\":\"0", "\"action_version\":\"1"), 13)
+        if mode == "reopened" { update(mut s, .Open(.Location)) }
+        p.version = "1123456789abcdef"
+        p.ticket = if mode.starts_with("wrong") { "cccccccccccccccc" } else { "dddddddddddddddd" }
+        p.root = if mode == "wrong path" { "/data/wrong" } else { "/data/new" }
+        p.location.status = status.clone()
+        receive(mut s, .Location(p.clone()), 14)
+        if mode.starts_with("wrong") {
+            assert s.location.page.is_none() && s.location.hint.contains("Unexpected result")
+        } else {
+            assert s.location.page.is_some() && location_status(p.location, 300).starts_with("Latest result")
+            assert !location_effect(p.location, s.location).contains("reference")
+            if mode == "other ticket" { assert s.location.hint.contains("unconfirmed") }
+        }
+    }
+}
+
+test "stale location draft stays visible but cannot be edited or submitted and vanishes on removal" {
+    let s = location_fixture()
+    update(mut s, .Location(.Parent("/data/new")))
+    let changed = located().replace("aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb")
+        .replace("\"action_version\":\"0", "\"action_version\":\"1")
+    deliver(mut s, changed, 12)
+    update(mut s, .Location(.Parent("/data/other")))
+    update(mut s, .Location(.Review(true)))
+    update(mut s, .Location(.Send("relink", "1123456789abcdef")))
+    assert s.location.root == "/data/new" && s.location.stale && s.queued.is_none()
+    let scene = ui.Scene.open<Msg>(256, 960.0, 640.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let form = ui.key("root").child("main").child("inspector")
+    assert scene.rect_of(form.child("stale").child("draft")).is_some()
+    assert scene.rect_of(form.child("actions").child("reload")).is_some()
+    assert scene.rect_of(form.child("destination")).is_none()
+    let next = s.data.clone()
+    next.transfers.clear()
+    next.transfer_count = .Set(0)
+    accept(mut s, move next, 13)
+    assert s.location.root.is_empty() && s.location.page.is_none() && s.panel is .Activity
+}
+
+test "held location offers safe recovery and relink does not assume the original exists" {
+    let s = location_fixture("held")
+    let assert .Some(p) = s.location.page
+    let warning = location_effect(p.location, s.location)
+    assert warning.contains("already have moved") && warning.contains("won’t rename or delete")
+    let scene = ui.Scene.open<Msg>(256, 960.0, 640.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let form = ui.key("root").child("main").child("inspector")
+    let paths = form.child("paths-0123456789abcdef-false")
+    assert scene.rect_of(paths.child("current")).is_some() && scene.rect_of(paths.child("proposed")).is_some()
+    assert scene.rect_of(form.child("actions").child("recover")).is_some()
+    let ready = location_fixture()
+    let assert .Some(page) = ready.location.page
+    assert location_effect(page.location, ready.location).contains("won’t move, copy or delete")
+}
+
+test "resuming the same transfer freezes its draft until location controls return" {
+    let s = location_fixture()
+    update(mut s, .Location(.Parent("/data/new")))
+    let resumed = labelled(full_body(example(), 1), "[]").replace("\"sequence\":", "\"locations\":true,\"sequence\":")
+        .replace("aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb").replace("\"action_version\":\"0", "\"action_version\":\"1")
+    deliver(mut s, resumed, 12)
+    assert s.online && s.location.stale && s.location.root == "/data/new" && location_change(s).is_none()
+    update(mut s, .Open(.Location))
+    assert s.location.stale && !s.location.load
+    let changed = located().replace("aaaaaaaaaaaaaaaa", "dddddddddddddddd")
+        .replace("\"action_version\":\"0", "\"action_version\":\"2")
+    deliver(mut s, changed, 13)
+    assert s.location.stale && s.location.root == "/data/new" && location_change(s).is_none()
+    update(mut s, .Open(.Location))
+    assert s.location.load && s.location.root.is_empty() && !s.location.stale
+}
+
+test "location recovery reports the chosen path while a listener conflict keeps editing unavailable" {
+    for outcome in ["moved", "cancelled"] {
+        let s = location_fixture("held")
+        let assert .Some(p) = s.location.page.clone()
+        update(mut s, .Location(.Send("recover", "0123456789abcdef")))
+        let assert .Some(post) = std.mem.replace(mut s.queued, .None)
+        assert post.body.contains("recover")
+        s.writing = true
+        receive(mut s, .LocationAccepted(p.ticket.clone()), 12)
+        let data = located(outcome).replace("\"paused\"", "\"error\"")
+            .replace("aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb").replace("\"action_version\":\"0", "\"action_version\":\"1")
+        deliver(mut s, data, 13)
+        assert s.online && s.location.load && s.panel is .Location
+        p.location.status = outcome.clone()
+        p.version = "1123456789abcdef"
+        p.root = if outcome == "moved" { p.target.clone() } else { p.root.clone() }
+        p.target = ""
+        receive(mut s, .Location(p.clone()), 14)
+        let assert .Some(page) = s.location.page
+        assert page.root == p.root && page.location.status == outcome && s.location.expected.is_none()
+        update(mut s, .Location(.Parent("/data/new")))
+        update(mut s, .Location(.Review(true)))
+        assert s.location.root.is_empty() && location_change(s).is_none()
+        let scene = ui.Scene.open<Msg>(256, 960.0, 640.0)
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+        let form = ui.key("root").child("main").child("inspector")
+        assert scene.rect_of(form.child("paths-1123456789abcdef-false").child("current")).is_some()
+        assert scene.rect_of(form.child("destination")).is_none()
+        assert scene.rect_of(form.child("actions").child("close")).is_some()
+    }
+}

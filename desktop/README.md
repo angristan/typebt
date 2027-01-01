@@ -39,6 +39,19 @@ Search for part of a name or label, type `label:North Sea` for an exact
 case-sensitive label, or `label:` for unlabelled transfers. With an older
 daemon the search covers names only.
 
+For a paused full seed, choose **Location…** in the inspector as an
+operator. Enter an existing parent folder on the daemon host.
+**Relink** verifies a file or folder already there. **Move file** checks
+the original single file first. Review the full destination, then choose
+**Confirm move** to rename it on the same filesystem. The old path
+disappears. Both actions keep the seed paused.
+
+**Close** dismisses the inspector. Use **Cancel check** to stop pending
+verification. If a move is on hold, check both paths before choosing
+**Check again**. [Recovery](../docs/control.md#recover-an-interrupted-move)
+never renames or deletes data. A stale draft stays read-only until you
+close it or choose **Reload location**. Losing access clears private paths.
+
 **Activity** reads [the last minute](../docs/control.md#inspect-transfer-history)
 from the daemon, including time before you selected the transfer. Drag
 across the lanes or focus the chart and use **←/→** to inspect a second.
@@ -157,7 +170,8 @@ execution has been verified.
 `desktop/tests/live.py` uses Python's standard library. The helper runs it with
 `--native-actions`, which compiles `tests/commands.blood` alongside a
 temporary copy of the desktop sources. That test drives the desktop reducer
-and transport through speed limit and label changes when supported.
+and transport through speed limit and label changes, relinking and
+single-file moves when supported.
 It checks incremental updates, viewer reads, rejection of viewer and
 stale writes, and credential changes between reading and submitting labels.
 The harness restores unlimited rates before the upload review. It also tests
@@ -190,6 +204,8 @@ and removes the fixture directory on exit.
 With `--review`, these 2640×1680 PNGs remain under `desktop/.tools/review/`:
 
 - `activity.png`: operator controls and a live upload.
+- `location.png`: a proposed relink on the daemon host.
+- `compact-location.png` and `held-location.png` (1920×1280): move confirmation and interrupted move recovery.
 - `labels.png`: a viewer filtering a scripted library by exact label.
 - `compact-labels.png` and `label-conflict.png` (1920×1280): an operator draft and a concurrent edit.
 - `history.png` (2640×1680) and `compact-activity.png` (1920×1280): scripted viewer history.

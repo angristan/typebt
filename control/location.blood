@@ -1,0 +1,47 @@
+namespace control
+
+// Snapshot-safe. Only the operator's separate detail request can reveal
+// either absolute path. Progress here never grants upload availability.
+@derive(std.Json)
+pub struct Location {
+    pub kind: str
+    pub status: str
+    pub checked_bytes: u64
+}
+
+@derive(std.Json)
+pub struct LocationPage {
+    pub id: str
+    pub version: str
+    pub root: str
+    pub name: str
+    pub location: Location
+    pub ticket: str
+    pub target: str
+    pub message: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct LocationChange {
+    pub operation: str
+    pub root: str
+    pub version: str
+}
+
+@derive(std.Json)
+pub struct LocationAck {
+    pub ok: bool
+    pub ticket: str
+}
+
+pub fn Location.busy(l: Location) -> bool { l.status == "moving" || l.status == "relinking" }
+
+/// Require a literal absolute path on the daemon host. Reject ambiguous
+/// control characters even when a client submits escaped JSON.
+pub fn location_root(path: str) -> bool {
+    if path.len() < 2 || path.len() > 4095 || !path.starts_with("/") ||
+        path.ends_with("/") || path != std.path.normalize(path) { return false }
+    for c in path.chars() { if unsafe_display(c) { return false } }
+    true
+}

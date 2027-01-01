@@ -1,0 +1,146 @@
+namespace ribbon
+
+priv fn location_status(l: Location, size: u64) -> str {
+    let checked = "${bytes(l.checked_bytes)} of ${bytes(size)}"
+    match l.status {
+        "moving" => "Checking original · $checked"
+        "relinking" => "Checking data · $checked"
+        "held" => "Move on hold"
+        "relinked" => "Latest result · Relinked"
+        "moved" => "Latest result · File moved"
+        "failed" => "Latest result · Check failed"
+        "cancelled" => "Latest result · Cancelled"
+        _ => "Paused"
+    }
+}
+
+priv fn location_effect(l: Location, d: LocationDraft) -> str {
+    if l.status == "held" {
+        return "The file may already have moved. Check both paths and their permissions. Check again won’t rename or delete files."
+    }
+    if d.physical || l.status == "moving" {
+        return "Verify the original, then rename it on the same filesystem. The old path disappears. Nothing is overwritten."
+    }
+    if d.root.is_empty() && !busy_location(l) && l.status != "ready" {
+        return match l.status {
+            "failed" => "Check the data, paths and permissions before trying again."
+            "cancelled" => "The original path is still selected."
+            _ => "Resume to verify and share the data."
+        }
+    }
+    "Verify the existing data and change the reference to the new path. TypeBT won’t move, copy or delete files."
+}
+
+priv fn stale_location(s: State, p: LocationPage, mut v: ui.View<Msg>) {
+    let eligible = false
+    for t in s.data.transfers { if t.id == p.id { eligible = t.location.is_set(); break } }
+    label(mut v, "Location · Earlier draft", 20.0, s.colors.ink, true)
+    v.scroll("stale", ui.Box { h: .Fill, gap: 7.0 }) { mut v =>
+        let alert = v.style(ui.Style { color: .Some(rgb(s.colors.alert)), font: font(13.0, true) })
+        let path = v.style(ui.Style { color: .Some(rgb(s.colors.ink)), font: font(14.0, false) })
+        v.text_box("hint", s.location.hint, .Fill, .Hug, alert)
+        v.text_box("original", "Original path   ${std.path.join(p.root, p.name)}", .Fill, .Hug, path)
+        if !s.location.root.is_empty() {
+            let action = if s.location.physical { "Move file" } else { "Relink" }
+            let draft = if valid_destination(s.location, p) { "${s.location.root}/${p.name}" }
+                else { "Parent folder: ${std.json.encode(s.location.root)}" }
+            v.text_box("draft", "$action   $draft", .Fill, .Hug, path)
+        } else if !p.target.is_empty() {
+            v.text_box("target", "Destination path   ${p.target}/${p.name}", .Fill, .Hug, path)
+        }
+    }
+    v.row("actions", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        let hint = if eligible { "Read only · Reload discards the draft" } else { "Read only · Location unavailable" }
+        cell(mut v, "hint", hint, 0.0, s.colors.muted)
+        button(s, mut v, "close", "Close", .Cancel)
+        if eligible && writable(s) { button(s, mut v, "reload", "Reload location", .Open(.Location), true) }
+    }
+}
+
+priv fn location_form(s: State, mut v: ui.View<Msg>) {
+    if s.viewer || s.data.read_only { return }
+    let d = s.location
+    let .Some(p) = d.page else {
+        label(mut v, "Location", 20.0, s.colors.ink, true)
+        let waiting = d.load || s.reading_location
+        let text = if !d.hint.is_empty() { d.hint.clone() }
+            else if d.expected.is_some() { "Request accepted. Waiting for the latest location…" }
+            else { "Reading location…" }
+        label(mut v, text, 14.0, s.colors.muted)
+        v.row("actions", ui.Box { gap: 10.0 }) { mut v =>
+            button(s, mut v, "close", "Close", .Cancel)
+            if !waiting && writable(s) { button(s, mut v, "reload", "Refresh", .Open(.Location)) }
+        }
+        return
+    }
+    if d.stale { stale_location(s, p, mut v); return }
+    for t in s.data.transfers {
+        if t.id != p.id { continue }
+        let .Set(l) = t.location else { return }
+        let locked = locked_location(t)
+        let caution = l.status == "held" || l.status == "failed"
+        let editing = t.state == "paused" && !locked && !d.review
+        v.row("title", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+            label(mut v, if d.review { "Review location" } else { "Location" }, 20.0, s.colors.ink, true)
+            cell(mut v, "name", p.name, 0.0, s.colors.muted, 15.0)
+            label(mut v, location_status(l, t.size), 13.0, if caution { s.colors.alert } else { s.colors.down }, true)
+        }
+        if editing {
+            v.row("destination", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                label(mut v, "Parent folder", 13.0, s.colors.ink, true)
+                field(s, mut v, "parent-${p.version}", "Existing absolute folder on the daemon", d.root, .Fill,
+                    { move root => Msg.Location(.Parent(move root)) })
+                v.describe_label("Existing absolute parent folder on the daemon")
+                if l.kind == "file" {
+                    button(s, mut v, "copy", "Relink", .Location(.Physical(false)), !d.physical)
+                    button(s, mut v, "rename", "Move file", .Location(.Physical(true)), d.physical)
+                }
+            }
+        }
+        let target = if locked { p.target.clone() } else { d.root.clone() }
+        let physical = d.physical || l.status == "moving" || l.status == "held"
+        let effect = if t.state == "error" && !locked { "Resolve the listener conflict before resuming." }
+            else { location_effect(l, d) }
+        let origin = if l.status == "held" || l.status == "moving" { "Original path" } else { "Current path" }
+        let destination = if locked { "Destination path" } else { "Proposed path" }
+        v.scroll("paths-${p.version}-${d.review}", ui.Box { h: .Fill, gap: 5.0 }) { mut v =>
+            let path = v.style(ui.Style { color: .Some(rgb(s.colors.ink)), font: font(14.0, false) })
+            let muted = v.style(ui.Style { color: .Some(rgb(s.colors.muted)), font: font(13.0, false) })
+            let alert = v.style(ui.Style { color: .Some(rgb(s.colors.alert)), font: font(13.0, true) })
+            if !d.hint.is_empty() { v.text_box("hint", d.hint, .Fill, .Hug, alert) }
+            v.text_box("effect", effect, .Fill, .Hug, if physical { alert } else { muted })
+            v.text_box("current", "$origin   ${std.path.join(p.root, p.name)}", .Fill, .Hug, path)
+            if !target.is_empty() {
+                if locked || valid_destination(d, p) {
+                    v.text_box("proposed", "$destination   $target/${p.name}", .Fill, .Hug, path)
+                } else {
+                    v.text_box("invalid", "Choose a different absolute folder without a trailing slash or dot segments.", .Fill, .Hug, alert)
+                }
+            }
+        }
+        rule(s, mut v, "line")
+        v.row("actions", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            let hint = if s.writing { "Sending request…" } else if s.queued.is_some() { "Waiting for refresh…" }
+                else if l.status == "held" { "Resume is blocked until resolved." }
+                else if t.state == "error" { "Location confirmed · Transfer still blocked" }
+                else { "Stays paused · Rechecks on resume" }
+            cell(mut v, "hint", hint, 0.0, s.colors.muted)
+            if !s.writing { button(s, mut v, "close", "Close", .Cancel) }
+            if writable(s) {
+                if editing && valid_destination(d, p) {
+                    button(s, mut v, "review", if physical { "Review move" } else { "Review relink" }, .Location(.Review(true)), true)
+                } else if location_change(s) is .Some(change) {
+                    let action = match change.operation {
+                        "cancel" => "Cancel check"
+                        "recover" => "Check again"
+                        "move" => "Confirm move"
+                        _ => "Relink"
+                    }
+                    button(s, mut v, change.operation, action, .Location(.Send(change.operation.clone(), p.version.clone())), true)
+                }
+                if d.review { button(s, mut v, "edit", "Edit destination", .Location(.Review(false))) }
+            }
+        }
+        return
+    }
+}

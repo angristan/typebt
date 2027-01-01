@@ -176,33 +176,42 @@ pub fn Job.step_verify(mut j: Job) needs { std.sys.Fs, std.os.Libc, storage.Publ
     }
     let dir = storage.open_root(j.root)?
     defer dir.close_quiet()
+    let (complete, report, reused) = advance_seed(mut j, dir, false)?
+    j.verified_bytes = report.verified_bytes
+    j.verified_pieces = report.verified + report.reused
+    j.reused_total += reused - j.reused_bytes
+    j.reused_bytes = reused
+    j.reused_pieces = report.reused
+    if report.first_failed is .Some(piece) {
+        stop_error(mut j, "Piece $piece failed verification")
+        return
+    }
+    if !complete { return }
+    if j.recovering { storage.confirm_publication(j.meta, dir)? }
+    j.meta.release_hashes()
+    j.bitfield = full_bitmap(j.meta.piece_count())
+    j.state = .Seeding
+}
+
+// Both normal checks and relocation share the same bounded digest paging
+// and read accounting. The caller decides what a successful result grants.
+priv fn advance_seed(mut j: Job, dir: std.os.DirFd, candidate: bool) -> (bool, storage.Report, u64)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     let saved = std.mem.replace(mut j.checking, .None)
     let check = match move saved {
         .Some(previous) => previous.into_inner()
+        .None if candidate => storage.SeedCheck.candidate(j.meta)
         .None => storage.SeedCheck.begin(j.meta, seed_checkpoint(j))?
     }
     let before = check.report().bytes_read
     let progress = check.advance(j.meta, dir)?
     let report = check.report()
     j.read_bytes += report.bytes_read - before
-    j.verified_bytes = report.verified_bytes
-    j.verified_pieces = report.verified + report.reused
-    j.reused_total += check.reused_bytes - j.reused_bytes
-    j.reused_bytes = check.reused_bytes
-    j.reused_pieces = report.reused
-    if report.first_failed is .Some(piece) {
-        stop_error(mut j, "Piece $piece failed verification")
-        return
-    }
+    let reused = check.reused_bytes
     if progress is .NeedHash(index) { require_hash(mut j, index)? }
-    if !(progress is .Complete) {
-        j.checking = .Some(Box.new(move check))
-        return
-    }
-    if j.recovering { storage.confirm_publication(j.meta, dir)? }
-    j.meta.release_hashes()
-    j.bitfield = full_bitmap(j.meta.piece_count())
-    j.state = .Seeding
+    let complete = progress is .Complete
+    if !complete && report.failed == 0 { j.checking = .Some(Box.new(move check)) }
+    (complete, report, reused)
 }
 
 pub fn local(addr: std.sys.SocketAddr) -> bool { swarmnet.local(addr) }

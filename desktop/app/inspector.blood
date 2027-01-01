@@ -426,6 +426,12 @@ priv fn detail(s: State, t: Transfer, mut v: ui.View<Msg>) {
     let priorities = s.panel is .Files && (t.priority_version.is_some() || t.selection.is_some())
     v.row("title", ui.Box { gap: 9.0, align: .Center, h: if priorities { .fixed(34.0) } else { .Hug } }) { mut v =>
         cell(mut v, "title", t.name, 0.0, s.colors.ink, 16.0, true)
+        if writable(s) && !s.viewer && t.location.is_set() && !(s.panel is .Confirm) && !s.pending_versions.contains(t.id) {
+            if t.location is .Set(l) && locked_location(t) {
+                label(mut v, location_status(l, t.size), 13.0, s.colors.alert, true)
+            }
+            button(s, mut v, "location", "Location…", .Open(.Location))
+        }
         if transfer_writable(s) && !(s.panel is .Confirm) {
             let paused = t.state == "paused"
             button(s, mut v, "toggle", if paused { "Resume" } else { "Pause" },
@@ -449,7 +455,7 @@ priv fn detail(s: State, t: Transfer, mut v: ui.View<Msg>) {
         tab(s, mut v, "Peers", s.panel is .Peers, .Peers)
         tab(s, mut v, "Discovery", s.panel is .Trackers, .Trackers)
         tab(s, mut v, "Files", s.panel is .Files, .Files)
-        if t.labels.is_set() { label_summary(s, t, mut v) }
+        if t.labels.is_set() && !locked_location(t) { label_summary(s, t, mut v) }
     }
     if s.panel is .Files { file_header(s, t, mut v) }
     let gap: f32 = if priorities { 4.0 } else if s.panel is .Files { if writable(s) { 7.0 } else { 11.0 } } else if s.panel is .Activity && t.io.is_some() { 3.0 } else { 8.0 }
@@ -463,7 +469,7 @@ priv fn detail(s: State, t: Transfer, mut v: ui.View<Msg>) {
             .Peers => peer_rows(s, t, mut v)
             .Trackers => discovery_details(s, t, mut v)
             .Files => files(s, t, mut v)
-            .AddForm | .Limits | .Labels | .Confirm => ()
+            .AddForm | .Limits | .Location | .Labels | .Confirm => ()
         }
     }
 }
@@ -471,7 +477,7 @@ priv fn detail(s: State, t: Transfer, mut v: ui.View<Msg>) {
 priv fn inspector(s: State, mut v: ui.View<Msg>) {
     if s.selected.is_empty() && !(s.panel is .AddForm || s.panel is .Limits) { return }
     rule(s, mut v, "split")
-    let gap: f32 = if s.panel is .AddForm { 9.0 } else { 16.0 }
+    let gap: f32 = if s.panel is .AddForm || s.panel is .Location { 9.0 } else { 16.0 }
     for t in s.data.transfers {
         if t.id != s.selected { continue }
         if s.panel is .Files && (t.priority_version.is_some() || t.selection.is_some()) { gap = 8.0 }
@@ -482,6 +488,7 @@ priv fn inspector(s: State, mut v: ui.View<Msg>) {
     v.col("inspector", ui.Box { h: .fixed(height), pad: ui.Insets.xy(24.0, 18.0), gap }) { mut v =>
         if s.panel is .AddForm { add_form(s, mut v) }
         else if s.panel is .Limits { limits_form(s, mut v) }
+        else if s.panel is .Location { location_form(s, mut v) }
         else if s.panel is .Labels { labels_form(s, mut v) }
         else {
             for t in s.data.transfers {

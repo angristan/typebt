@@ -13,6 +13,8 @@ Usage: typebt inspect META [--json]
        typebt history ID --state DIR [--viewer] [--json]
        typebt labels ID --state DIR [--viewer] [--json]
        typebt labels ID --state DIR (--set "Label,Another label" | --clear) [--version HEX] [--json]
+       typebt location ID --state DIR [--json] [--cancel|--recover [--version HEX]]
+       typebt move|relink ID PARENT --state DIR [--version HEX] [--json]
        typebt metrics --state DIR [--viewer]
        typebt add META ROOT --state DIR [--download [--paused] [--web-seed]] [--connect IP:PORT] [--announce] [--pex] [--dht IP:PORT] [--json]
        typebt add - ROOT --state DIR --connect IP:PORT [--download [--paused]] [--pex] [--dht IP:PORT] [--json]  (magnet from stdin)
@@ -87,6 +89,7 @@ priv fn run(args: [str]) -> u8
         "status" | "history" | "labels" | "metrics" | "limits" | "add" | "files" | "priority" | "pause" | "resume" | "recheck" | "remove" => return remote(args)?
         "verify" => return verify(args)?
         "preview" => return preview(args)?
+        "location" | "move" | "relink" => return location(args)?
         "inspect" => {
             if args.len() != 2 && !(args.len() == 3 && args[2] == "--json") { fail Usage {} }
             let meta = load(args[1], true)?

@@ -29,10 +29,14 @@ priv struct Reply {
     body: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
-priv fn problem(status: u16, error: str) -> Reply {
+priv fn problem(status: u16, error: str, code: str = "") -> Reply {
     let body = std.bytes.Bytes.new()
     body.push_str("{\"ok\":false,\"error\":")
     std.json.push_str(mut body, error)
+    if !code.is_empty() {
+        body.push_str(",\"code\":")
+        std.json.push_str(mut body, code)
+    }
     body.push_byte('}')
     Reply { status, body: move body }
 }

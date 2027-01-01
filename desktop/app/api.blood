@@ -34,6 +34,9 @@ priv enum Reply {
     Files(FilePage)
     PageFailed
     CredentialChanged
+    Location(LocationPage)
+    LocationAccepted(str)
+    LocationError(str)
     LabelsChanged
     LimitsChanged
     Accepted
@@ -72,7 +75,7 @@ priv fn credential(path: str) -> str needs { std.os.Libc, std.sys.Fs } fails { s
 }
 
 priv fn wire(host: str, token: str, req: Request) -> std.bytes.Bytes {
-    let method = if req.history || req.page || req.path == "snapshot" { "GET" } else { "POST" }
+    let method = if req.history || req.page || location_get(req) || req.path == "snapshot" { "GET" } else { "POST" }
     let query = if req.path == "snapshot" && !req.since.is_empty() { "?since=${req.since}" } else { "" }
     let out = std.bytes.Bytes.new()
     out.push_str("$method /v1/${req.path}$query HTTP/1.1\r\nHost: $host\r\nConnection: close\r\nAuthorization: Bearer $token\r\n")
@@ -90,6 +93,7 @@ priv struct Acknowledgement { ok: bool }
 
 priv fn interpret(status: str, body: str, token: str, req: Request) -> Reply {
     if req.history { return history_reply(status, body) }
+    if req.path.ends_with("/location") { return location_reply(status, body, req) }
     if req.path.ends_with("/labels") {
         if status == "409" { return .LabelsChanged }
         if status == "403" { return .Failed("Only an operator can change labels.") }
@@ -178,7 +182,7 @@ priv fn exchange_session(target: Endpoint, path: str, req: Request, input: std.s
         }
     }
     let request = wire(host, token, req)
-    let reading = req.page || req.path == "snapshot"
+    let reading = req.page || location_get(req) || req.path == "snapshot"
     let deadline = std.sys.Clock.now() + if req.history { 750_000_000 } else if reading { 5_000_000_000 } else { 30_000_000_000 }
     std.sys.Net.set_nonblocking(fd, true)?
     let poll = std.sys.Poll.open()?
@@ -261,7 +265,7 @@ priv fn work(move worker: Worker) needs { std.os.Libc, std.sys.Fs, std.sys.Net, 
         let req = input.recv() catch { std.sync.ChannelClosed {} => break }
         let result = exchange_session(target, path, req, input, mut auth) catch {
             std.sys.IoError {} => if req.history { Reply.History(.None) }
-                 else if req.page || req.path == "snapshot" { Reply.Failed("Check daemon and 0600 token file. Retrying…") }
+                 else if req.page || location_get(req) || req.path == "snapshot" { Reply.Failed("Check daemon and 0600 token file. Retrying…") }
                  else { Reply.Failed("No confirmation. Check the session before retrying.") }
         }
         if output.send(move result).is_err() { break }

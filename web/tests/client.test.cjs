@@ -73,12 +73,17 @@ test('TypeBT local lab',async t=>{
           return api.page(route,Number(url.searchParams.get('offset')));
         if(req.method()==='GET'&&api.history&&/^\/v1\/transfers\/(?:[a-f0-9]{40}|[a-f0-9]{64})\/history$/.test(url.pathname))
           return api.history(route,url.pathname.split('/')[3],readOnly);
+        if(req.method()==='GET'&&api.location&&url.pathname.endsWith('/location')){
+          if(readOnly)issues.push('viewer attempted location read');
+          return api.location(route);
+        }
         if(req.method()!=='POST'){issues.push('unexpected request');return route.abort()}
         api.writes.push([url.pathname,req.postDataJSON()]);
         if(url.pathname==='/v1/limits'&&api.limitWrite)return api.limitWrite(route);
         if(api.holdWrite)await api.holdWrite;
         if(url.pathname.endsWith('/priority')&&api.edit)return api.edit(route,req.postDataJSON());
         if(url.pathname.endsWith('/labels')&&api.labelWrite)return api.labelWrite(route);
+        if(url.pathname.endsWith('/location')&&api.locationWrite)return api.locationWrite(route);
         if(api.error)return route.fulfill({status:400,json:{ok:false,error:api.error}});
         if(url.pathname.endsWith('/pause'))api.items[0].state='paused';
         if(url.pathname.endsWith('/resume')&&!api.delayResume)api.items[0].state='seeding';
@@ -102,6 +107,303 @@ test('TypeBT local lab',async t=>{
     assert.equal(api.since,since);
   }
   const labelled={transfer_labels:true};
+  async function locationFixture(p,api,kind='file'){
+    const row={...fixture(2),action_version:a,labels:[],verified_bytes:100*MiB,verified_pieces:100,
+      location:{kind,status:'ready',checked_bytes:0}};
+    api.items=[row];
+    api.root='/data/original';
+    api.reads=0;
+    api.location=route=>{
+      api.reads++;
+      const {id,action_version:version,name,location}=row;
+      const ticket=location.status==='ready'?'':c;
+      const target=['moving','relinking','held'].includes(location.status)?'/data/new':'';
+      return route.fulfill({json:{id,version,name,location,ticket,target,root:api.root,message:'',...api.detail}});
+    };
+    api.locationWrite=route=>route.fulfill({json:{ok:true,ticket:c}});
+    await tick(p,api,null,{locations:true,...labelled});
+    if(await p.locator('#rows button').first().isVisible())await p.locator('#rows button').first().click();
+    return row;
+  }
+  await example('Location review: move file at 320px, fixed name, explicit consent and delayed publication',async(p,$,api)=>{
+    const row=await locationFixture(p,api);
+    await $('.record').first().click();
+    assert.equal(api.reads,0);
+    await $('#location').click();
+    const root='/data/'+('archive-'.repeat(12))+'2027';
+    const field=$('#location-draft textarea'),button=$('#location-editor .primary');
+    await field.waitFor();
+    assert.equal(await $('#current-path').textContent(),api.root+'/'+row.name);
+    assert.equal(await $('#location-draft select').inputValue(),'relink');
+    await $('#location-draft select').selectOption('move');
+    for(const bad of [root+' ','relative',root+'\nextra','/','/a/','/a//b','/a/.','/../b','/a/../b','/a\tbc','/a\ufeffb','/a\u202eb','/'+'é'.repeat(2040)]){
+      await field.fill(bad);await button.click();
+      assert.equal(await field.inputValue(),bad);
+      assert.ok(await $('#location-editor [role=alert]').isVisible());
+    }
+    const limit='/é'+'x'.repeat(4095-Buffer.byteLength('/é/'+row.name));
+    await field.fill(limit+'x');await button.click();
+    assert.ok(await $('#location-editor [role=alert]').isVisible());
+    await field.fill(limit);await button.click();
+    assert.equal(Buffer.byteLength(await $('#proposed-path').textContent()),4095);
+    await $('#location-back').click();
+    await field.fill(root);await button.click();
+    assert.equal(await $('#proposed-path').textContent(),root+'/'+row.name);
+    assert.ok(await button.isDisabled());
+    await $('#location-editor input').check();
+    await $('#location-back').click();
+    await button.click();
+    assert.ok(await button.isDisabled());
+    assert.equal(api.writes.length,0);
+    assert.equal(await $('#dialog').evaluate(el=>el.scrollWidth-el.clientWidth),0);
+    if(process.env.REVIEW)await p.screenshot({path:'build/web-review/location-move.png'});
+    await $('#location-editor input').check();
+    await button.click();
+    await $('#location-editor [role=status]').filter({hasText:'Accepted'}).waitFor();
+    assert.deepEqual(api.writes,[[`/v1/transfers/${row.id}/location`,{operation:'move',root,version:a}]]);
+    assert.ok(await $('#act').isDisabled());
+    assert.ok(await button.isHidden());
+    await p.keyboard.press('Escape');
+    await $('#location').click();
+    await $('#location-editor [role=status]').filter({hasText:'Accepted'}).waitFor();
+    api.detail={message:'File moved. Resume to verify and share it.'};
+    api.root=root;row.action_version=b;row.location.status='moved';
+    await tick(p,api,null,api.snapshot);
+    await $('#location-editor [role=status]').filter({hasText:'File moved'}).waitFor();
+    assert.equal(await $('#current-path').textContent(),root+'/'+row.name);
+    assert.ok(await $('#location-effect').isHidden());
+    await $('#location-change').click();
+    assert.ok(await $('#location-message').isHidden());
+    assert.ok(!(await $('#location-editor').innerText()).includes('File moved'));
+    assert.match(await $('#location-effect').innerText(),/won’t move, copy or delete/);
+    await p.keyboard.press('Escape');
+    await $('#location-editor').waitFor({state:'detached'});
+    assert.ok(!(await p.content()).includes(root));
+  },{width:320,height:680});
+  await example('Relink folder: conflict with unchanged version, progress, locked controls and cancellation',async(p,$,api)=>{
+    const row=await locationFixture(p,api,'folder');
+    const button=$('#location-editor .primary');
+    for(const conflict of [true,false]){
+      await $('#location').click();
+      await $('#location-draft textarea').fill('/data/new');
+      assert.equal(await $('#location-editor option').count(),1);
+      await button.click();
+      assert.equal(await button.innerText(),'Relink');
+      if(process.env.REVIEW)await $('#dialog').screenshot({path:'build/web-review/location-relink.png'});
+      api.locationWrite=route=>conflict?route.fulfill({status:409,body:'/private/path'}):route.fulfill({json:{ok:true,ticket:c}});
+      await button.click();
+      if(conflict){
+        await $('#location-editor [role=alert]').filter({hasText:'conflict'}).waitFor();
+        await p.keyboard.press('Escape');
+      }
+    }
+    await $('#location-editor [role=status]').filter({hasText:'Accepted'}).waitFor();
+    row.action_version=b;row.location.status='relinking';row.location.checked_bytes=32*MiB;
+    await tick(p,api,null,api.snapshot);
+    await button.filter({hasText:'Cancel check'}).waitFor();
+    assert.match(await $('#location-editor').innerText(),/32.0 MiB of 100 MiB/);
+    if(process.env.REVIEW)await $('#dialog').screenshot({path:'build/web-review/location-progress.png'});
+    await p.keyboard.press('Escape');
+    assert.ok(await $('#act').isDisabled());
+    assert.equal(await $('#edit-labels').getAttribute('aria-disabled'),'true');
+    await $('#more').click();
+    assert.ok(await $('#remove').isDisabled()&&await $('#recheck').isDisabled());
+    await p.keyboard.press('Escape');
+    await $('#location').click();
+    await button.filter({hasText:'Cancel check'}).click();
+    await $('#location-editor [role=status]').filter({hasText:'Accepted'}).waitFor();
+    assert.deepEqual(api.writes.at(-1)[1],{operation:'cancel',root:'',version:row.action_version});
+    row.location.status='cancelled';row.action_version='3'.repeat(16);
+    api.detail={message:hostile};
+    await tick(p,api,null,api.snapshot);
+    await $('#location-message').filter({hasText:hostile}).waitFor();
+    assert.equal(await $('#x').count(),0);
+    await $('#location-change').click();
+    assert.ok(await $('#location-message').isHidden());
+    assert.ok(!(await $('#location-editor').innerText()).includes('cancelled'));
+    await p.keyboard.press('Escape');
+    assert.match(await $('.location-line').innerText(),/cancelled/);
+    assert.ok(await $('#act').isEnabled());
+    row.location.status='held';
+    await tick(p,api,null,api.snapshot);
+    assert.ok(await $('#location').isDisabled());
+  });
+  await example('Location recovery observes the final file at the destination without a second move',async(p,$,api)=>{
+    const row=await locationFixture(p,api);
+    row.location.status='held';row.action_version=b;
+    await tick(p,api,null,api.snapshot);
+    assert.ok(await $('#act').isDisabled());
+    await $('#location').click();
+    await $('#location-editor .primary').filter({hasText:'Check again'}).click();
+    await $('#location-editor [role=status]').filter({hasText:'Accepted'}).waitFor();
+    assert.deepEqual(api.writes.at(-1)[1],{operation:'recover',root:'',version:row.action_version});
+    api.root='/data/new';row.location.status='moved';row.action_version='3'.repeat(16);
+    await tick(p,api,null,api.snapshot);
+    await $('#location-editor [role=status]').filter({hasText:'File moved'}).waitFor();
+    assert.equal(await $('#current-path').textContent(),api.root+'/'+row.name);
+    assert.equal(api.writes.length,1);
+  });
+  await example('Location recovery keeps the resolved path visible during an independent listener error',async(p,$,api)=>{
+    const row=await locationFixture(p,api);
+    row.state='error';row.location.status='held';row.action_version=b;
+    for(const status of ['cancelled','moved']){
+      const original=api.root;
+      await tick(p,api,null,api.snapshot);
+      await $('#location').click();
+      await $('#location-editor .primary').filter({hasText:'Check again'}).click();
+      await $('#location-editor [role=status]').filter({hasText:'Accepted'}).waitFor();
+      api.root=status==='moved'?'/data/new':original;
+      api.detail={message:'Resolve the listener conflict before resuming.'};
+      row.location.status=status;row.action_version='4'.repeat(16);
+      await tick(p,api,null,api.snapshot);
+      await $('#location-message').filter({hasText:'listener conflict'}).waitFor();
+      assert.equal(await $('#current-path').textContent(),api.root+'/'+row.name);
+      for(const field of ['#location-change','#location-draft','#location-editor .primary'])
+        assert.ok(await $(field).isHidden());
+      await p.keyboard.press('Escape');
+      row.location.status='held';row.action_version=b;api.detail={};
+    }
+    assert.deepEqual(api.writes.map(([,body])=>body.operation),['recover','recover']);
+  });
+  await example('Location moving and held show both full paths at 320px even after rename',async(p,$,api)=>{
+    const row=await locationFixture(p,api);
+    api.root='/data/old/'+('archive-'.repeat(7))+'2025';
+    api.detail={target:'/data/new/'+('transfer-'.repeat(7))+'2027'};
+    row.location.status='moving';
+    await tick(p,api,null,api.snapshot);
+    await $('.record').first().click();
+    await $('#location').click();
+    for(const held of [false,true]){
+      if(held){
+        row.location.status='held';row.action_version=b;row.state='error';
+        await tick(p,api,null,api.snapshot);
+      }
+      await $('#location-editor .primary').filter({hasText:held?'Check again':'Cancel check'}).waitFor();
+      const text=await $('#location-editor').innerText();
+      assert.match(text,/Original path/);assert.match(text,/Destination path/);
+      assert.match(text,held?/may already have moved/:/rename the original/);
+      assert.equal(await $('#current-path').textContent(),api.root+'/'+row.name);
+      assert.equal(await $('#location-target').textContent(),api.detail.target+'/'+row.name);
+      assert.equal(await $('#dialog').evaluate(el=>el.scrollWidth-el.clientWidth),0);
+      if(process.env.REVIEW)await p.screenshot({path:`build/web-review/location-${held?'held':'moving'}.png`});
+    }
+  },{width:320,height:680});
+  await example('Location stale draft remains read-only until dismissal or loss of authenticated observations',async(p,$,api)=>{
+    const row=await locationFixture(p,api);
+    const full={...api.snapshot,cursor:a,transfer_count:1,paused_import:true};
+    await $('#location').click();
+    await $('#location-draft textarea').fill('/private/draft');
+    row.action_version=b;
+    await tick(p,api,null,full);
+    assert.ok(await $('#location-stale').isVisible());
+    assert.match(await $('#location-stale').innerText(),/private\/draft/);
+    assert.ok(!(await p.content()).includes(api.root));
+    await p.evaluate(()=>$('#location-editor').requestSubmit());
+    assert.deepEqual(api.writes,[]);
+    await tick(p,api,a,{...full,read_only:true,base_cursor:a,cursor:b});
+    assert.equal(await $('#location-editor').count(),0);
+    assert.ok(!(await p.content()).includes('/private/draft'));
+    await tick(p,api,null,{locations:true,...labelled});
+    await $('#location').click();
+    await $('#location-draft textarea').fill('/private/second');
+    api.offline=true;
+    await tick(p,api,null,api.snapshot);
+    assert.equal(await $('#location-editor').count(),0);
+    assert.ok(!(await p.content()).includes(api.root));
+    api.offline=false;
+    await tick(p,api,null,api.snapshot);
+    let release;
+    const read=api.location;
+    api.location=route=>new Promise(resolve=>{release=async()=>resolve(await read(route))});
+    const waiting=p.waitForRequest(r=>r.url().endsWith('/location'));
+    await $('#location').click();await waiting;
+    await tick(p,api,null,{...api.snapshot,transfers:[{...row,location:null}]});
+    await release();
+    await tick(p,api,null,{locations:true,...labelled});
+    assert.equal(await $('#location-editor').count(),0);
+    assert.ok(!(await p.content()).includes(api.root));
+  });
+  await example('Location conflict code, replacement ticket and inconsistent result do not claim success',async(p,$,api)=>{
+    const row=await locationFixture(p,api);
+    const button=$('#location-editor .primary');
+    for(const result of ['busy','ticket','kind','root']){
+      api.locationWrite=route=>result==='busy'?
+        route.fulfill({status:409,json:{ok:false,code:'location_busy',error:'/secret/error'}}):
+        route.fulfill({json:{ok:true,ticket:c}});
+      await $('#location').click();
+      await $('#location-draft textarea').fill('/data/new');
+      await button.click();await button.click();
+      if(result==='busy'){
+        await $('#location-editor [role=alert]').filter({hasText:'Another location change'}).waitFor();
+        assert.ok(!(await p.content()).includes('/secret/error'));
+        assert.ok(await $('#location-stale').isVisible());
+      }else{
+        await $('#location-editor [role=status]').filter({hasText:'Accepted'}).waitFor();
+        if(result==='ticket')await p.keyboard.press('Escape');
+        api.detail={root:result==='root'?'/data/unrelated':'/data/new',ticket:result==='ticket'?a:c};
+        row.action_version=b;row.location.status=result==='kind'?'moved':'relinked';
+        await tick(p,api,null,api.snapshot);
+        if(result==='ticket')await $('#location').click();
+        await $('#location-editor [role=alert]').filter({hasText:'different operation'}).waitFor();
+        assert.ok(await button.isHidden());
+        assert.ok(!(await $('#location-editor').innerText()).includes('Data verified'));
+      }
+      await p.keyboard.press('Escape');
+      row.action_version=a;row.location.status='ready';api.detail={};
+      await tick(p,api,null,api.snapshot);
+    }
+  });
+  await example('Location detail ahead of a busy delta waits for the matching terminal snapshot',async(p,$,api)=>{
+    const row=await locationFixture(p,api);
+    row.location.status='relinking';row.action_version=b;
+    const full={...api.snapshot,cursor:a,transfer_count:1,paused_import:true};
+    await tick(p,api,null,full);
+    api.detail={version:c,root:'/data/latest',location:{...row.location,status:'relinked'},target:''};
+    await $('#location').click();
+    await $('#location-editor [role=status]').filter({hasText:'Waiting for an updated snapshot'}).waitFor();
+    assert.ok(!(await p.content()).includes(api.detail.root));
+    assert.ok(await $('#location-editor .primary').isHidden());
+    row.action_version=c;
+    row.location.status='relinked';
+    await tick(p,api,a,{...full,cursor:b,base_cursor:a});
+    await $('#location-editor [role=status]').filter({hasText:'Data verified and relinked'}).waitFor();
+    assert.equal(await $('#current-path').textContent(),api.detail.root+'/'+row.name);
+    assert.deepEqual(api.writes,[]);
+  });
+  await example('Location stale draft, malformed detail, atomic delta and credential change',async(p,$,api)=>{
+    assert.equal(await $('#location').count(),0);
+    const row=await locationFixture(p,api);
+    api.detail={ticket:'bad'};
+    await $('#location').click();
+    await $('#location-editor [role=alert]').filter({hasText:'unavailable'}).waitFor();
+    assert.ok(!(await p.content()).includes(api.root));
+    await p.keyboard.press('Escape');
+    api.detail={};
+    await $('#location').click();
+    await $('#location-draft textarea').fill('/new');
+    await $('#location-editor .primary').click();
+    row.action_version=b;
+    const full={...api.snapshot,cursor:a,transfer_count:1,paused_import:true};
+    await tick(p,api,null,full);
+    assert.ok(await $('#location-editor .primary').isHidden());
+    assert.equal(await $('#location-stale code').textContent(),'/new/'+row.name);
+    await p.keyboard.press('Escape');
+    await tick(p,api,a,{...full,base_cursor:a,cursor:b,transfers:[{...row,location:{...row.location,checked_bytes:-1}}]});
+    assert.ok(await $('#location').isDisabled());
+    await tick(p,api,null,{locations:true,...labelled});
+    let release;
+    const read=api.location;
+    api.location=route=>new Promise(resolve=>{release=async()=>resolve(await read(route))});
+    const waiting=p.waitForRequest(r=>r.url().endsWith('/location'));
+    await $('#location').click();await waiting;
+    await p.evaluate(v=>{location.hash='token='+v},viewer);
+    await $('#viewer').waitFor();
+    await release();
+    assert.equal(await $('#location').count(),0);
+    assert.ok(!(await p.content()).includes(api.root));
+    assert.deepEqual(api.writes,[]);
+  });
+
   await example('labels validate capabilities, Unicode and delta rows atomically; legacy search remains literal',async(p,$,api)=>{
     const row=api.items[0];
     row.name='label:home';

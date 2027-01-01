@@ -1,0 +1,279 @@
+namespace ribbon
+
+@derive(std.Json)
+priv struct Location {
+    kind: str
+    status: str
+    checked_bytes: u64
+}
+
+@derive(std.Json)
+priv struct LocationPage {
+    id: str
+    version: str
+    root: str
+    name: str
+    location: Location
+    ticket: str
+    target: str
+    message: str
+}
+
+@derive(std.Json)
+priv struct LocationChange {
+    operation: str
+    root: str
+    version: str
+}
+
+@derive(std.Json)
+priv struct LocationAck { ok: bool, ticket: str }
+
+@derive(std.Json)
+priv struct LocationProblem { ok: bool, code: str }
+
+priv struct LocationExpectation {
+    ticket: str
+    operation: str
+    original: str
+    destination: str
+}
+
+// Recovery can confirm either side of the rename. A cancellation or a
+// failed verification keeps the original reference.
+priv fn expected_location(e: LocationExpectation, p: LocationPage) -> bool {
+    let status = p.location.status
+    let allowed = match e.operation {
+        "move" => status == "moving" || status == "moved" || status == "held" || status == "failed" || status == "cancelled"
+        "relink" => status == "relinking" || status == "relinked" || status == "failed" || status == "cancelled"
+        "cancel" => status == "cancelled"
+        "recover" => status == "held" || status == "moved" || status == "cancelled"
+        _ => false
+    }
+    if !allowed { return false }
+    if status == "moved" || status == "relinked" { return p.root == e.destination }
+    p.root == e.original && (p.target.is_empty() || p.target == e.destination)
+}
+
+priv fn location_error(mut s: State, move hint: str) {
+    if !(s.panel is .Location) { return }
+    s.location.hint = move hint
+    s.location.stale = s.location.page.is_some()
+    s.resync = true
+    s.next = 0
+}
+
+priv fn accepted_location(mut s: State, move ticket: str) {
+    if !s.writing || !(s.panel is .Location) { return }
+    let .Some(change) = location_change(s) else { location_error(mut s, "Request unconfirmed. Reload the location."); return }
+    let .Some(p) = s.location.page else { return }
+    let existing = change.operation == "cancel" || change.operation == "recover"
+    if (p.ticket == ticket) != existing {
+        location_error(mut s, "Unexpected ticket. Reload to check the latest location.")
+        return
+    }
+    let expected = LocationExpectation {
+        ticket: move ticket, operation: change.operation.clone(), original: p.root.clone(),
+        destination: if existing { p.target.clone() } else { change.root.clone() }
+    }
+    s.pending_versions.insert(p.id.clone(), p.version.clone())
+    s.location = LocationDraft { load: true, expected: .Some(move expected) }
+}
+
+priv struct LocationDraft {
+    page: Option<LocationPage> = .None
+    version: str = ""
+    load: bool = false
+    root: str = ""
+    physical: bool = false
+    review: bool = false
+    stale: bool = false
+    expected: Option<LocationExpectation> = .None
+    hint: str = ""
+}
+
+priv fn busy_location(l: Location) -> bool { l.status == "moving" || l.status == "relinking" }
+
+priv fn locked_location(t: Transfer) -> bool {
+    t.location is .Set(l) && (busy_location(l) || l.status == "held")
+}
+
+priv fn selected_locked(s: State) -> bool {
+    if !s.data.locations.is_set() { return false }
+    for t in s.data.transfers { if t.id == s.selected { return locked_location(t) } }
+    false
+}
+
+priv fn valid_location(t: Transfer, enabled: bool) -> bool {
+    let .Set(l) = t.location else { return t.location.is_unchanged() }
+    if !enabled || t.selection.is_some() || t.can_select_files || (l.kind == "file" && t.file_count != 1) ||
+        l.checked_bytes > t.size || (l.kind != "file" && l.kind != "folder") ||
+        (t.state != "paused" && !(t.state == "error" && l.kind == "file" &&
+            (l.status == "held" || l.status == "moved" || l.status == "cancelled"))) { return false }
+    match l.status {
+        "moving" | "moved" | "held" => l.kind == "file"
+        "ready" => l.checked_bytes == 0
+        "relinking" | "relinked" | "failed" | "cancelled" => true
+        _ => false
+    }
+}
+
+priv fn location_root(path: str) -> bool {
+    if path.len() < 2 || path.len() > 4095 || !path.starts_with("/") || path.ends_with("/") ||
+        std.path.normalize(path) != path { return false }
+    for ch in path.chars() { if unsafe_character(ch) { return false } }
+    true
+}
+
+priv fn location_get(req: Request) -> bool { req.body.is_empty() && req.path.ends_with("/location") }
+
+priv fn location_reply(status: str, body: str, req: Request) -> Reply {
+    if status == "401" || status == "403" { return .CredentialChanged }
+    if status == "409" {
+        if (try std.json.decode<LocationProblem>(body)) is .Ok(problem) && !problem.ok && problem.code == "location_busy" {
+            return .LocationError("Another location change is pending on this daemon. Finish it before starting a new one.")
+        }
+        return .LocationError("Location conflict. Check the transfer and destination, then reload.")
+    }
+    if status == "400" { return .LocationError("Choose an existing folder under the allowed data root.") }
+    if status == "200" {
+        if location_get(req) {
+            if (try std.json.decode<LocationPage>(body)) is .Ok(page) { return .Location(move page) }
+        } else if (try std.json.decode<LocationAck>(body)) is .Ok(ack) && ack.ok && valid_cursor(ack.ticket) {
+            return .LocationAccepted(ack.ticket.clone())
+        }
+    }
+    .LocationError("Location unconfirmed. Refresh before retrying.")
+}
+
+priv fn open_location(mut s: State) {
+    if !writable(s) || s.viewer || !s.data.locations.is_set() || s.pending_versions.contains(s.selected) ||
+        s.reading_location { return }
+    for t in s.data.transfers {
+        if t.id != s.selected || !t.location.is_set() { continue }
+        let .Some(version) = t.action_version else { return }
+        s.panel = .Location
+        s.location = LocationDraft { load: true, version: version.clone() }
+        s.activity = Activity {}
+        s.notice = ""
+        return
+    }
+}
+
+priv fn close_location(mut s: State) {
+    if !(s.panel is .Location) { return }
+    s.location = LocationDraft {}
+    s.queued = .None
+    s.panel = .Activity
+    reconcile(mut s)
+}
+
+// Keep a same-transfer draft for comparison, never for a second submission.
+// Reads following an accepted request track the ticket across revisions.
+priv fn refresh_location(mut s: State) {
+    if !(s.panel is .Location) { return }
+    if !s.viewer && !s.data.read_only && s.data.locations.is_set() {
+        for t in s.data.transfers {
+            if t.id != s.selected { continue }
+            let .Some(version) = t.action_version else { break }
+            let changed = !s.location.version.is_empty() && s.location.version != version
+            if s.location.page is .Some(p) {
+                if p.id != t.id || p.name != t.name { break }
+                if t.location is .Set(current) && current.kind != p.location.kind { break }
+                if s.location.stale { return }
+                if changed && (!s.location.root.is_empty() || s.location.physical || s.location.review) {
+                    s.location.stale = true
+                    s.location.hint = "Transfer changed. This draft cannot be submitted."
+                    return
+                }
+                if t.location is .Set(current) && !changed && current.status != p.location.status { break }
+            }
+            if !t.location.is_set() { break }
+            if changed {
+                s.location = LocationDraft { load: true, expected: s.location.expected.take() }
+            }
+            s.location.version = version.clone()
+            return
+        }
+    }
+    close_location(mut s)
+    s.notice = "Location no longer available."
+}
+
+priv fn receive_location(mut s: State, move p: LocationPage) {
+    if !(s.panel is .Location) || s.viewer || s.data.read_only || s.location.stale { return }
+    s.location.load = false
+    for t in s.data.transfers {
+        if t.id != s.selected || t.id != p.id || t.name != p.name || t.action_version != .Some(p.version.clone()) { continue }
+        let .Set(l) = t.location else { break }
+        if l.kind != p.location.kind || l.status != p.location.status || p.location.checked_bytes > t.size ||
+            (l.status == "ready" && p.location.checked_bytes != 0) ||
+            !location_root(std.path.join(p.root, p.name)) || !location_root(p.root) ||
+            p.name.is_empty() || p.name.contains("/") || p.name == "." || p.name == ".." ||
+            (if l.status == "ready" { !p.ticket.is_empty() } else { !valid_cursor(p.ticket) }) ||
+            (if locked_location(t) {
+                !location_root(p.target) || p.target == p.root || !location_root(std.path.join(p.target, p.name))
+            } else { !p.target.is_empty() }) { break }
+        if s.location.expected is .Some(e) {
+            if p.ticket != e.ticket {
+                s.location.hint = "A different request is now visible. Your result is unconfirmed."
+                s.location.expected = .None
+            } else if !expected_location(e, p) {
+                s.location.hint = "Unexpected result for this request. Reload to check the latest location."
+                s.location.page = .None
+                return
+            } else if !busy_location(l) {
+                s.location.expected = .None
+            }
+        }
+        s.location.page = .Some(move p)
+        return
+    }
+    s.location.page = .None
+    s.location.hint = "Location changed. Refresh to review it."
+    s.next = 0
+}
+
+priv fn valid_destination(d: LocationDraft, p: LocationPage) -> bool {
+    location_root(d.root) && d.root != p.root && d.root.len() + 1 + p.name.len() <= 4095 &&
+        (!d.physical || p.location.kind == "file")
+}
+
+priv fn location_change(s: State) -> Option<LocationChange> {
+    if !(s.panel is .Location) || s.viewer || s.data.read_only || s.location.stale || !s.data.locations.is_set() ||
+        s.pending_versions.contains(s.selected) { return .None }
+    let .Some(p) = s.location.page else { return .None }
+    for t in s.data.transfers {
+        if t.id != s.selected || t.id != p.id || t.name != p.name || t.action_version != .Some(p.version.clone()) { continue }
+        let .Set(l) = t.location else { return .None }
+        if l.kind != p.location.kind || l.status != p.location.status { return .None }
+        let op = if busy_location(l) { "cancel" } else if l.status == "held" { "recover" }
+            else if t.state != "paused" || !s.location.review || !valid_destination(s.location, p) { return .None }
+            else if s.location.physical { "move" } else { "relink" }
+        return .Some(LocationChange { operation: move op, version: p.version.clone(),
+            root: if locked_location(t) { "" } else { s.location.root.clone() } })
+    }
+    .None
+}
+
+priv fn edit_location(mut s: State, move msg: LocationEdit) {
+    if !(s.panel is .Location) || !writable(s) || s.viewer || s.location.stale { return }
+    let .Some(p) = s.location.page else { return }
+    if msg is .Send(op, version) {
+        let .Some(change) = location_change(s) else { return }
+        if op != change.operation || version != change.version { return }
+        s.queued = .Some(Request { path: "transfers/${p.id}/location", revision: .Some(s.revision), body: std.json.encode(change) })
+        return
+    }
+    if busy_location(p.location) || p.location.status == "held" { return }
+    for t in s.data.transfers { if t.id == p.id && t.state != "paused" { return } }
+    match move msg {
+        .Parent(root) => if !s.location.review { s.location.root = move root }
+        .Physical(value) => if !s.location.review && p.location.kind == "file" { s.location.physical = value }
+        .Review(value) => s.location.review = value && valid_destination(s.location, p)
+        .Send => ()
+    }
+    s.location.hint = ""
+}
+
+priv enum LocationEdit { Parent(str), Physical(bool), Review(bool), Send(str, str) }

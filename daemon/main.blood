@@ -107,6 +107,7 @@ priv fn run_control(state: str, mut lib: Library, mut engine: session.Engine,
         lib.manifest.interface = "lo"
         save(mut lib)?
     }
+    recover_locations(mut lib, mut engine)?
     std.sys.Stdio.write_out("control http://${server.authority}\nlistening ${engine.bind.text()}\n")?
     engine.record_activity(std.sys.Clock.now())
     while std.sys.Signals.try_recv(signals)?.is_none() {

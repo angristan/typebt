@@ -126,6 +126,36 @@ build/typebt labels "$id" --state "$state" --clear
 The first change [upgrades the session manifest](docs/control.md#required-interface).
 Clearing all labels keeps that version. See [limits and concurrent edits](docs/control.md#transfer-labels).
 
+### Change a seed's location
+
+Pause a full seed and open **Location…** as an operator. Enter the
+**parent directory on the daemon host**. Check the full path before
+confirming. TypeBT keeps the torrent's original name.
+
+- **Relink** verifies a file or folder already in the new location.
+  TypeBT updates its reference and leaves both locations untouched.
+- **Move file** verifies the original, then renames it on the same
+  filesystem. The old path disappears. The destination must be free.
+  This operation [upgrades the session](docs/control.md#required-interface).
+
+Try relinking the generated folder from the example above:
+
+```sh
+state="$PWD/lab/state"
+id=1389a6d2d963c274884afe7a0544f71a68da8ed9
+build/typebt pause "$id" --state "$state"
+mkdir lab/data/archive
+cp -R lab/data/typebt-v1-boundary lab/data/archive/
+build/typebt location "$id" --state "$state"
+build/typebt relink "$id" "$PWD/lab/data/archive" --state "$state"
+build/typebt resume "$id" --state "$state"
+```
+
+The CLI waits for the result. Both operations leave the seed paused.
+Resume verifies it again before sharing. If a move is on hold, the file
+may already be at the destination. Check both paths and follow the
+[recovery instructions](docs/control.md#recover-an-interrupted-move).
+
 ### Inspect recent activity
 
 Select a transfer and open **Activity** to see the last minute of connections, interest, upload requests and throughput. Drag across the chart or use the arrow keys to inspect an interval. A peer can request data and disconnect between observations. Its requests and bytes still count, even if the chart shows zero connected peers.

@@ -5,6 +5,7 @@ function renderInspector(){
   else resetActivity();
   if(!open||view!==3||filePage?.id!==t.id)resetFiles();
   $('#inspector').hidden=!open;
+  $('#location-editor')?.refresh?.();
   document.body.classList.toggle('detail',open);
   if(!open){
     if(observed===null){
@@ -152,7 +153,7 @@ function showDialog(title,content){
 }
 const stamp=()=>observed===null?'No observations':new Date(observed).toLocaleTimeString();
 function canLabel(t){
-  return transferLabels&&online&&!pending&&readOnly===false&&t&&!staleTransfer(t.id);
+  return transferLabels&&online&&!pending&&readOnly===false&&t&&!lockedLocation(t)&&!staleTransfer(t.id);
 }
 function editLabels(){
   const t=selectedItem();
@@ -596,6 +597,7 @@ $('#panel').onchange=e=>{
   mutate('priority',t,{index,priority,version:t.priority_version});
 };
 $('#panel').onclick=e=>{
+  if(e.target.closest('#location'))return openLocation();
   if(e.target.closest('#edit-labels'))return editLabels();
   const page=e.target.closest('[data-offset]');
   if(page)return loadFiles(Number(page.dataset.offset));
