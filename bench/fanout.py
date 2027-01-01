@@ -51,7 +51,7 @@ class Peer:
         self.first = None
         self.finished = None
 
-    def request(self, depth):
+    def request(self, depth, *, until=None):
         count = depth - len(self.pending)
         batch = self.blocks[self.sent:self.sent + count]
         frames = bytearray()
@@ -59,11 +59,13 @@ class Peer:
             piece, begin = divmod(block * BLOCK, self.image.size)
             frames.extend(struct.pack("!IBIII", 13, 6, piece, begin, self.length))
         stamp = now()
+        if until is not None and stamp >= until:
+            return
         self.wire.send(frames)
         self.pending.update(dict.fromkeys(batch, stamp))
         self.sent += len(batch)
 
-    def receive(self, depth):
+    def receive(self, depth, *, until=None):
         # At most one frame per readiness event. A fragmented TCP frame
         # must not stall receivers on other sockets.
         size = 13 + self.length
@@ -92,7 +94,7 @@ class Peer:
             self.first = arrival
         self.latencies.append(arrival - sent)
         if self.sent < len(self.blocks) and len(self.pending) <= depth // 2:
-            self.request(depth)
+            self.request(depth, until=until)
         elif not self.pending:
             self.finished = now()
         return arrival
