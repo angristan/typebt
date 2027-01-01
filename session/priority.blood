@@ -1,0 +1,172 @@
+namespace session
+
+// Priority only changes admission order. All payload, including shared
+// boundary pieces, still passes the same verification and publication.
+@derive(Copy, Eq)
+pub enum Priority { Low, Normal, High }
+
+pub fn Priority.parse(value: str) -> Option<Priority> {
+    match value {
+        "low" => .Some(.Low)
+        "normal" => .Some(.Normal)
+        "high" => .Some(.High)
+        _ => .None
+    }
+}
+
+pub fn Priority.label(p: Priority) -> str {
+    match p {
+        .Low => "low"
+        .Normal => "normal"
+        .High => "high"
+    }
+}
+
+// Manifest values are stable across enum reordering. Zero is invalid:
+// several clients use that value to exclude a file.
+priv fn code(p: Priority) -> u8 {
+    match p {
+        .Low => 1
+        .Normal => 2
+        .High => 3
+    }
+}
+
+priv fn adjustable(f: torrent.File) -> bool { f.length > 0 && !f.padding }
+
+pub fn has_file_choices(m: torrent.Meta) -> bool {
+    let first = false
+    for f in m.files {
+        if !adjustable(f) { continue }
+        if first { return true }
+        first = true
+    }
+    false
+}
+
+// No masks or file array for uniform normal priority. With a custom
+// order, search the high mask, the normal mask, then all remaining work.
+// The last pass also admits padding-only pieces in v1 metadata.
+pub struct Priorities {
+    priv identity: [u8; 32]
+    priv values: Vec<u8> = []
+    priv high: Vec<u8> = []
+    priv normal: Vec<u8> = []
+}
+
+pub fn Priorities.saved(p: Priorities) -> Vec<u8> { p.values.clone() }
+
+// Charge both the manifest and live file values. Default downloads retain
+// their old footprint, including libraries admitted before priority support.
+priv fn order_cost(p: Priorities) -> u64 {
+    if p.values.is_empty() { return 0 }
+    256 + 2 * p.values.len() + p.high.len() + p.normal.len()
+}
+
+priv fn current_cost(j: Job) -> u64 {
+    if j.order is .Some(plan) { return order_cost(plan.view()) }
+    0
+}
+
+// OR an inclusive piece interval into an MSB-first bitmap. A file can
+// cover more than a million pieces, but only two bytes need partial masks.
+priv fn mark_pieces(mut bits: Vec<u8>, first: u64, last: u64) {
+    let start = first / 8
+    let end = last / 8
+    let left = (255 >> (first % 8)).to_u8()
+    let right = (256 - (128 >> (last % 8))).to_u8()
+    if start == end {
+        bits[start] = bits[start] | (left & right)
+        return
+    }
+    bits[start] = bits[start] | left
+    for i in start + 1..end { bits[i] = 255 }
+    bits[end] = bits[end] | right
+}
+
+pub fn Priorities.build(m: torrent.Meta, move values: Vec<u8>) -> Priorities fails { std.sys.IoError } {
+    let p = Priorities { identity: m.layout_hash }
+    if values.is_empty() { return p }
+    if values.len() != m.files.len() || !has_file_choices(m) { fail std.sys.io(.Invalid, "priority file count") }
+    let custom = false
+    for i in 0..values.len() {
+        if values[i] == code(.Normal) { continue }
+        if !adjustable(m.files[i]) || (values[i] != code(.Low) && values[i] != code(.High)) {
+            fail std.sys.io(.Invalid, "invalid file priority")
+        }
+        custom = true
+    }
+    if !custom { return p }
+    let size = (m.piece_count() + 7) / 8
+    p.high = Vec.filled(size, 0)
+    p.normal = Vec.filled(size, 0)
+    for i in 0..values.len() {
+        let f = m.files[i]
+        if !adjustable(f) || values[i] == code(.Low) { continue }
+        let first = f.offset / m.piece_length
+        let last = (f.offset + f.length - 1) / m.piece_length
+        if values[i] == code(.High) { mark_pieces(mut p.high, first, last) }
+        else { mark_pieces(mut p.normal, first, last) }
+    }
+    // A v1 piece spanning files inherits their highest priority. V2 file
+    // offsets already include the alignment gaps; padding has no vote.
+    for i in 0..size { p.normal[i] = p.normal[i] & (255 ^ p.high[i]) }
+    p.values = move values
+    p
+}
+
+pub fn Job.file_priority(j: Job, file: u64) -> Option<Priority> {
+    if file >= j.meta.files.len() || !adjustable(j.meta.files[file]) { return .None }
+    let .Some(plan) = j.order else { return .Some(.Normal) }
+    let value = plan.view().values[file]
+    if value == code(.High) { return .Some(.High) }
+    if value == code(.Low) { return .Some(.Low) }
+    .Some(.Normal)
+}
+
+/// Prepare the replacement without touching reservations or live search
+/// state. The daemon persists its file values before installing the plan.
+pub fn Job.with_priority(j: Job, file: u64, priority: Priority) -> Priorities fails { std.sys.IoError } {
+    if j.mode != .Download || j.file_priority(file).is_none() {
+        fail std.sys.io(.Invalid, "file has no download priority")
+    }
+    let values = if j.order is .Some(old) { old.view().saved() } else { Vec.filled(j.meta.files.len(), code(.Normal)) }
+    values[file] = code(priority)
+    Priorities.build(j.meta, move values)?
+}
+
+priv fn install_order(mut j: Job, move plan: Priorities) {
+    j.cost = j.cost - current_cost(j) + order_cost(plan)
+    j.order = if plan.values.is_empty() { .None } else { .Some(Box.new(move plan)) }
+    j.pick_epoch += 1
+    j.web.search = Search {}
+}
+
+pub fn Engine.accepts_priorities(e: Engine, index: u64, plan: Priorities) -> bool {
+    index < e.jobs.len() && e.jobs[index].mode == .Download && e.jobs[index].meta.layout_hash == plan.identity &&
+        order_cost(plan) <= METADATA_LIMIT - e.metadata_bytes + current_cost(e.jobs[index])
+}
+
+pub fn Engine.set_priorities(mut e: Engine, index: u64, move plan: Priorities) fails { std.sys.IoError } {
+    if !e.accepts_priorities(index, plan) {
+        fail std.sys.io(.Invalid, "priority layout mismatch or metadata limit")
+    }
+    e.metadata_bytes -= e.jobs[index].cost
+    install_order(mut e.jobs[index], move plan)
+    e.metadata_bytes += e.jobs[index].cost
+    // Keep active pieces, endgame races, HTTP batches and detached writes.
+    // Only failed admissions have to choose again.
+    for p in e.peers {
+        if p.job == .Some(index) { withdraw_waiter(mut e.pool, p.token) }
+    }
+    if e.web.blocked == .Some(index) { e.web.blocked = .None }
+    if e.web.waiting.get(index) { e.web.due = 0 }
+    e.pool.repick = true
+}
+
+priv fn piece_priority(order: Option<Box<Priorities>>, piece: u64) -> Priority {
+    let .Some(plan) = order else { return .Normal }
+    if bit(plan.view().high, piece) { return .High }
+    if bit(plan.view().normal, piece) { return .Normal }
+    .Low
+}

@@ -114,19 +114,19 @@ priv fn permitted(f: Fetch, index: u64) -> bool {
 }
 
 priv fn hinted(f: Fetch, j: Job) -> Option<u64> {
-    for index in f.suggested {
-        let i = index.to_u64()
-        if permitted(f, i) && bit(f.available, i) && !bit(j.bitfield, i) && !bit(j.reserved, i) {
-            return .Some(i)
-        }
+    // Suggestions break ties within the operator's priority. During a
+    // choke compare only the grants this peer can actually serve.
+    let best: Option<u64> = .None
+    let rank: u8 = 0
+    let suggestions = f.suggested.len()
+    let count = suggestions + if f.choked { f.allowed.len() } else { 0 }
+    for k in 0..count {
+        let i = if k < suggestions { f.suggested[k].to_u64() } else { f.allowed[k - suggestions].to_u64() }
+        if (k < suggestions && !permitted(f, i)) || !bit(f.available, i) ||
+            bit(j.bitfield, i) || bit(j.reserved, i) { continue }
+        let p = piece_priority(j.order, i)
+        if j.order.is_none() || p == .High { return .Some(i) }
+        if code(p) > rank { best = .Some(i); rank = code(p) }
     }
-    if f.choked {
-        for index in f.allowed {
-            let i = index.to_u64()
-            if bit(f.available, i) && !bit(j.bitfield, i) && !bit(j.reserved, i) {
-                return .Some(i)
-            }
-        }
-    }
-    .None
+    best
 }

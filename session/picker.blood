@@ -12,17 +12,44 @@ priv struct Search {
     epoch: u64 = 0
     at: u64 = 0
     left: u64 = 0
+    priority: Priority = .Normal
 }
 
 // Empty offered denotes an HTTP mirror with the complete file set. Peer
 // assignment screens out absent availability before calling this function.
 priv fn scan(mut s: Search, offered: [u8], verified: [u8], reserved: [u8],
-    count: u64, origin: u64, epoch: u64) -> Option<u64> {
+    count: u64, origin: u64, epoch: u64, order: Option<Box<Priorities>> = .None,
+    hint: Option<u64> = .None) -> Option<u64> {
     if s.epoch != epoch {
         s.epoch = epoch
         s.at = origin
         s.left = count
+        s.priority = if order.is_some() { .High } else { .Normal }
     }
+    if hint is .Some(i) && piece_priority(order, i) == s.priority { return hint }
+    if order is .Some(plan) && s.priority != .Low {
+        let mask = if s.priority == .High { plan.view().high.view_of() } else { plan.view().normal.view_of() }
+        let found = scan_mask(mut s, offered, verified, reserved, count, mask)
+        if found.is_none() && s.left == 0 {
+            // Defer the next pass to preserve the per-turn bitmap budget.
+            s.at = origin
+            s.left = count
+            s.priority = if s.priority == .High { .Normal } else { .Low }
+        }
+        return found
+    }
+    scan_mask(mut s, offered, verified, reserved, count, [])
+}
+
+// Keep negative results for higher priorities after admission. Only a
+// newly offered or released piece, or a priority edit, can invalidate one.
+priv fn next_search(mut s: Search, start: u64, count: u64) {
+    s.at = start
+    s.left = count
+}
+
+priv fn scan_mask(mut s: Search, offered: [u8], verified: [u8], reserved: [u8],
+    count: u64, tier: [u8]) -> Option<u64> {
     let budget = std.num.min(s.left, SEARCH_BITS)
     while budget > 0 {
         let pos = s.at / 8
@@ -33,12 +60,14 @@ priv fn scan(mut s: Search, offered: [u8], verified: [u8], reserved: [u8],
             let busy = std.bytes.load_u64_be(verified, pos) | std.bytes.load_u64_be(reserved, pos)
             let offered_word = if offered.is_empty() { std.u64.MAX } else { std.bytes.load_u64_be(offered, pos) }
             let word = offered_word & (std.u64.MAX ^ busy)
+            if !tier.is_empty() { word = word & std.bytes.load_u64_be(tier, pos) }
             if word != 0 { return .Some(s.at + word.leading_zeros()) }
             step = 64
         } else {
             let mask = (255 >> skip).to_u8()
             let offered_byte = if offered.is_empty() { 255 } else { offered[pos] }
             let bits = offered_byte & mask & (255 ^ (verified[pos] | reserved[pos]))
+            if !tier.is_empty() { bits = bits & tier[pos] }
             let first = bits.leading_zeros().to_u64()
             if first < skip + step { return .Some(pos * 8 + first) }
         }
@@ -74,6 +103,7 @@ priv fn release_download(mut pool: Pool, size: u64) {
 priv struct WaitingPiece {
     token: u64
     index: u64
+    turns: u64 = 0
 }
 
 priv fn withdraw_waiter(mut pool: Pool, token: u64) {
@@ -83,10 +113,14 @@ priv fn withdraw_waiter(mut pool: Pool, token: u64) {
     }
 }
 
+priv fn still_wanted(w: WaitingPiece, c: ChannelState, j: Job) -> bool {
+    c.token == w.token && permitted(c.fetch, w.index) && bit(c.fetch.available, w.index) &&
+        !bit(j.bitfield, w.index) && !bit(j.reserved, w.index)
+}
+
 priv fn waiting_for_pool(pool: Pool, c: ChannelState, j: Job) -> bool {
     let .Some(w) = pool.waiter else { return false }
-    if c.token != w.token || !permitted(c.fetch, w.index) || !bit(c.fetch.available, w.index) ||
-        bit(j.bitfield, w.index) || bit(j.reserved, w.index) { return false }
+    if !still_wanted(w, c, j) { return false }
     pool.slots == PEER_LIMIT || j.meta.piece_size(w.index) > DOWNLOAD_LIMIT - pool.reserved
 }
 
@@ -99,10 +133,11 @@ priv fn assign(mut c: ChannelState, mut j: Job, mut pool: Pool, now: u64) -> Adm
         return .Skip
     }
     let count = j.meta.piece_count()
-    let selected = hinted(c.fetch, j)
-    if selected.is_none() {
-        if c.fetch.choked { return .Skip }
-        selected = scan(mut c.fetch.search, c.fetch.available, j.bitfield, j.reserved, count, j.next_piece, j.pick_epoch)
+    let hint = hinted(c.fetch, j)
+    if c.fetch.choked && hint.is_none() { return .Skip }
+    let selected = if c.fetch.choked { hint } else {
+        scan(mut c.fetch.search, c.fetch.available, j.bitfield, j.reserved,
+            count, j.next_piece, j.pick_epoch, j.order, hint)
     }
     let .Some(i) = selected else {
         return if c.fetch.search.left == 0 { .Skip } else { .Searching }
@@ -118,9 +153,9 @@ priv fn assign(mut c: ChannelState, mut j: Job, mut pool: Pool, now: u64) -> Adm
     c.fetch.mixed = false
     c.fetch.suggested.retain { hint => hint.to_u64() != i }
     c.fetch.progress = now
-    c.fetch.search = Search {}
     set_bit(mut j.reserved, i, true)
     j.next_piece = (i + 1) % count
+    next_search(mut c.fetch.search, j.next_piece, count)
     request_more(mut c, j, now)
     .Assigned
 }
@@ -143,7 +178,10 @@ priv fn yield_partial(e: Engine, i: u64, job: u64, now: u64) -> bool {
         if f.writing || f.index.is_some() || f.racing.is_some() || f.available.is_empty() || !e.jobs[other].active() ||
             e.jobs[other].state != .Downloading || e.jobs[other].ready_to_publish() { continue }
         if other == job && bit(f.available, index) && permitted(f, index) { return true }
-        if other != job && waiting_for_pool(e.pool, p.data, e.jobs[other]) { return true }
+        if !waiting_for_pool(e.pool, p.data, e.jobs[other]) { continue }
+        if other != job { return true }
+        if e.pool.waiter is .Some(w) && code(piece_priority(e.jobs[job].order, w.index)) >
+            code(piece_priority(e.jobs[job].order, index)) { return true }
     }
     false
 }
@@ -156,10 +194,18 @@ priv fn schedule_downloads(mut e: Engine, now: u64) needs { std.sys.Net, std.sys
     // one admission, give the blocked HTTP job its turn before refilling.
     if e.pool.waiter.is_none() && e.web.blocked is .Some(job) {
         e.web.blocked = .None
-        web_attempt(mut e, job, now)
+        web_attempt(mut e, job, now, true)
         if e.web.blocked.is_some() { return }
     }
-    e.pool.waiter = .None
+    // A disconnect can swap another peer into the saved cursor. Recover
+    // the actual waiter by token and keep its place through a bounded
+    // rescan after the release, including a change of priority tier.
+    let waiting = std.mem.replace(mut e.pool.waiter, .None)
+    if waiting is .Some(w) {
+        for i in 0..e.peers.len() {
+            if e.peers[i].token == w.token { e.pick_cursor = i; break }
+        }
+    }
     let start = e.pick_cursor
     let budget = if e.web.blocked.is_some() { 1 } else { ASSIGNMENTS }
     for offset in 0..e.peers.len() {
@@ -168,7 +214,16 @@ priv fn schedule_downloads(mut e: Engine, now: u64) needs { std.sys.Net, std.sys
         let .Some(job) = e.peers[i].job else { continue }
         match assign(mut e.peers[i].data, mut e.jobs[job], mut e.pool, now) {
             .Skip => continue
-            .Searching => e.pool.repick = true
+            .Searching => {
+                e.pool.repick = true
+                // Reserve at most a full three-tier search. Continuous
+                // HAVEs can reset it; never block unrelated jobs forever.
+                let turns = 3 * ((e.jobs[job].meta.piece_count() + SEARCH_BITS - 1) / SEARCH_BITS)
+                if waiting is .Some(w) && w.turns < turns && still_wanted(w, e.peers[i].data, e.jobs[job]) {
+                    e.pool.waiter = .Some(WaitingPiece { token: w.token, index: w.index, turns: w.turns + 1 })
+                    return
+                }
+            }
             .Full => {
                 // Keep this turn until the next release. Repeated small
                 // allocations must not forever crowd out a larger piece.

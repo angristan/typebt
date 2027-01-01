@@ -6,7 +6,7 @@ pub fn Job.saved_copy(mut j: Job, path: str, trust: storage.Trust) {
     j.trust = trust
     j.metadata_path = path.clone()
     if j.mode == .Seed { j.meta.index_hashes() }
-    j.cost = j.meta.resident_cost() + path.len()
+    j.cost = j.meta.resident_cost() + path.len() + current_cost(j)
 }
 
 pub fn Job.checkpoint_enabled(j: Job) -> bool {
@@ -49,6 +49,8 @@ pub fn Engine.compact_seed(mut e: Engine, i: u64) {
         e.jobs[i].meta.web_seeds = []
     }
     e.metadata_bytes -= e.jobs[i].cost
+    e.jobs[i].order = .None
+    e.jobs[i].priority_version = ""
     e.jobs[i].meta.index_hashes()
     e.jobs[i].cost = e.jobs[i].meta.resident_cost() + e.jobs[i].metadata_path.len()
     e.metadata_bytes += e.jobs[i].cost
@@ -58,5 +60,5 @@ pub fn Engine.compact_seed(mut e: Engine, i: u64) {
 /// path. Keep the piece hash table resident since it has no private copy.
 pub fn Job.source(mut j: Job, path: str) {
     j.metadata_path = path.clone()
-    j.cost = j.meta.resident_cost() + path.len()
+    j.cost = j.meta.resident_cost() + path.len() + current_cost(j)
 }

@@ -26,7 +26,7 @@ priv fn web_relocate(mut w: WebSchedule, from: u64, to: u64) {
 // already waiting on one) stops further admissions until that turn runs.
 // The job may have been satisfied by a peer in the meantime, so retry
 // the selection before taking ownership of any bytes.
-priv fn web_attempt(mut e: Engine, i: u64, now: u64) {
+priv fn web_attempt(mut e: Engine, i: u64, now: u64, retry: bool = false) {
     if e.jobs[i].state == .Checking { return }
     if e.jobs[i].state != .Downloading || !e.jobs[i].active() || e.jobs[i].ready_to_publish() ||
         e.jobs[i].meta.private_torrent || e.jobs[i].web.phase == .Exhausted || e.jobs[i].web.phase == .Off {
@@ -40,7 +40,15 @@ priv fn web_attempt(mut e: Engine, i: u64, now: u64) {
     let result = web_batch(mut e.jobs[i], mut e.pool)
     match move result {
         .Skip => {}
-        .Searching => e.web.due = now
+        .Searching => {
+            e.web.due = now
+            // A retry happens before ordinary mirror scheduling. Retain
+            // this turn, but never scan the same job twice in one tick.
+            if retry {
+                e.web.blocked = .Some(i)
+                e.pool.repick = true
+            }
+        }
         .Full => e.web.blocked = .Some(i)
         .Ready(batch) => {
             let _ = e.web.waiting.clear(i)

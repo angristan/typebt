@@ -41,7 +41,7 @@ test('TypeBT local lab',async t=>{
       const api={items:Array.from({length:n},(_,i)=>fixture(i)),writes:[],seq:0,time:Date.now(),step:1000};
       await page.route('**/*',async route=>{
         const req=route.request(),url=new URL(req.url());
-        if(url.origin!==origin||url.search||req.url().includes(token)||req.postData()?.includes(token)){
+        if(url.origin!==origin||(url.search&&!(api.page&&/^\?offset=\d+$/.test(url.search)&&url.pathname.endsWith('/files')))||req.url().includes(token)||req.postData()?.includes(token)){
           issues.push('unexpected destination or exposed token');return route.abort();
         }
         if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:html});
@@ -54,10 +54,13 @@ test('TypeBT local lab',async t=>{
         if(req.method()==='GET'&&url.pathname==='/v1/snapshot'){
           if(api.offline)return route.abort();
           api.time+=api.step;
-          return route.fulfill({json:{read_only:readOnly,sequence:++api.seq,observed_ms:api.time,transfers:api.items}});
+          return route.fulfill({json:{paused_import:api.paused,read_only:readOnly,sequence:++api.seq,observed_ms:api.time,transfers:api.items}});
         }
+        if(req.method()==='GET'&&api.page&&url.pathname.endsWith('/files'))
+          return api.page(route,Number(url.searchParams.get('offset')));
         if(req.method()!=='POST'){issues.push('unexpected request');return route.abort()}
         api.writes.push([url.pathname,req.postDataJSON()]);
+        if(url.pathname.endsWith('/priority')&&api.edit)return api.edit(route,req.postDataJSON());
         if(api.error)return route.fulfill({status:400,json:{ok:false,error:api.error}});
         if(url.pathname.endsWith('/pause'))api.items[0].state='paused';
         if(url.pathname.endsWith('/resume'))api.items[0].state='seeding';
@@ -84,10 +87,12 @@ test('TypeBT local lab',async t=>{
     await p.getByText('No transfers yet').waitFor();
     await $('#add').click();
     const body={metadata:'/tmp/test.torrent',root:'/tmp/data',connect:'127.0.0.1:42',mode:'download',announce:false,pex:false,web_seed:false,dht:''};
+    assert.ok(await $('#start-paused').isHidden());
     assert.equal(await $('[name=pex]').isChecked(),false);
     assert.equal(await $('[name=announce]').isChecked(),false);
     for(const field of ['metadata','root','connect'])await $(`[name=${field}]`).fill(body[field]);
     await $('select').selectOption(body.mode);
+    assert.ok(await $('#start-paused').isHidden());
     await $('[name=connect]').fill('127.0.0.1:65536');
     await $('#import .primary').click();
     assert.equal(api.writes.length,0);
@@ -102,6 +107,173 @@ test('TypeBT local lab',async t=>{
     assert.equal(await p.evaluate(()=>sessionStorage.length),0);
     assert.ok(await $('#add').isDisabled());
   },{auth:false,n:0});
+  await example('paused file and magnet imports never fall back when capability disappears',async(p,$,api)=>{
+    api.paused=true;
+    const body={metadata:'/tmp/test.torrent',root:'/tmp/data',connect:'',mode:'download',announce:false,pex:false,web_seed:false,dht:''};
+    for(const magnet of [false,true]){
+      await $('#add:enabled').click();
+      assert.ok(await $('#start-paused').isHidden());
+      await $('[name=mode]').selectOption('download');
+      await $('#start-paused').waitFor();
+      assert.ok(!await $('#start-paused').isChecked());
+      await $('#start-paused').check();
+      if(magnet){
+        body.metadata='magnet:?xt=urn:btih:'+'1b'.repeat(20);
+        body.connect='127.0.0.1:42';
+      }
+      await $('[name=metadata]').fill(body.metadata);
+      await $('[name=root]').fill(body.root);
+      await $('[name=connect]').fill(body.connect);
+      if(magnet)await $('#pause-hint').filter({hasText:'Fetch metadata'}).waitFor();
+      else{
+        api.paused=false;
+        await $('#pause-hint').filter({hasText:'unavailable'}).waitFor();
+        await $('#import .primary').click();
+        await $('#start-paused:focus').waitFor();
+        assert.equal(api.writes.length,0);
+        api.paused=true;
+        await $('#pause-hint').filter({hasText:'Resume'}).waitFor();
+      }
+      await $('#import .primary').click();
+      await $('#dialog').waitFor({state:'hidden'});
+      assert.deepEqual(api.writes.at(-1),['/v1/transfers/paused',body]);
+    }
+    assert.equal(api.writes.length,2);
+  },{width:320,height:640});
+  await example('paused file priority: keyboard, stale edits, page races and viewer access',async(p,$,api)=>{
+    const files=Array.from({length:180},(_,i)=>({path:i===3?hostile:`tile-${i}.bin`,length:i===0?0:1,
+      offset:i,padding:i===1,priority:i<2?undefined:'normal'}));
+    const row=api.items[0];
+    const v=n=>String(n).padStart(16,'a');
+    Object.assign(row,{state:'paused',file_count:files.length,files:files.slice(0,128),priority_version:v(1)});
+    let wrong=false;
+    api.page=(route,offset)=>route.fulfill({json:{offset,file_count:files.length,files:files.slice(offset,offset+128),
+      priority_version:wrong?v(9):row.priority_version}});
+    await $('.record .status.stop').first().waitFor();
+    await $('.record').first().click();
+    await $('#tab3').click();
+    assert.equal(await $('.file-rows select').count(),126);
+    assert.equal(await $('#x').count(),0);
+    assert.equal(await $('#panel').evaluate(el=>el.scrollWidth-el.clientWidth),0);
+    if(process.env.REVIEW)await $('#inspector').screenshot({path:'build/web-review/priority-320.png'});
+    const focus=async index=>{
+      const field=$(`[data-priority="${index}"]`);
+      await field.scrollIntoViewIfNeeded();
+      await field.focus();
+      return $('#panel').evaluate(el=>el.scrollTop);
+    };
+    const position=async(index,top)=>{
+      assert.equal(await p.evaluate(()=>document.activeElement.dataset.priority),String(index));
+      assert.equal(await $('#panel').evaluate(el=>el.scrollTop),top);
+    };
+    const first=await focus(83);
+    row.files_deferred=true;row.files=[];row.priority_version=v(2);
+    files[83].priority='high';
+    await $('[data-priority="83"][data-value=high][aria-disabled=false]').waitFor();
+    await position(83,first);
+    row.files_deferred=false;row.files=files.slice(0,128);row.priority_version=v(3);
+    await $(`[data-version="${v(3)}"]`).first().waitFor();
+    await position(83,first);
+    wrong=true;
+    await $('[data-offset="128"]').click();
+    await $('.files [role=alert]').waitFor();
+    assert.equal(await $('[data-priority]').count(),0);
+    wrong=false;row.priority_version=v(4);
+    await $('[data-priority="162"]').waitFor();
+    const top=await focus(162);
+    let release,started;
+    const writing=new Promise(resolve=>started=resolve);
+    api.edit=async(route,body)=>{
+      await new Promise(resolve=>{release=resolve;started()});
+      files[body.index].priority=body.priority;
+      row.priority_version=v(5);
+      await route.fulfill({json:{ok:true}});
+    };
+    await p.keyboard.press('ArrowDown');
+    await $('#act:disabled').waitFor();
+    await p.keyboard.press('ArrowUp');
+    await writing;
+    assert.equal(api.writes.length,1);
+    release();
+    await $('[data-priority="162"][data-value=high][aria-disabled=false]').waitFor();
+    await position(162,top);
+    assert.deepEqual(api.writes[0],[`/v1/transfers/${row.id}/priority`,{index:162,priority:'high',version:v(4)}]);
+    // An error and recheck between polls can restore the same editable version.
+    const servePage=api.page,sequence=api.seq;
+    const refresh=new Promise(resolve=>release=resolve);
+    let requestedAt;
+    api.page=async(route,offset)=>{
+      requestedAt=api.seq;
+      await refresh;
+      return servePage(route,offset);
+    };
+    const conflict=route=>route.fulfill({status:409,json:{ok:false,error:'Conflict'}});
+    api.edit=route=>route.fulfill({status:409,json:{ok:false,error:'Session metadata budget reached.'}});
+    await p.keyboard.press('ArrowUp');
+    await $('#notice').filter({hasText:'Priority not saved. Session metadata budget reached.'}).waitFor();
+    await $('#act:enabled').waitFor();
+    await $('[data-priority="162"][aria-disabled=true]').waitFor();
+    await p.keyboard.press('ArrowUp');
+    release();
+    await $('[data-priority="162"][aria-disabled=false]').waitFor();
+    assert.ok(requestedAt>sequence);
+    assert.equal(await $('[data-priority="162"]').inputValue(),'high');
+    await position(162,top);
+    assert.equal(api.writes.length,2);
+    api.page=servePage;
+    api.edit=route=>{
+      files[162].priority='low';row.priority_version=v(6);
+      return conflict(route);
+    };
+    await p.keyboard.press('ArrowUp');
+    await $('[data-priority="162"][data-value=low][aria-disabled=false]').waitFor();
+    assert.equal(await $('[data-priority="162"]').inputValue(),'low');
+    await position(162,top);
+    assert.equal(api.writes.length,3);
+    await p.evaluate(hash=>location.hash=hash,'token='+viewer);
+    await $('#viewer').waitFor();
+    await $('.record').first().click();
+    await $('#tab3').click();
+    assert.ok(await $('.file-rows select').first().isDisabled());
+  },{width:320,height:640,n:1});
+  await example('deferred pages cannot replace inline files or survive credential expiry',async(p,$,api)=>{
+    const row=api.items[0];
+    const files=['one','two'].map(path=>({path,length:1,offset:0,padding:false,priority:'normal'}));
+    Object.assign(row,{state:'downloading',file_count:2,files:[],files_deferred:true,priority_version:'b'.repeat(16)});
+    // Let the response reach fetch before the page is superseded. Aborting
+    // network I/O alone cannot suppress a response already in the client.
+    await p.evaluate(()=>{
+      const send=window.fetch;
+      window.fetch=async(...args)=>{
+        const response=await send(...args);
+        if(response.status===401&&response.url.includes('/files?'))
+          await new Promise(resolve=>{window.releasePage=resolve});
+        return response;
+      };
+    });
+    api.page=route=>route.fulfill({status:401,json:{ok:false,error:'Denied'}});
+    await $('#rows .status.get').waitFor();
+    await $('#tab3').click();
+    await p.waitForFunction(()=>!!window.releasePage);
+    row.files=files;row.files_deferred=false;row.priority_version='c'.repeat(16);
+    await $('[data-priority="1"]').waitFor();
+    await p.evaluate(()=>window.releasePage());
+    await p.waitForResponse(r=>r.url().endsWith('/v1/snapshot')&&r.status()===200);
+    assert.ok(await $('[data-priority="1"]').isEnabled());
+    assert.ok(await $('#dialog').isHidden());
+    if(process.env.REVIEW)await $('#inspector').screenshot({path:'build/web-review/priority-wide.png'});
+    row.priority_version='D'.repeat(16);
+    await $('#connection').filter({hasText:'Cannot read'}).waitFor();
+    assert.ok(await $('[data-priority="1"]').isDisabled());
+    row.priority_version='d'.repeat(16);
+    await $('[data-priority="1"]:enabled').waitFor();
+    api.edit=route=>route.fulfill({status:401,json:{ok:false,error:'Denied'}});
+    await $('[data-priority="1"]').selectOption('low');
+    await $('#auth [role=alert]').waitFor();
+    assert.equal(await $('[data-priority]').count(),0);
+    assert.equal(await p.evaluate(()=>sessionStorage.length),0);
+    assert.equal(api.writes.length,1);
+  },{n:1});
   await example('observations, gaps, controls, escaped daemon data and stale recovery',async(p,$,api)=>{
     const t=api.items[0];
     api.step=4000;

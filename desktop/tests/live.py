@@ -80,12 +80,14 @@ class Lab:
         info = {"name": name, "piece length": BLOCK, "pieces": hashlib.sha1(DATA).digest() * blocks}
         if many:
             folder = self.data / name
-            folder.mkdir()
+            if mode == "seed":
+                folder.mkdir()
             info["files"] = []
             for i in range(blocks):
                 filename = f"Survey sheet {i + 1:03}.bin"
                 info["files"].append({"length": BLOCK, "path": [filename]})
-                (folder / filename).write_bytes(DATA)
+                if mode == "seed":
+                    (folder / filename).write_bytes(DATA)
         else:
             info["length"] = blocks * BLOCK
             if mode == "seed":
@@ -189,14 +191,16 @@ def render(client, lab, directory, name, count=10):
     summary = f"captured transfers={count} read_only={str(viewer).lower()}"
     if name in ("peers", "compact-peers"):
         summary += " peers=2"
-    if name == "files":
+    if name in ("files", "priorities"):
         summary += " offset=0 files=128"
+    if name == "priorities":
+        summary += " priorities=high,low,normal controls=9"
     check(result.returncode == 0 and summary in result.stderr.splitlines(),
           f"{name}: native client did not confirm the requested live view (exit {result.returncode})")
     with png.open("rb") as stream:
         check(stream.read(8) == b"\x89PNG\r\n\x1a\n", "invalid PNG")
         stream.seek(16)
-        size = (1920, 1280) if name in ("compact-peers", "trackers", "add", "add-error", "magnet") else (2640, 1680)
+        size = (1920, 1280) if name in ("compact-peers", "trackers", "add", "add-error", "magnet", "priorities") else (2640, 1680)
         check(struct.unpack("!II", stream.read(8)) == size, "unexpected viewport")
     print(name + ": " + summary)
 
@@ -450,6 +454,34 @@ def peer_review(client, lab, directory, port, binary):
         render(client, lab, directory, "compact-peers")
 
 
+def priority_review(client, lab, directory):
+    name = "Coastal survey · Field notes"
+    digest = lab.add(name, 129, "download", many=True, stage_only=True)
+    lab.request("transfers/paused", post=True, body={
+        "metadata": str(lab.data / (name + ".torrent")), "root": str(lab.data), "mode": "download", "connect": "",
+    })
+    route = f"transfers/{digest}/"
+    row = lab.wait(lambda rows: rows and rows[0]["id"] == digest and rows[0]["state"] == "paused")[0]
+    check(row["files_deferred"] and not row["files"], "expected paused import with deferred files")
+    version = row["priority_version"]
+    for index, value in ((128, "high"), (1, "low"), (0, "high")):
+        offset = index // 128 * 128
+        page = lab.request(route + f"files?offset={offset}")
+        check(page["priority_version"] == version and page["files"][index - offset]["priority"] == "normal",
+              "unexpected priority before edit")
+        body = {"index": index, "version": version, "priority": value}
+        lab.request(route + "priority", post=True, body=body)
+        lab.request(route + "priority", post=True, body={**body, "priority": "normal"}, expected=409)
+        updated = lab.wait(lambda rows: rows[0]["priority_version"] != version)[0]
+        version = updated["priority_version"]
+        page = lab.request(route + f"files?offset={offset}", viewer=True)
+        check(updated["state"] == "paused" and page["priority_version"] == version
+              and page["files"][index - offset]["priority"] == value, "priority not visible to viewer")
+    render(client, lab, directory, "priorities", count=1)
+    lab.request(route + "remove", post=True)
+    lab.wait(lambda rows: not rows)
+
+
 def exercise(client, lab, port, directory, peer_binary):
     first = lab.add("Coastal survey · Atlas", 129, many=True)
     test = lab.add("Operator controls.bin", 2)
@@ -531,11 +563,13 @@ def main():
             with daemon(binary, lab):
                 discovery(binary, lab, directory, args.client.resolve())
         with daemon(binary, lab, utp=args.utp_peers) as port:
+            check(lab.request("snapshot").get("paused_import") is True, "daemon does not advertise paused imports")
+            priority_review(args.client.resolve(), lab, directory)
             exercise(args.client.resolve(), lab, port, directory, binary if args.utp_peers else None)
         if args.review:
             review = DESKTOP / ".tools/review"
             review.mkdir(exist_ok=True)
-            names = ["activity", "dark", "files", "viewer", "add", "add-error", "magnet"]
+            names = ["activity", "dark", "files", "viewer", "add", "add-error", "magnet", "priorities"]
             if args.native_actions:
                 names.extend(["trackers", "dht"])
             if args.utp_peers:

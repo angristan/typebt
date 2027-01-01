@@ -1,0 +1,317 @@
+namespace ribbon
+
+priv fn editable_snapshot() -> str {
+    let extra = r#""priority_version":"0123456789abcdef","file_count":3,"files":[{"path":"empty","length":0,"offset":0,"padding":false},{"path":"pad","length":1,"offset":0,"padding":true},{"priority":"normal","path":"sample""#
+    example().replace(r#""file_count":1,"files":[{"path":"sample""#, extra)
+        .replace(r#""sequence":7"#, r#""paused_import":true,"sequence":7"#).replace("downloading", "paused")
+}
+
+priv fn editable() -> State {
+    let assert .Some(snap) = decode(editable_snapshot())
+    let s = State {}
+    accept(mut s, move snap, 10)
+    update(mut s, .Open(.Files))
+    s
+}
+
+test "priority versions and file eligibility must agree, including deferred snapshots" {
+    let body = editable_snapshot()
+    let assert .Some(snap) = decode(body)
+    assert snap.paused_import && snap.transfers[0].files[2].priority == .Some("normal")
+    for value in ["", "0123456789abcde", "0123456789abcdeF", "0123456789abcdeg", "0123456789abcdef0"] {
+        assert decode(body.replace(r#""0123456789abcdef""#, "\"$value\"")).is_none()
+    }
+    assert decode(body.replace(r#""priority_version":"0123456789abcdef","#, "")).is_none()
+    assert decode(body.replace(r#""priority":"normal","#, "")).is_none()
+    assert decode(body.replace("normal", "first")).is_none()
+    assert decode(body.replace(r#""padding":true"#, r#""priority":"low","padding":true"#)).is_none()
+    assert decode(body.replace(r#""length":0"#, r#""length":0,"priority":"low""#)).is_none()
+    let legacy = fixture()
+    assert !legacy.data.paused_import && selected_version(legacy).is_none()
+}
+
+test "paused file and magnet imports keep the same body and never fall back to an active download" {
+    let s = editable()
+    update(mut s, .Open(.AddForm))
+    update(mut s, .StartPaused)
+    assert !s.start_paused
+    update(mut s, .Mode(false))
+    update(mut s, .StartPaused)
+    update(mut s, .Metadata("/data/first.torrent"))
+    update(mut s, .Root("/data"))
+    update(mut s, .Submit)
+    let assert .Some(req) = s.queued
+    assert req.path == "transfers/paused"
+    let assert .Ok(add) = try std.json.decode<Add>(req.body)
+    assert add.mode == "download" && add.metadata == "/data/first.torrent"
+    let snap = s.data.clone()
+    accept(mut s, snap.clone(), 11)
+    assert s.queued.is_some()
+    snap.paused_import = false
+    accept(mut s, snap.clone(), 12)
+    assert s.queued.is_none() && s.start_paused
+    update(mut s, .Submit)
+    assert s.queued.is_none() && s.notice.contains("unavailable")
+    snap.paused_import = true
+    accept(mut s, move snap, 13)
+    update(mut s, .Metadata("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"))
+    update(mut s, .Connect("127.0.0.1:42"))
+    update(mut s, .Submit)
+    let assert .Some(magnet) = std.mem.replace(mut s.queued, .None)
+    assert magnet.path == "transfers/paused"
+    let assert .Ok(body) = try std.json.decode<Add>(magnet.body)
+    assert body.metadata == s.metadata && body.connect == s.connect && body.mode == "download"
+    s.writing = true
+    receive(mut s, .Accepted, 14)
+    assert !s.start_paused && s.panel is .Activity
+}
+
+test "paused toggle fits the minimum size and resets on cancellation or seed mode" {
+    let s = editable()
+    update(mut s, .Open(.AddForm))
+    update(mut s, .Mode(false))
+    let scene = ui.Scene.open<Msg>(256, 960.0, 640.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let row = ui.key("root").child("main").child("inspector").child("submit")
+    let assert .Some(toggle) = scene.rect_of(row.child("paused"))
+    let assert .Some(submit) = scene.rect_of(row.child("submit"))
+    assert toggle.x + toggle.w <= submit.x && submit.x + submit.w <= 960.0 && submit.y + submit.h <= 640.0
+    let x = toggle.x + 5.0
+    let y = toggle.y + 5.0
+    scene.input_with(mut s, .Down { x, y }, draw, on)
+    scene.input_with(mut s, .Up { x, y }, draw, on)
+    assert s.start_paused
+    update(mut s, .Mode(true))
+    assert !s.start_paused
+    update(mut s, .Mode(false))
+    update(mut s, .StartPaused)
+    update(mut s, .Cancel)
+    assert !s.start_paused
+}
+
+test "inline priorities are explicit, scoped to a version and disabled for viewers" {
+    let s = editable()
+    let id = s.selected.clone()
+    let change = Priority { index: 2, priority: "high", version: "0123456789abcdef" }
+    for i in [0u64, 1, 3] {
+        update(mut s, .Priority(id.clone(), Priority { index: i, priority: "high", version: change.version.clone() }))
+        assert s.queued.is_none()
+    }
+    for level in ["normal", "invalid"] {
+        update(mut s, .Priority(id.clone(), Priority { index: 2, priority: level.clone(), version: change.version.clone() }))
+        assert s.queued.is_none()
+    }
+    let scene = ui.Scene.open<Msg>(256, 960.0, 640.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let details = ui.key("root").child("main").child("inspector").child("details-$id-0")
+    let options = "priority-${change.version}"
+    assert scene.rect_of(details.child("file-0").child(options)).is_none()
+    assert scene.rect_of(details.child("file-1").child(options)).is_none()
+    let high = details.child("file-2").child(options).child("high")
+    let assert .Some(box) = scene.rect_of(high)
+    let assert .Some(area) = scene.rect_of(details)
+    assert box.x + box.w <= 960.0 && box.y + box.h <= area.y + area.h
+    scene.input_with(mut s, .Down { x: box.x + 4.0, y: box.y + 4.0 }, draw, on)
+    scene.input_with(mut s, .Up { x: box.x + 4.0, y: box.y + 4.0 }, draw, on)
+    let assert .Some(req) = s.queued
+    assert req.path == "transfers/$id/priority" && req.body == std.json.encode(change)
+    let snap = s.data.clone()
+    snap.transfers[0].priority_version = .Some("0123456789abcde0")
+    accept(mut s, snap.clone(), 12)
+    assert s.queued.is_none() && s.notice.contains("cancelled")
+    update(mut s, .Priority(id.clone(), change.clone()))
+    assert s.queued.is_none()
+    s.viewer = true
+    snap.transfers[0].priority_version = .Some(change.version.clone())
+    accept(mut s, move snap, 13)
+    update(mut s, .Priority(id.clone(), move change))
+    assert s.queued.is_none()
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert scene.rect_of(high).is_none() && scene.rect_of(details.child("file-2").child("priority")).is_some()
+}
+
+test "deferred edits use global indices and reject races without losing the selected page" {
+    let s = editable()
+    let id = s.selected.clone()
+    let snap = s.data.clone()
+    let page = FilePage { offset: 128, file_count: 129, files: [snap.transfers[0].files[2].clone()],
+        priority_version: .Some("0123456789abcdef") }
+    snap.transfers[0].file_count = 129
+    snap.transfers[0].files.clear()
+    snap.transfers[0].files_deferred = true
+    accept(mut s, snap.clone(), 11)
+    update(mut s, .Page(128))
+    s.fetching = .Some(requested_page(s))
+    receive(mut s, .Files(page.clone()), 12)
+    let change = Priority { index: 128, priority: "low", version: "0123456789abcdef" }
+    update(mut s, .Priority(id.clone(), change.clone()))
+    let assert .Some(req) = std.mem.replace(mut s.queued, .None)
+    assert req.body == r#"{"index":128,"priority":"low","version":"0123456789abcdef"}"#
+    s.writing = true
+    receive(mut s, .Accepted, 13)
+    assert !writable(s) && s.next == 0
+    change.version = "1234567890abcdef"
+    snap.transfers[0].priority_version = .Some(change.version.clone())
+    accept(mut s, snap.clone(), 14)
+    assert need_page(s) && s.page.is_some() && s.offset == 128 && s.selected == id && s.panel is .Files
+    update(mut s, .Priority(id.clone(), change.clone()))
+    assert s.queued.is_none()
+    s.fetching = .Some(requested_page(s))
+    receive(mut s, .Files(page.clone()), 15)
+    assert !s.page_error.is_empty() && !need_page(s)
+    update(mut s, .Page(128))
+    assert need_page(s)
+    page.priority_version = .Some(change.version.clone())
+    page.files[0].priority = .Some("low")
+    s.fetching = .Some(requested_page(s))
+    receive(mut s, .Files(move page), 16)
+    assert !need_page(s) && s.page_error.is_empty()
+    change.priority = "high"
+    update(mut s, .Priority(id.clone(), move change))
+    assert s.queued.is_some()
+    snap.read_only = true
+    accept(mut s, move snap, 17)
+    assert s.queued.is_none() && s.offset == 128 && s.page.is_some()
+}
+
+test "deferred list keeps its scroll position during a conflicting edit and refresh" {
+    let s = editable()
+    let snap = s.data.clone()
+    let page = FilePage { offset: 0, file_count: 129, files: Vec.filled(128, snap.transfers[0].files[2].clone()),
+        priority_version: .Some("0123456789abcdef") }
+    snap.transfers[0].file_count = 129
+    snap.transfers[0].files.clear()
+    snap.transfers[0].files_deferred = true
+    accept(mut s, snap.clone(), 11)
+    s.fetching = .Some(requested_page(s))
+    receive(mut s, .Files(page.clone()), 12)
+    let scene = ui.Scene.open<Msg>(256, 960.0, 640.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let details = ui.key("root").child("main").child("inspector").child("details-${s.selected}-0")
+    let assert .Some(range) = scene.scroll_range_of(details)
+    assert range.most > 3000.0 && scene.eph.scroll_by(details, 2000.0, range.most, scene.now_ns)
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let y = scene.scroll_of(details)
+    assert y > 1900.0
+    s.writing = true
+    let edit = Request { path: "transfers/${s.selected}/priority", priority_version: page.priority_version.clone() }
+    let conflict = r#"{"ok":false,"error":"File priorities changed. Refresh the file list."}"#
+    receive(mut s, interpret("409", conflict, "token", edit), 13)
+    assert s.notice.starts_with("File priorities changed.")
+    assert s.next == 0 && !writable(s)
+    snap.transfers[0].priority_version = .Some("0123456789abcde0")
+    accept(mut s, move snap, 14)
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert scene.scroll_of(details) == y && need_page(s)
+    page.priority_version = .Some("0123456789abcde0")
+    page.files[64].priority = .Some("high")
+    s.fetching = .Some(requested_page(s))
+    receive(mut s, .Files(move page), 15)
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert scene.scroll_of(details) == y && !need_page(s)
+}
+
+test "a page requested before a version change cannot revive the superseded controls" {
+    let s = editable()
+    let snap = s.data.clone()
+    let page = FilePage { offset: 0, file_count: 3, files: snap.transfers[0].files.clone(),
+        priority_version: snap.transfers[0].priority_version.clone() }
+    snap.transfers[0].files.clear()
+    snap.transfers[0].files_deferred = true
+    accept(mut s, snap.clone(), 11)
+    s.fetching = .Some(requested_page(s))
+    snap.transfers[0].priority_version = .Some("0000000000000000")
+    accept(mut s, move snap, 12)
+    receive(mut s, .Files(page.clone()), 13)
+    assert need_page(s) && s.page.is_none() && s.page_error.is_empty()
+    page.priority_version = selected_version(s)
+    page.files[2].priority = .Some("invalid")
+    s.fetching = .Some(requested_page(s))
+    receive(mut s, .Files(move page), 14)
+    assert s.page.is_none() && !s.page_error.is_empty()
+}
+
+test "current and late file authorization failures revoke access before dispatch" {
+    let requests = std.sync.Channel.new<Request>(1)
+    defer requests.release()
+    let sink = requests.sink()
+    defer sink.release()
+    let replies = std.sync.Channel.new<Reply>(1)
+    defer replies.release()
+    for status in ["401", "403"] {
+        let s = editable()
+        s.data.transfers[0].files.clear()
+        s.data.transfers[0].files_deferred = true
+        s.next = 100
+        let _ = pump(mut s, sink, replies, 11)
+        assert requests.try_recv() is .Ok(req) && req.page
+        let late = status == "403"
+        if late { update(mut s, .Open(.Activity)) }
+        update(mut s, .Change(s.selected.clone(), "resume"))
+        assert s.queued.is_some()
+        assert replies.try_send(interpret(status, "{}", "token", Request { page: true })).is_ok()
+        let _ = pump(mut s, sink, replies, 12)
+        assert !s.online && !s.writing && s.queued.is_none() && requests.try_recv().is_err()
+        assert s.connection == "Token rejected. Check the token file."
+        assert s.page_error.is_empty() == late && s.fetching.is_none()
+        update(mut s, .Change(s.selected.clone(), "resume"))
+        assert s.queued.is_none()
+    }
+}
+
+test "a missing old page cannot revoke writes for a different selection" {
+    let s = editable()
+    let other = s.data.transfers[0].clone()
+    other.id = std.text.repeat("b", 40)
+    let id = other.id.clone()
+    s.data.transfers.push(move other)
+    s.fetching = .Some(requested_page(s))
+    s.reading = true
+    update(mut s, .Select(id.clone()))
+    update(mut s, .Change(id.clone(), "resume"))
+    assert s.queued.is_some()
+    let reply = interpret("404", "{}", "token", Request { page: true })
+    receive(mut s, move reply, 11)
+    assert !s.reading && s.online && s.selected == id && s.page_error.is_empty()
+    let assert .Some(req) = s.queued
+    assert can_dispatch(s, req) && req.path == "transfers/$id/resume"
+}
+
+test "priority failures retain the daemon's reason for rejecting a change" {
+    let edit = Request { path: "transfers/x/priority", priority_version: .Some("0000000000000000") }
+    let error = r#"{"ok":false,"error":"Session metadata budget reached."}"#
+    let assert .Failed(reason) = interpret("409", error, "token", edit)
+    assert reason == "Session metadata budget reached."
+}
+
+test "inline files take ownership from retained and outstanding pages across the session threshold" {
+    let s = editable()
+    let inline = s.data.clone()
+    let page = FilePage { offset: 0, file_count: 3, files: inline.transfers[0].files.clone(),
+        priority_version: inline.transfers[0].priority_version.clone() }
+    s.data.transfers[0].files.clear()
+    s.data.transfers[0].files_deferred = true
+    s.fetching = .Some(requested_page(s))
+    receive(mut s, .Files(page.clone()), 11)
+    assert s.page.is_some()
+    s.page_error = "Previous refresh failed."
+    s.fetching = .Some(requested_page(s))
+    s.reading = true
+    inline.transfers[0].priority_version = .Some("0000000000000001")
+    inline.transfers[0].files[2].priority = .Some("high")
+    accept(mut s, move inline, 12)
+    assert s.panel is .Files && s.offset == 0 && !need_page(s)
+    assert s.page.is_none() && s.page_error.is_empty() && s.fetching.is_none() && s.reading
+    receive(mut s, .Files(move page), 13)
+    assert !s.reading && s.page.is_none() && s.page_error.is_empty()
+    let change = Priority { index: 2, priority: "low", version: "0000000000000001" }
+    update(mut s, .Priority(s.selected.clone(), move change))
+    assert s.queued.is_some()
+}

@@ -84,6 +84,25 @@ build/typebt status --state "$PWD/lab/state" --viewer
 
 In the web or desktop app, paste the link in the metadata field and enter the peer address. TypeBT fetches metadata over TCP, verifies every supplied identity and saves a public torrent before starting the transfer. Choose an explicit peer you trust to see the swarm identifier. [Import options and cancellation](docs/control.md#import-a-magnet).
 
+### Choose the download order
+
+Select **Start paused** when adding a download, then open **Files**. Give the files you want first **High** priority and select **Resume**. Every file still downloads. A shared piece takes the highest priority of the files it touches. Already verified pieces and work in flight are kept.
+
+For the [sample](#try-a-transfer), use this instead of the magnet import above, with the same standalone seed and a fresh destination:
+
+```sh
+state="$PWD/lab/state"
+id=1389a6d2d963c274884afe7a0544f71a68da8ed9
+mkdir "$PWD/lab/data/downloads"
+build/typebt add "$PWD/lab/data/sample.torrent" "$PWD/lab/data/downloads" \
+  --state "$state" --download --paused --connect 127.0.0.1:49160
+build/typebt files "$id" --state "$state"
+build/typebt priority "$id" 2 high --state "$state"
+build/typebt resume "$id" --state "$state"
+```
+
+Index `2` is file C. The CLI shows up to 128 files at a time; use `--offset 128` for the next page. [Ordering, pause and version rules](docs/control.md#file-priorities).
+
 ### Interrupted seed checks
 
 The safe default is a full check. Start `typebtd` with `--trust-stat` only if you control the writers and the filesystem reliably changes the file generation on every edit. Keep the state directory private. The daemon then saves verified seed progress under `STATE` and reuses pieces after a restart or pause. Replacing a file invalidates every piece that touches it. Open **Files** in either graphical client to see how much of the current check came from a checkpoint.

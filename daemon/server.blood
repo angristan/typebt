@@ -120,6 +120,12 @@ priv fn route(mut s: Server, mut lib: Library, mut e: session.Engine,
     let parts = path.split("/")
     if parts.len() == 5 && parts[1] == "v1" && parts[2] == "transfers" && control.transfer_id(parts[3]) {
         if request.post {
+            if parts[4] == "priority" {
+                let change = std.json.decode_bytes<control.PriorityChange>(body) catch {
+                    std.json.Bad {} => return problem(400, "Invalid priority fields.")
+                }
+                return change_priority(mut lib, mut e, parts[3], change)
+            }
             if !body.is_empty() { return problem(400, "Unexpected action body.") }
             return change(mut lib, mut e, parts[3], parts[4])
         }
@@ -131,7 +137,7 @@ priv fn route(mut s: Server, mut lib: Library, mut e: session.Engine,
             if at >= e.jobs[index].meta.files.len() { return problem(400, "Offset outside file list.") }
             let out = std.bytes.Bytes.new()
             out.push_str("{\"offset\":$at,")
-            files(mut out, e.jobs[index].meta, at)
+            files(mut out, e.jobs[index], at)
             out.push_byte('}')
             return Reply { body: move out }
         }
@@ -170,12 +176,16 @@ priv fn handle_request(c: Client, mut s: Server, mut lib: Library, mut e: sessio
     request: Request) -> Option<Reply>
     needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let body = c.rx.view_range(c.offset, c.rx.len())
-    if request.route == "/v1/transfers" && request.post && request.json {
+    if control.import_route(request.route) && request.post && request.json {
+        // A separate route lets clients fail closed against old daemons
+        // that would ignore an unknown field on a normal import.
+        let paused = request.route == "/v1/transfers/paused"
         let args = std.json.decode_bytes<control.Import>(body) catch {
             std.json.Bad {} => return .Some(problem(400, "Invalid import fields."))
         }
-        if args.metadata.starts_with("magnet:") { return start_magnet(mut s, lib, mut e, c.key, move args) }
-        return .Some(import_transfer(mut lib, mut e, move args))
+        if paused && args.mode != "download" { return .Some(problem(400, "Only downloads can start paused.")) }
+        if args.metadata.starts_with("magnet:") { return start_magnet(mut s, lib, mut e, c.key, move args, paused) }
+        return .Some(import_transfer(mut lib, mut e, move args, paused))
     }
     .Some(route(mut s, mut lib, mut e, request, body))
 }

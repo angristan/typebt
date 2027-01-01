@@ -130,7 +130,7 @@ priv enum WebAdmission { Skip, Searching, Full, Ready(WebBatch) }
 
 priv fn web_batch(mut j: Job, mut pool: Pool) -> WebAdmission {
     let count = j.meta.piece_count()
-    let selected = scan(mut j.web.search, [], j.bitfield, j.reserved, count, j.next_piece, j.pick_epoch)
+    let selected = scan(mut j.web.search, [], j.bitfield, j.reserved, count, j.next_piece, j.pick_epoch, j.order)
     let .Some(first) = selected else { return if j.web.search.left > 0 { .Searching } else { .Skip } }
     if pool.waiter.is_some() { return .Full }
     let b = WebBatch { first, width: j.meta.piece_length }
@@ -141,9 +141,11 @@ priv fn web_batch(mut j: Job, mut pool: Pool) -> WebAdmission {
     let .Some(span) = j.meta.span(start, 1) else { return .Skip }
     let ceiling = std.num.min(WEB_BATCH_BYTES, j.meta.files[span.file].length - span.offset)
     let limit = if first < j.web.single_until { 1 } else { WEB_BATCH_PIECES }
+    let priority = piece_priority(j.order, first)
     for i in first..std.num.min(count, first + limit) {
         let size = j.meta.piece_size(i)
-        if bit(j.bitfield, i) || bit(j.reserved, i) || (i != first && b.total + size > ceiling) { break }
+        if bit(j.bitfield, i) || bit(j.reserved, i) ||
+            (i != first && (b.total + size > ceiling || piece_priority(j.order, i) != priority)) { break }
         if !reserve_download(mut pool, size) { break }
         set_bit(mut j.reserved, i, true)
         b.pieces.push(std.bytes.Bytes.zeroed(size))
@@ -158,8 +160,8 @@ priv fn web_batch(mut j: Job, mut pool: Pool) -> WebAdmission {
         j.web.extent_first = first
         j.web.extent_pieces = b.pieces.len()
     }
-    j.web.search = Search {}
     j.next_piece = (first + b.pieces.len()) % count
+    next_search(mut j.web.search, j.next_piece, count)
     j.web.phase = .Fetching
     .Ready(move b)
 }

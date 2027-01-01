@@ -2,12 +2,25 @@ namespace typebtd
 
 priv const FILE_PREVIEW: u64 = 128
 
-priv fn files(mut out: std.bytes.Bytes, meta: torrent.Meta, offset: u64) {
+priv fn file_version(mut out: std.bytes.Bytes, j: session.Job) {
+    if editable(j) { out.push_str("\"priority_version\":\"${j.priority_version}\",") }
+}
+
+priv fn files(mut out: std.bytes.Bytes, j: session.Job, offset: u64) {
+    let meta = j.meta
+    file_version(mut out, j)
     out.push_str("\"file_count\":${meta.files.len()},\"files\":[")
     let end = std.num.min(offset + FILE_PREVIEW, meta.files.len())
     for i in offset..end {
         if i != offset { out.push_byte(',') }
-        out.push_str(std.json.encode(meta.files[i]))
+        let f = meta.files[i]
+        out.push_str("{\"path\":")
+        std.json.push_str(mut out, f.path)
+        out.push_str(",\"offset\":${f.offset},\"length\":${f.length},\"padding\":${f.padding}")
+        if editable(j) && j.file_priority(i) is .Some(priority) {
+            out.push_str(",\"priority\":\"${priority.label()}\"")
+        }
+        out.push_byte('}')
     }
     out.push_byte(']')
 }
@@ -65,8 +78,9 @@ priv fn row(mut out: std.bytes.Bytes, j: session.Job, a: session.Activity, port:
     // Keep file lists out of the one-second observation stream for larger
     // sessions. All files remain available from the paged detail endpoint.
     if preview && j.meta.files.len() <= 8 {
-        files(mut out, j.meta, 0)
+        files(mut out, j, 0)
     } else {
+        file_version(mut out, j)
         out.push_str("\"file_count\":${j.meta.files.len()},\"files\":[],\"files_deferred\":true")
     }
     out.push_byte('}')
@@ -75,7 +89,7 @@ priv fn row(mut out: std.bytes.Bytes, j: session.Job, a: session.Activity, port:
 priv fn snapshot(e: session.Engine, access: Access, sequence: u64, observed_ms: u64, now: u64) -> Reply {
     let body = std.bytes.Bytes.with_capacity(128 + 768 * e.jobs.len())
     let batch = e.observations(now, true)
-    body.push_str("{\"sequence\":$sequence,\"observed_ms\":$observed_ms,\"read_only\":${access == .Viewer},\"transfers\":[")
+    body.push_str("{\"sequence\":$sequence,\"observed_ms\":$observed_ms,\"read_only\":${access == .Viewer},\"paused_import\":true,\"transfers\":[")
     for i in 0..e.jobs.len() {
         if i != 0 { body.push_byte(',') }
         row(mut body, e.jobs[i], batch.take(e.jobs[i]), e.bind.port(), e.jobs.len() <= 64)

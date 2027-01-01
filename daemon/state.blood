@@ -14,6 +14,8 @@ priv struct Entry {
     pex: bool = false
     web_seed: bool = false
     dht: str = ""
+    @std.Json(omit_empty)
+    priorities: Vec<u8> = []
     paused: bool
     publishing: bool
 }
@@ -181,6 +183,7 @@ priv fn restore(mut lib: Library, mut e: session.Engine)
         if !source_ok(lib, entry.root, meta) || meta.id() != entry.id ||
             (meta.private_torrent && (!entry.announce || entry.pex || entry.web_seed || !entry.dht.is_empty())) { fail std.sys.io(.Invalid, invalid) }
         let kind = mode(entry.mode)?
+        if kind != .Download && !entry.priorities.is_empty() { fail std.sys.io(.Invalid, invalid) }
         // A crash between exclusive rename and the second manifest commit
         // leaves 'publishing' set. A visible result must pass a full seed check.
         if entry.publishing && std.sys.Fs.exists(std.path.join(entry.root, meta.name))? {
@@ -224,6 +227,15 @@ priv fn restore(mut lib: Library, mut e: session.Engine)
             job.tracking = false
             if entry.announce { job.tracker_status = "Discovery paused" }
         }
+        if kind == .Download && session.has_file_choices(job.meta) && !lib.held.get(i) {
+            job.priority_version = new_version()?
+        }
         e.add(move job)?
+        if !entry.priorities.is_empty() {
+            let plan = session.Priorities.build(e.jobs[i].meta, entry.priorities.clone())?
+            // A crash after publication may restore a download as a seed.
+            // Validate the old policy but never apply it to a published tree.
+            if kind == .Download { e.set_priorities(i, move plan)? }
+        }
     }
 }

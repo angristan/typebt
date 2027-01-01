@@ -66,6 +66,8 @@ pub struct Job {
     priv reserved: Vec<u8> = []
     priv next_piece: u64 = 0
     priv pick_epoch: u64 = 1
+    priv order: Option<Box<Priorities>> = .None
+    pub priority_version: str = ""
     pub cache_hits: u64 = 0
     pub cache_misses: u64 = 0
     pub canceled: u64 = 0

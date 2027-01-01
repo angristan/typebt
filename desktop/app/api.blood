@@ -12,7 +12,15 @@ priv struct Add {
     dht: str = ""
 }
 
+@derive(std.Json)
+priv struct Priority {
+    index: u64
+    priority: str
+    version: str
+}
+
 priv struct Request {
+    priority_version: Option<str> = .None
     page: bool = false
     path: str = "snapshot"
     body: str = ""
@@ -21,6 +29,7 @@ priv struct Request {
 priv enum Reply {
     Data(Snapshot)
     Files(FilePage)
+    PageFailed
     Accepted
     Failed(str)
 }
@@ -69,10 +78,15 @@ priv fn wire(host: str, token: str, req: Request) -> std.bytes.Bytes {
     out
 }
 
-priv fn interpret(status: str, body: str, token: str, reading: bool) -> Reply {
+priv fn interpret(status: str, body: str, token: str, req: Request) -> Reply {
     if status == "401" || status == "403" { return .Failed("Token rejected. Check the token file.") }
+    if req.page {
+        if status != "200" { return .PageFailed }
+        let page = std.json.decode<FilePage>(body) catch { std.json.Bad {} => return .PageFailed }
+        return .Files(move page)
+    }
     if status.starts_with("2") {
-        if reading {
+        if req.path == "snapshot" {
             if decode(body) is .Some(data) { return .Data(move data) }
             return .Failed("Invalid daemon snapshot")
         }
@@ -185,11 +199,7 @@ priv fn exchange(target: Endpoint, path: str, req: Request, input: std.sync.Chan
         } else if n == 0 { break }
     }
     let body = data.to_str_range(start, data.len()) catch { _ => fail bad_response() }
-    if req.page && status == "200" {
-        let page = std.json.decode<FilePage>(body) catch { std.json.Bad {} => return .Failed("Invalid file page") }
-        return .Files(move page)
-    }
-    interpret(status, body, token, reading)
+    interpret(status, body, token, req)
 }
 
 priv linear struct Worker {

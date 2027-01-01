@@ -27,6 +27,13 @@ takes an absolute torrent path or a magnet link. Use an absolute data
 directory. Both paths must be under the daemon's allowed root.
 Press **Ctrl/Cmd+Enter** to submit. **Escape** cancels the form before dispatch.
 
+For a download, choose **Start paused** to set the order before any
+payload arrives. Open **Files** and select **Low**, **Normal** or **High**
+beside a file, then resume. The daemon saves each change and downloads
+all files. The controls appear for downloads with at least two nonempty
+payload files. If someone changes the order from another client, check
+the refreshed list before trying again.
+
 For a public magnet link, enter the peer that serves its metadata in
 **Local peer**. The daemon fetches metadata over TCP for up to 12 seconds
 and uses its configured transport for the payload. The client sends only
@@ -122,6 +129,7 @@ With `--review`, these 2640×1680 PNGs remain under `desktop/.tools/review/`:
 - `activity.png`: operator controls and a live upload.
 - `dark.png`: dark theme sorted by upload speed.
 - `files.png`: read-only file inspector after fetching offset 0.
+- `priorities.png`: a paused download with nine visible priority controls.
 - `viewer.png`: read-only activity after the peer disconnects.
 
 For a daemon with µTP support, add `--utp-peers` to the offline command.

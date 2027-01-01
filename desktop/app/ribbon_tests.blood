@@ -66,9 +66,10 @@ test "loopback only, authenticated framing, explicit acknowledgement and redacti
     let request = bytes.to_str() ?? ""
     assert request.starts_with("POST /v1/transfers/ab/pause HTTP/1.1\r\nHost: 127.0.0.1:9000\r\n")
     assert request.contains("Authorization: Bearer fixture\r\n") && request.ends_with("Content-Length: 0\r\n\r\n")
-    assert interpret("200", "{}", "fixture", false) is .Failed
-    assert interpret("200", r#"{"ok":true}"#, "fixture", false) is .Accepted
-    assert interpret("400", r#"{"error":"bad fixture"}"#, "fixture", false) is .Failed(message) && message == "bad [redacted]"
+    let write = Request { path: "transfers" }
+    assert interpret("200", "{}", "fixture", write) is .Failed
+    assert interpret("200", r#"{"ok":true}"#, "fixture", write) is .Accepted
+    assert interpret("400", r#"{"error":"bad fixture"}"#, "fixture", write) is .Failed(message) && message == "bad [redacted]"
 }
 
 test "add body is encoded once and action requests cannot overlap" {

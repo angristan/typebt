@@ -7,12 +7,15 @@ priv struct Command {
     json: bool = false
     viewer: bool = false
     body: str = ""
+    priority: Option<control.PriorityChange> = .None
 }
 
 priv fn command(args: [str]) -> Command needs { std.sys.Fs, std.sys.Stdio } fails { Usage, std.sys.IoError } {
     let cmd = Command { path: "/v1/snapshot" }
     let i: u64 = 1
     let add = args[0] == "add"
+    let offset: Option<u64> = .None
+    let version = ""
     let opts = control.Import { metadata: "", root: "", mode: "seed" }
     if add {
         if args.len() < 3 { fail Usage {} }
@@ -22,6 +25,15 @@ priv fn command(args: [str]) -> Command needs { std.sys.Fs, std.sys.Stdio } fail
         i = 3
         cmd.path = "/v1/transfers"
         cmd.post = true
+    } else if args[0] == "files" || args[0] == "priority" {
+        if args.len() < 2 || !control.transfer_id(args[1]) { fail Usage {} }
+        i = 2
+        if args[0] == "priority" {
+            if args.len() < 4 || session.Priority.parse(args[3]).is_none() { fail Usage {} }
+            cmd.path = "/v1/transfers/${args[1]}/priority"
+            cmd.post = true
+            i = 4
+        }
     } else if control.action(args[0]) {
         if args.len() < 2 || !control.transfer_id(args[1]) { fail Usage {} }
         cmd.path = "/v1/transfers/${args[1]}/${args[0]}"
@@ -39,6 +51,16 @@ priv fn command(args: [str]) -> Command needs { std.sys.Fs, std.sys.Stdio } fail
                 cmd.state = args[i].clone()
             }
             "--download" if add => opts.mode = "download"
+            "--paused" if add && cmd.path == "/v1/transfers" => cmd.path = "/v1/transfers/paused"
+            "--offset" if args[0] == "files" && i + 1 < args.len() && offset.is_none() => {
+                i += 1
+                offset = .Some(file_index(args[i])?)
+            }
+            "--version" if args[0] == "priority" && i + 1 < args.len() && version.is_empty() => {
+                i += 1
+                if !control.hex(args[i], 16) { fail Usage {} }
+                version = args[i].clone()
+            }
             "--announce" if add => opts.announce = true
             "--pex" if add => opts.pex = true
             "--dht" if add && i + 1 < args.len() && opts.dht.is_empty() => {
@@ -56,7 +78,14 @@ priv fn command(args: [str]) -> Command needs { std.sys.Fs, std.sys.Stdio } fail
         i += 1
     }
     if cmd.state.is_empty() { fail Usage {} }
+    if args[0] == "files" { cmd.path = file_path(args[1], offset ?? 0) }
+    if args[0] == "priority" {
+        cmd.priority = .Some(control.PriorityChange {
+            index: file_index(args[2])?, priority: args[3].clone(), version: move version
+        })
+    }
     if add {
+        if cmd.path == "/v1/transfers/paused" && opts.mode != "download" { fail Usage {} }
         if args[1] == "-" {
             if opts.announce || opts.web_seed || opts.connect.is_empty() { fail Usage {} }
             opts.metadata = magnet_input()?
@@ -119,24 +148,42 @@ priv fn status(body: [u8]) needs { std.sys.Stdio } fails { std.json.Bad, std.sys
     if count == 0 { std.sys.Stdio.write_out("No transfers.\n")? }
 }
 
+priv fn remote_error(response: control.Response) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let error = std.json.Cursor.new(response.body).field("error") catch {
+        _ => fail std.sys.io(.Invalid, "daemon reply ${response.status}")
+    }
+    std.sys.Stdio.eprintln("typebt: ${std.json.encode(error.as_str() ?? "control error")}")
+    1
+}
+
 priv fn remote(args: [str]) -> u8
     needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
     fails { Usage, std.sys.IoError } {
     let cmd = command(args)?
     let op = if cmd.post { control.Operation.Write } else if cmd.viewer { control.Operation.View } else { control.Operation.Read }
-    let response = control.request(cmd.state, op, cmd.path, cmd.body)?
-    if response.status != 200 {
-        let error = std.json.Cursor.new(response.body).field("error") catch {
-            _ => fail std.sys.io(.Invalid, "daemon reply ${response.status}")
+    if cmd.priority is .Some(request) {
+        let edit = request
+        if edit.version.is_empty() {
+            // Read only the page beginning at this file. Never retry a
+            // conflict: another client may have edited the order meanwhile.
+            let page = control.request(cmd.state, .Read, file_path(args[1], edit.index), "")?
+            if page.status != 200 { return remote_error(page)? }
+            edit.version = file_version(page.body, edit.index)?
         }
-        std.sys.Stdio.eprintln("typebt: ${std.json.encode(error.as_str() ?? "control error")}")
-        return 1
+        cmd.body = std.json.encode(edit)
     }
+    let response = control.request(cmd.state, op, cmd.path, cmd.body)?
+    if response.status != 200 { return remote_error(response)? }
     if cmd.json || args[0] == "metrics" {
         std.sys.Stdio.write_out(response.body)?
         if cmd.json { std.sys.Stdio.write_out("\n")? }
     } else if cmd.post {
         std.sys.Stdio.write_out("Accepted.\n")?
+    } else if args[0] == "files" {
+        show_files(response.body) catch {
+            std.json.Bad { .. } => fail std.sys.io(.Invalid, "daemon file list")
+            err => fail err
+        }
     } else {
         status(response.body) catch {
             std.json.Bad { .. } => fail std.sys.io(.Invalid, "daemon snapshot")

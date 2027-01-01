@@ -25,14 +25,12 @@ function renderInspector(){
   if(panel.dataset.context!==context){
     panel.scrollTop=0;panel.replaceChildren();panel.dataset.context=context;
   }
-  if(online&&view===3&&t.file_count&&!t.files.length&&!filePage){
-    loadFiles(0);
-    return;
-  }
+  if(view===3)syncFiles(t);
   update(panel,[
     t=>`<div class="activity">${reasonBody(t)}${activityChart(t)}</div>`,
     peersBody,sourcesBody,filesBody
   ][view](t));
+  if(view===3)priorityControls();
   bindHistory(t);
   sizeGrip();
 }
@@ -208,12 +206,26 @@ function magnetTopics(uri){
   }catch{return null}
   return topics.length?'magnet:?'+topics.join('&'):null;
 }
+function pauseOption(){
+  const paused=$('#start-paused');
+  if(!paused)return;
+  const form=paused.form,hint=$('#pause-hint');
+  const download=form.elements.mode.value==='download';
+  paused.parentElement.hidden=!download||(!pausedImport&&!paused.checked);
+  hint.hidden=!download||!paused.checked;
+  if(hint.hidden)return;
+  const message=!pausedImport?'Start paused is unavailable. Clear it to start downloading immediately.':
+    form.elements.metadata.value.trim().startsWith('magnet:')?'Fetch metadata now. Resume to download files.':'Resume to download files.';
+  if(hint.textContent!==message)hint.textContent=message;
+}
 function add(){
   showDialog('Add torrent',`<p>Use absolute paths inside the allowed root.</p>
     <form id="import" autocomplete="off">
       <label>Torrent path or magnet link<input name="metadata" required spellcheck="false" autocapitalize="off"></label>
       <label>Data root<input name="root" required spellcheck="false" autocapitalize="off"></label>
       <label>Mode<select name="mode"><option value="seed">Seed existing files</option><option value="download">Download to disk</option></select></label>
+      <label class="announce" hidden><input type="checkbox" id="start-paused" aria-describedby="pause-hint">Start paused</label>
+      <p class="hint" id="pause-hint" hidden></p>
       <div class="endpoints">
         <label><span id="peer-label">Local peer (optional)</span><input name="connect" placeholder="127.0.0.1:PORT" spellcheck="false" aria-describedby="source-hint"></label>
         <label>DHT node (optional)<input name="dht" placeholder="127.0.0.1:PORT" spellcheck="false"></label>
@@ -228,16 +240,19 @@ function add(){
   const form=$('#import');
   const {metadata,mode,connect,announce:tracker,web_seed:mirror}=form.elements;
   const peerLabel=$('#peer-label'),hint=$('#source-hint'),alert=form.querySelector('[role=alert]');
+  const paused=$('#start-paused');
   const fileHint=hint.textContent;
   const magnet=()=>metadata.value.trim().startsWith('magnet:');
   function sources(){
     const link=magnet();
+    pauseOption();
     connect.required=link;
     peerLabel.textContent=link?'Local peer (required)':'Local peer (optional)';
     tracker.disabled=tracker.parentElement.hidden=link;
     mirror.disabled=mirror.parentElement.hidden=link||mode.value!=='download';
     hint.textContent=link?'Public torrents only. TypeBT verifies metadata from this TCP peer and ignores tracker hints.':fileHint;
   }
+  paused.onchange=pauseOption;
   metadata.focus();
   mode.onchange=()=>{
     mirror.checked=false;
@@ -285,7 +300,12 @@ function add(){
       metadata.focus();
       return;
     }
-    if(!link)return mutate('add',null,body);
+    const action=paused.checked&&mode.value==='download'?'paused':'add';
+    if(action==='paused'&&!pausedImport){
+      paused.focus();
+      return;
+    }
+    if(!link)return mutate(action,null,body);
     const controller=new AbortController();
     const cancel=()=>{if(!dialog.open||!form.isConnected)controller.abort()};
     dialog.addEventListener('close',cancel);
@@ -293,7 +313,7 @@ function add(){
     for(const field of fields)field.disabled=true;
     hint.textContent='Fetching and verifying metadata from the local peer…';
     form.querySelector('[data-close]').focus({preventScroll:true});
-    try{await mutate('add',null,body,controller.signal)}
+    try{await mutate(action,null,body,controller.signal)}
     finally{
       dialog.removeEventListener('close',cancel);
       for(const field of fields)field.disabled=false;
@@ -432,6 +452,15 @@ $('.tabs').onkeydown=e=>{
   if(!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;
   e.preventDefault();
   setView(e.key==='Home'?0:e.key==='End'?tabs.length-1:(view+(e.key==='ArrowLeft'?-1:1)+tabs.length)%tabs.length);
+};
+$('#panel').onchange=e=>{
+  const field=e.target.closest('[data-priority]');
+  if(!field)return;
+  const t=selectedItem(),index=Number(field.dataset.priority),priority=field.value;
+  field.value=field.dataset.value;
+  if(!t||!t.priority_version||field.dataset.version!==t.priority_version||!canPrioritize()||
+    priority===field.value||!priorities.includes(priority))return;
+  mutate('priority',t,{index,priority,version:t.priority_version});
 };
 $('#panel').onclick=e=>{
   const page=e.target.closest('[data-offset]');

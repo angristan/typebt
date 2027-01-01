@@ -26,6 +26,7 @@ priv struct Entry {
     length: u64
     offset: u64
     padding: bool
+    priority: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -92,6 +93,7 @@ priv struct Transfer {
     dht_timeouts: Option<u64> = .None
     dht_status: str = ""
     peer_list: Vec<Peer>
+    priority_version: Option<str> = .None
     file_count: u64
     files_deferred: bool = false
     files: Vec<Entry>
@@ -102,6 +104,7 @@ priv struct Snapshot {
     sequence: u64
     observed_ms: u64
     read_only: bool
+    paused_import: bool = false
     transfers: Vec<Transfer>
 }
 
@@ -122,6 +125,7 @@ priv fn title(state: str) -> str {
 @derive(std.Json)
 priv struct FilePage {
     offset: u64
+    priority_version: Option<str> = .None
     file_count: u64
     files: Vec<Entry>
 }
@@ -135,10 +139,24 @@ priv fn hex(s: str) -> bool {
     true
 }
 
+priv fn valid_priority(value: str) -> bool {
+    value == "low" || value == "normal" || value == "high"
+}
+
+priv fn valid_priorities(version: Option<str>, count: u64, files: [Entry]) -> bool {
+    if version is .Some(v) && (count < 2 || v.len() != 16 || !hex(v) || std.text.ascii_lower_str(v) != v) { return false }
+    for f in files {
+        if f.priority.is_some() != (version.is_some() && !f.padding && f.length > 0) { return false }
+        if f.priority is .Some(p) && !valid_priority(p) { return false }
+    }
+    true
+}
+
 priv fn decode(body: str) -> Option<Snapshot> {
     let snap = std.json.decode<Snapshot>(body) catch { std.json.Bad {} => return .None }
     let ids = Set.new<str>()
     for t in snap.transfers {
+        if !valid_priorities(t.priority_version, t.file_count, t.files) { return .None }
         if t.files_deferred && !t.files.is_empty() { return .None }
         if t.heading.is_empty() != t.inspect.is_empty() { return .None }
         if !t.heading.is_empty() && (t.heading.trim().is_empty() || inspection(t.inspect).is_none()) { return .None }

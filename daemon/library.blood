@@ -1,15 +1,15 @@
 namespace typebtd
 
-priv fn import_transfer(mut lib: Library, mut e: session.Engine, move args: control.Import) -> Reply
+priv fn import_transfer(mut lib: Library, mut e: session.Engine, move args: control.Import, paused: bool) -> Reply
     needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if !permitted(lib, args.metadata) || !permitted(lib, args.root) {
         return problem(400, "Use absolute paths under the allowed data root.")
     }
     let bytes = storage.read_metadata(args.metadata) catch { std.sys.IoError { .. } => return problem(400, "Cannot read the torrent file.") }
-    import_bytes(mut lib, mut e, move args, bytes)
+    import_bytes(mut lib, mut e, move args, bytes, paused)
 }
 
-priv fn import_bytes(mut lib: Library, mut e: session.Engine, move args: control.Import, bytes: [u8]) -> Reply
+priv fn import_bytes(mut lib: Library, mut e: session.Engine, move args: control.Import, bytes: [u8], paused: bool) -> Reply
     needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if lib.manifest.transfers.len() >= LIBRARY_LIMIT { return problem(409, "Session is full.") }
     let kind = mode(args.mode) catch { std.sys.IoError { .. } => return problem(400, "Choose seed or download.") }
@@ -33,6 +33,7 @@ priv fn import_bytes(mut lib: Library, mut e: session.Engine, move args: control
     let id = meta.id()
     if e.find(id).is_some() { return problem(409, "This torrent is already in the session.") }
     let job = session.Job.new(move meta, args.root, kind, addr) catch { std.sys.IoError { .. } => return problem(400, "Cannot prepare transfer.") }
+    if paused { job.state = .Paused }
     let digest = std.enc.hex_str(std.crypto.sha256(bytes))
     job.saved_copy("${lib.state}/$digest.torrent", lib.trust)
     if !args.dht.is_empty() {
@@ -47,6 +48,9 @@ priv fn import_bytes(mut lib: Library, mut e: session.Engine, move args: control
     }
     job.tracking = args.announce
     job.pex = args.pex
+    if kind == .Download && session.has_file_choices(job.meta) {
+        job.priority_version = new_version() catch { std.sys.IoError {} => return problem(503, "Cannot initialize priorities.") }
+    }
     if !e.can_add(job) { return problem(409, "Session metadata budget reached.") }
     if args.announce { job.tracker_status = "Waiting for verification" }
     // Never inherit an orphan from an earlier import or a crashed removal.
@@ -56,7 +60,7 @@ priv fn import_bytes(mut lib: Library, mut e: session.Engine, move args: control
     durable("${lib.state}/$digest.torrent", bytes) catch { std.sys.IoError { .. } => return problem(503, "Cannot save metadata.") }
     lib.manifest.transfers.push(Entry {
         id: move id, digest: move digest, root: args.root, mode: args.mode, connect: args.connect,
-        announce: args.announce, pex: args.pex, web_seed: args.web_seed, dht: args.dht, paused: false, publishing: false
+        announce: args.announce, pex: args.pex, web_seed: args.web_seed, dht: args.dht, paused, publishing: false
     })
     save(mut lib) catch {
         std.sys.IoError { .. } => {
@@ -137,6 +141,7 @@ priv fn advance(mut lib: Library, mut e: session.Engine) -> bool
         if lib.manifest.transfers[i].publishing && e.jobs[i].state == .Seeding {
             lib.manifest.transfers[i].mode = "seed"
             lib.manifest.transfers[i].web_seed = false
+            lib.manifest.transfers[i].priorities = []
             e.jobs[i].recovering = false
             lib.manifest.transfers[i].publishing = false
             save(mut lib)?
@@ -154,6 +159,7 @@ priv fn advance(mut lib: Library, mut e: session.Engine) -> bool
         if e.jobs[i].state == .Seeding {
             lib.manifest.transfers[i].mode = "seed"
             lib.manifest.transfers[i].web_seed = false
+            lib.manifest.transfers[i].priorities = []
             e.jobs[i].recovering = false
             lib.manifest.transfers[i].publishing = false
             save(mut lib)?

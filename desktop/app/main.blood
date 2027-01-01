@@ -1,27 +1,44 @@
 namespace ribbon
 
+priv fn read_failed(mut s: State, move message: str) {
+    s.connection = move message
+    s.online = false
+    s.queued = .None
+}
+
 priv fn receive(mut s: State, move reply: Reply, now: u64) {
     s.reading = false
     if std.mem.replace(mut s.fetching, .None) is .Some(request) {
+        // Authentication and connection failures apply to the session.
+        // An ordinary page failure belongs only to its original selection.
+        if reply is .Failed(message) { read_failed(mut s, message.clone()) }
         if request.id != s.selected || !(s.panel is .Files) || request.offset != s.offset ||
             request.generation != s.generation { return }
         if move reply is .Files(page) {
-            let total: u64 = 0
-            for t in s.data.transfers { if t.id == request.id { total = t.file_count } }
-            if page.file_count == total && page.offset == s.offset && page.offset < page.file_count &&
-                page.files.len() == std.num.min(128, page.file_count - page.offset) {
-                s.page = .Some(move page)
-                return
+            for t in s.data.transfers {
+                if t.id != request.id { continue }
+                if !page_current(t, page) {
+                    s.page_error = "File list changed."
+                    s.next = 0
+                    return
+                }
+                if page.offset == s.offset && page.offset < page.file_count &&
+                    page.files.len() == std.num.min(128, page.file_count - page.offset) &&
+                    valid_priorities(page.priority_version, page.file_count, page.files) {
+                    s.page = .Some(move page)
+                    return
+                }
             }
         }
         s.page_error = "Could not read the file list."
         return
     }
     match move reply {
-        .Files => ()
+        .Files | .PageFailed => ()
         .Data(data) => accept(mut s, move data, now)
         .Accepted => {
             if s.panel is .AddForm {
+                s.start_paused = false
                 clear_discovery(mut s)
                 s.metadata = ""
                 s.root = ""
@@ -36,11 +53,7 @@ priv fn receive(mut s: State, move reply: Reply, now: u64) {
             if s.writing {
                 s.notice = if s.panel is .AddForm && is_magnet(s) { magnet_error(message) } else { move message }
             }
-            else {
-                s.connection = move message
-                s.online = false
-                s.queued = .None
-            }
+            else { read_failed(mut s, move message) }
         }
     }
     if s.writing {
@@ -79,7 +92,7 @@ priv fn pump(mut s: State, requests: std.sync.Sink<Request>, replies: std.sync.C
     }
     if !s.reading && !s.writing {
         if std.mem.replace(mut s.queued, .None) is .Some(req) {
-            if s.online && !s.data.read_only {
+            if s.online && !s.data.read_only && can_dispatch(s, req) {
                 redraw = true
                 s.writing = requests.try_send(move req).is_ok()
                 s.notice = if !s.writing { "Worker unavailable" }
@@ -89,12 +102,11 @@ priv fn pump(mut s: State, requests: std.sync.Sink<Request>, replies: std.sync.C
             let path = "transfers/${s.selected}/files?offset=${s.offset}"
             s.reading = requests.try_send(Request { page: true, path: move path }).is_ok()
             if s.reading { s.fetching = .Some(requested_page(s)) }
-            else { s.page_error = "Worker unavailable"; redraw = true }
+            else { read_failed(mut s, "Worker unavailable"); redraw = true }
         } else if now >= s.next {
             s.reading = requests.try_send(Request {}).is_ok()
             if !s.reading {
-                s.online = false
-                s.connection = "Worker unavailable"
+                read_failed(mut s, "Worker unavailable")
                 redraw = true
             }
             s.next = now + 1_000_000_000
@@ -123,14 +135,36 @@ priv fn reveal(mut scene: ui.Scene<Msg>, selected: str) -> bool {
     false
 }
 
+// Report the live values only when all three choices are visible on each row.
+priv fn captured_priorities(s: State, scene: ui.Scene<Msg>, page: FilePage) -> str {
+    let .Some(version) = page.priority_version else { return "" }
+    if page.files.len() < 3 { return "" }
+    let details = ui.key("root").child("main").child("inspector").child("details-${s.selected}-${page.offset}")
+    let .Some(area) = scene.rect_of(details) else { return "" }
+    let values: Vec<str> = []
+    for i in 0..3 {
+        let .Some(value) = page.files[i].priority else { return "" }
+        let row = details.child("file-$i").child("priority-$version")
+        for level in ["low", "normal", "high"] {
+            let .Some(box) = scene.rect_of(row.child(level)) else { return "" }
+            if box.w <= 0.0 || box.h <= 0.0 || box.x < area.x || box.y < area.y ||
+                box.x + box.w > area.x + area.w || box.y + box.h > area.y + area.h { return "" }
+        }
+        values.push(value.clone())
+    }
+    let summary = std.text.join(values, ",")
+    " priorities=$summary controls=9"
+}
+
 @derive(Copy)
-priv enum Capture { None, Activity, Files, Dark, Add, AddError, Magnet, Trackers, Peers, CompactPeers }
+priv enum Capture { None, Activity, Files, Priorities, Dark, Add, AddError, Magnet, Trackers, Peers, CompactPeers }
 
 priv fn run(move target: Endpoint, path: str, viewer: bool, capture: Capture) -> u8
     needs { ui.WindowHost, std.sys.Stdio, std.sys.Threads, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let peers = capture is .Peers || capture is .CompactPeers
     let add = capture is .Add || capture is .AddError || capture is .Magnet
-    let compact = capture is .CompactPeers || add || capture is .Trackers
+    let files = capture is .Files || capture is .Priorities
+    let compact = capture is .Priorities || capture is .CompactPeers || add || capture is .Trackers
     let width: f32 = if compact { 960.0 } else { 1320.0 }
     let height: f32 = if compact { 640.0 } else { 840.0 }
     let window = ui.Window.open(width, height, "TypeBT · Transfers", .Light,
@@ -181,7 +215,7 @@ priv fn run(move target: Endpoint, path: str, viewer: bool, capture: Capture) ->
                 }
             }
             if capture is .Trackers && s.online && !(s.panel is .Trackers) { update(mut s, .Open(.Trackers)) }
-            if capture is .Files && s.online && !(s.panel is .Files) { update(mut s, .Open(.Files)) }
+            if files && s.online && !(s.panel is .Files) { update(mut s, .Open(.Files)) }
             scene.invalidate()
         }
         if dark != s.colors.dark {
@@ -198,7 +232,7 @@ priv fn run(move target: Endpoint, path: str, viewer: bool, capture: Capture) ->
         // Wait for the live data, not a machine-dependent number of event polls.
         if !(capture is .None) {
             if now - started > 10_000_000_000 || !s.page_error.is_empty() { break }
-            let ready = if capture is .Files {
+            let ready = if files {
                 !s.selected.is_empty() && s.fetching.is_none() && !need_page(s)
             } else if add { s.panel is .AddForm }
             else if capture is .Trackers { s.panel is .Trackers && !s.selected.is_empty() }
@@ -210,7 +244,10 @@ priv fn run(move target: Endpoint, path: str, viewer: bool, capture: Capture) ->
                     for t in s.data.transfers {
                         if t.id == s.selected { page = " peers=${t.peer_list.len()}" }
                     }
-                } else if s.page is .Some(p) { page = " offset=${p.offset} files=${p.files.len()}" }
+                } else if s.page is .Some(p) {
+                    page = " offset=${p.offset} files=${p.files.len()}"
+                    if capture is .Priorities { page.push(captured_priorities(s, scene, p)) }
+                }
                 std.sys.Stdio.eprintln("captured transfers=${s.data.transfers.len()} read_only=${s.data.read_only}$page")
                 status = 0
                 break
@@ -236,6 +273,7 @@ pub fn main() -> u8 {
                 "--peers" => .Peers
                 "--compact-peers" => .CompactPeers
                 "--files" => .Files
+                "--priorities" => .Priorities
                 "--dark" => .Dark
                 "--trackers" => .Trackers
                 "--add" => .Add

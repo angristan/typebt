@@ -1,0 +1,45 @@
+namespace typebt
+
+priv fn file_index(value: str) -> u64 fails { Usage } {
+    let index = std.num.parse_u64(value) catch { _ => fail Usage {} }
+    if index >= 65_536 { fail Usage {} }
+    index
+}
+
+priv fn file_path(id: str, offset: u64) -> str { "/v1/transfers/$id/files?offset=$offset" }
+
+priv fn file_version(body: [u8], index: u64) -> str fails { std.sys.IoError } {
+    let page = std.json.Cursor.new(body)
+    let offset = page.u64_or("offset", std.u64.MAX) ?? std.u64.MAX
+    let version = page.str_or("priority_version", "") ?? ""
+    if offset != index || !control.hex(version, 16) {
+        fail std.sys.io(.Invalid, "no editable file priorities for this transfer")
+    }
+    version
+}
+
+priv fn show_files(body: [u8]) needs { std.sys.Stdio } fails { std.json.Bad, std.sys.IoError } {
+    let page = std.json.Cursor.new(body)
+    let total = page.field("file_count")?.as_u64()?
+    let index = page.field("offset")?.as_u64()?
+    let files = page.field("files")?
+    if page.opt_str("priority_version")? is .Some(version) {
+        if !control.hex(version, 16) { fail std.sys.io(.Invalid, "file priority version") }
+        std.sys.Stdio.write_out("Version $version · Priority changes the order. All files download.\n")?
+    }
+    std.sys.Stdio.write_out("Index\tPriority\tBytes\tPath\n")?
+    while files.next_elem()? is .Some(f) {
+        if index >= total { fail std.sys.io(.Invalid, "file list length") }
+        let path = f.field("path")?.as_str()?
+        let size = f.field("length")?.as_u64()?
+        let pad = f.bool_or("padding", false)?
+        let priority = f.str_or("priority", "-")?
+        if priority != "-" && session.Priority.parse(priority).is_none() {
+            fail std.sys.io(.Invalid, "file priority")
+        }
+        let label = if pad { "padding" } else { priority }
+        std.sys.Stdio.write_out("$index\t$label\t$size\t${std.json.encode(path)}\n")?
+        index += 1
+    }
+    if index < total { std.sys.Stdio.write_out("Next page: --offset $index ($total files)\n")? }
+}

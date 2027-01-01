@@ -34,9 +34,10 @@ commands load credentials from files.
 
 ## Requests
 
-Use one HTTP/1.1 request per connection. For an import send UTF-8 JSON with
-`Content-Type: application/json` and `Content-Length` in bytes. Use an empty
-body for actions. The server closes each connection. Chunked requests,
+Use one HTTP/1.1 request per connection. For an import or a priority edit
+send UTF-8 JSON with `Content-Type: application/json` and `Content-Length`
+in bytes. Leave the body empty for pause, resume, recheck and remove.
+The server closes each connection. Chunked requests,
 upgrades and compressed bodies are unsupported.
 
 | Request | Successful response |
@@ -45,6 +46,8 @@ upgrades and compressed bodies are unsupported.
 | `GET /v1/transfers/ID/files?offset=N` | Up to 128 files starting at zero-based index N |
 | `GET /metrics` | Prometheus text when `--metrics` is enabled |
 | `POST /v1/transfers` | `{"ok":true}` after saving and admitting the transfer |
+| `POST /v1/transfers/paused` | Imports a download in the paused state |
+| `POST /v1/transfers/ID/priority` | Saves a file's priority for future piece requests |
 | `POST /v1/transfers/ID/pause` | Stops transfer activity and records the paused state |
 | `POST /v1/transfers/ID/resume` | Resumes through a check of local data |
 | `POST /v1/transfers/ID/recheck` | Discards current piece trust and schedules verification |
@@ -73,7 +76,17 @@ The first three fields are required. For a file import, paths refer to the **dae
 filesystem, must be absolute and normalized under `--allow-root`, and must
 avoid symlinks. `root` must exist. Use `seed` to check existing content or
 `download` to stage a new payload under a free final name. Verification
-runs after acceptance. A daemon download starts seeding after publication.
+runs after acceptance unless you start paused. A daemon download starts
+seeding after publication.
+
+When the snapshot advertises `paused_import: true`, send the same download
+body to **`POST /v1/transfers/paused`** to set priorities before fetching
+payload. The daemon saves the paused state with the import. It waits for
+resume before staging, discovery or payload exchange. A magnet still
+requires contacting its explicit peer to fetch and verify metadata. An
+explicit recheck can inspect local data while paused. Use the separate
+route so an older daemon can reject the request safely. Never fall back
+to an active import without the operator's agreement.
 
 All discovery settings are opt-in. The defaults are empty strings for
 endpoints and `false` for switches:
@@ -139,6 +152,45 @@ deadline across connections. Invalid, private, mismatched or refused
 metadata returns 400. A timeout or two occupied lookup slots returns 503.
 The 32 KiB request limit covers the entire encoded JSON body.
 
+### File priorities
+
+A download with at least two nonempty payload files can have a custom
+order. While editing is available, the transfer and its file pages have a
+`priority_version` of 16 lowercase hex digits. Each eligible file includes
+`priority`: `high`, `normal` (the default) or `low`. Empty files and padding
+keep their positions in the list and have no setting. Viewers can inspect
+the order. Only operators can change it.
+
+For `POST /v1/transfers/ID/priority`, use the version from the file list
+and its **zero-based** index across the whole torrent. For example, the
+second file on the page at offset 128 has index 129:
+
+```json
+{"index":129,"priority":"high","version":"e37bc647fe09a243"}
+```
+
+The daemon saves the order before acknowledging a change. A changed
+order, restart or reimport gives the download a fresh version. Repeating
+the current choice with the current version succeeds without a write.
+A stale edit returns 409. Refresh the snapshot and page before deciding
+whether to try again. A 409 can also mean editing is unavailable or the
+session has no memory budget for a custom order. Discard pages whose
+version differs from the current row. When the version is absent, show
+the files without edit controls.
+
+`typebt files ID --state DIR [--offset N] [--viewer] [--json]` reads a
+single page. `typebt priority ID INDEX high --state DIR` reads the current
+version first. Supply `--version HEX` to require the exact version you
+reviewed. The CLI never retries a failed edit.
+
+Each peer or HTTP mirror picks the highest priority among pieces it can
+serve that are still missing and unreserved. A piece shared by several
+files uses their highest priority. Padding has no vote. Fast suggestions
+break ties. An unavailable high-priority file cannot stall the others.
+An edit preserves active pieces, HTTP ranges, writes and verified data.
+All pieces still count toward completion. TypeBT publishes the entire
+torrent together and discards the order when it becomes a seed.
+
 ### Restarting with a different listener
 
 A saved peer can become incompatible when switching from TCP to µTP.
@@ -154,7 +206,7 @@ prevents startup.
 ### Interpret an observation
 
 A snapshot contains `sequence`, `observed_ms` (Unix milliseconds),
-`read_only` and `transfers`. The sequence advances on each snapshot
+`read_only`, `paused_import` and `transfers`. The sequence advances on each snapshot
 request across all clients and resets when the daemon restarts. Poll for
 fresh snapshots; gaps can reflect requests by another client. Discard
 stale responses after changing credentials. No incremental event stream is

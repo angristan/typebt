@@ -159,6 +159,7 @@ test('real daemon: operator lifecycle, file pagination, viewer and preserved sou
   await $('#rows .status.seed').waitFor();
   await $('#tab3').click();
   await page.getByText('Reused 9 pieces (130 KiB) from checkpoint.').waitFor();
+  assert.equal(await $('.file-rows select').count(),0);
   await capture('checkpoint-resume');
   await page.setViewportSize({width:320,height:640});
   await $('.record').first().click();
@@ -230,8 +231,18 @@ test('real daemon: operator lifecycle, file pagination, viewer and preserved sou
     await $('[name=root]').fill(root);
     await $('[name=mode]').selectOption('download');
     await $('[name=web_seed]').check();
+    assert.ok(!await $('#start-paused').isChecked());
+    await $('#start-paused').check();
     await $('#import .primary').click();
-    await confirmed('Torrent added');
+    await confirmed('Torrent added paused');
+    await $('#rows .status.stop').waitFor();
+    assert.deepEqual(served,[]);
+    await $('#rows button').click();
+    await $('#tab3').click();
+    await $('.file-rows li').waitFor();
+    assert.equal(await $('.file-rows select').count(),0);
+    await $('#act').click();
+    await confirmed('Resume accepted');
     await $('#rows .status.seed').waitFor();
     await $('#rows button').click();
     await $('#tab2').click();
@@ -241,7 +252,7 @@ test('real daemon: operator lifecycle, file pagination, viewer and preserved sou
     assert.ok(!(await $('#panel').innerText()).includes(endpoint));
     await capture('web-seed');
   }finally{await new Promise(resolve=>mirror.close(resolve))}
-  assert.deepEqual(posts,['transfers','pause','resume','recheck','remove','transfers']);
+  assert.deepEqual(posts,['transfers','pause','resume','recheck','remove','paused','resume']);
   assert.equal(issues,0);
   source.verify();
 });
@@ -273,7 +284,8 @@ test('real daemon: cancel a pending magnet, then verify a fresh download',async 
   page.on('pageerror',()=>issues++);
   page.on('request',req=>{
     const url=new URL(req.url());
-    if(url.origin!==receiver.origin||url.search||url.hash)issues++;
+    if(url.origin!==receiver.origin||url.hash||
+      (url.search&&!(url.pathname.endsWith('/files')&&/^\?offset=\d+$/.test(url.search))))issues++;
     if(req.method()==='POST')writes++;
   });
   await page.goto(receiver.origin);
@@ -282,12 +294,13 @@ test('real daemon: cancel a pending magnet, then verify a fresh download',async 
     await $('#auth .primary').click();
     await $('#add:enabled').waitFor();
   }catch{throw Error('Local credential entry failed')}
-  async function submit(peer){
+  async function submit(peer,paused=false){
     await $('#add:enabled').click();
     await $('[name=metadata]').fill(source.magnet);
     await $('[name=root]').fill(copy);
     await $('[name=mode]').selectOption('download');
     await $('[name=connect]').fill(peer);
+    if(paused)await $('#start-paused').check();
     await $('#import .primary').click();
   }
   const silent=require('node:net').createServer();
@@ -322,10 +335,30 @@ test('real daemon: cancel a pending magnet, then verify a fresh download',async 
   }
   const snapshot=await fetch(`${seed.origin}/v1/snapshot`,{headers:auth(original)});
   assert.equal((await snapshot.json()).transfers[0].state,'seeding');
-  await submit(seed.peer);
-  await $('#notice').filter({hasText:'Torrent added'}).waitFor();
+  await submit(seed.peer,true);
+  await $('#notice').filter({hasText:'Torrent added paused'}).waitFor();
+  await $('#rows .status.stop').waitFor();
+  await $('#rows button').click();
+  await $('#tab3').click();
+  await page.getByRole('button',{name:'Next',exact:true}).click();
+  const last=$('[data-priority="129"]');
+  await last.waitFor();
+  const version=await last.getAttribute('data-version');
+  assert.match(version,/^[a-f0-9]{16}$/);
+  await last.selectOption('high');
+  await $('#notice').filter({hasText:'File 130 priority set to high'}).waitFor();
+  await $('[data-priority="129"][data-value=high][aria-disabled=false]').waitFor();
+  assert.notEqual(await last.getAttribute('data-version'),version);
+  assert.equal(await last.inputValue(),'high');
+  assert.equal(await $('.file-rows li').count(),2);
+  assert.ok(await $('#rows .status.stop').isVisible());
+  if(process.env.REVIEW){
+    await $('#panel').evaluate(panel=>panel.scrollTop=panel.scrollHeight);
+    await $('#inspector').screenshot({path:'build/web-live/paused-priority.png'});
+  }
+  await $('#act').click();
   await $('#rows .status.seed').waitFor();
-  assert.equal(writes,2);
+  assert.equal(writes,4);
   assert.equal(issues,0);
   assert.ok(!fs.readFileSync(`${copy}/state/session.json`,'utf8').includes('magnet:'));
   assert.ok(!await page.evaluate(()=>JSON.stringify(sessionStorage).includes('magnet:')));

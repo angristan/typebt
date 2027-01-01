@@ -1,0 +1,300 @@
+namespace session
+
+// Piece 1 spans A and B. Piece 3 is entirely virtual. Z is empty.
+priv fn priority_job() -> Job fails { torrent.Error } {
+    let files = "d6:lengthi5e4:pathl1:Aeed6:lengthi7e4:pathl1:Beed4:attr1:p6:lengthi4e4:pathl1:Peed6:lengthi4e4:pathl1:Ceed6:lengthi0e4:pathl1:Zee"
+    let src = "d4:infod5:filesl${files}e4:name1:x12:piece lengthi4e6:pieces100:${std.text.repeat("x", 100)}ee"
+    let m = torrent.inspect(src)?
+    Job {
+        id: m.id(), generation: 1, cost: m.resident_cost(), root: "/", meta: move m,
+        mode: .Download, state: .Downloading, peer_id: [0; 20], rates: Rates { sampled: 1 },
+        bitfield: [0], reserved: [0]
+    }
+}
+
+test "overlapping files vote once per piece and virtual or empty files have no priority" {
+    let j = priority_job()?
+    assert j.file_priority(1) == .Some(.Normal)
+    assert j.file_priority(2).is_none() && j.file_priority(4).is_none() && j.file_priority(5).is_none()
+    assert (try j.with_priority(2, .Low)).is_err()
+    assert (try j.with_priority(4, .High)).is_err()
+    assert (try j.with_priority(std.u64.MAX, .Normal)).is_err()
+    assert (try Priorities.build(j.meta, [2])).is_err()
+    assert (try Priorities.build(j.meta, [0, 2, 2, 2, 2])).is_err()
+    assert (try Priorities.build(j.meta, [2, 4, 2, 2, 2])).is_err()
+    assert (try Priorities.build(j.meta, [2, 2, 1, 2, 2])).is_err()
+    assert (try Priorities.build(j.meta, [2, 2, 2, 2, 3])).is_err()
+    let plan = Priorities.build(j.meta, [1, 3, 2, 2, 2])?
+    assert plan.high == [96] && plan.normal == [8]
+    install_order(mut j, move plan)
+    assert piece_priority(j.order, 0) == .Low && piece_priority(j.order, 3) == .Low
+    assert piece_priority(j.order, 1) == .High && piece_priority(j.order, 2) == .High
+    assert piece_priority(j.order, 4) == .Normal
+    let revert = j.with_priority(1, .Normal)?
+    assert revert.saved() == [1, 2, 2, 2, 2] && revert.normal == [104]
+    assert j.file_priority(1) == .Some(.High)
+    install_order(mut j, move revert)
+    let defaults = j.with_priority(0, .Normal)?
+    assert defaults.saved().is_empty() && defaults.high.is_empty() && defaults.normal.is_empty()
+    install_order(mut j, move defaults)
+    assert j.order.is_none() && j.file_priority(0) == .Some(.Normal)
+}
+
+test "inclusive file runs use MSB order even on partial bytes at either end" {
+    for first in 0..18 {
+        for last in first..36 {
+            let bits: Vec<u8> = [0, 0, 0, 0, 1]
+            mark_pieces(mut bits, first, last)
+            for i in 0..40 { assert bit(bits, i) == ((i >= first && i <= last) || i == 39) }
+        }
+    }
+}
+
+test "priority search budgets tier changes, retains misses and reopens high on release" {
+    let count = 2 * SEARCH_BITS + 33
+    let high = Vec.filled<u8>((count + 7) / 8, 0)
+    let normal = high.clone()
+    let verified = high.clone()
+    let reserved = high.clone()
+    set_bit(mut high, count - 1, true)
+    set_bit(mut normal, 1, true)
+    set_bit(mut normal, 2, true)
+    set_bit(mut reserved, count - 1, true)
+    let order: Option<Box<Priorities>> = .Some(Box.new(Priorities {
+        identity: [0; 32], values: [1, 2, 3], high: move high, normal: move normal
+    }))
+    let offered = full_bitmap(count)
+    let s = Search {}
+    for turn in 1..=3 {
+        assert scan(mut s, offered, verified, reserved, count, 0, 1, order, .Some(0)).is_none()
+        if turn < 3 { assert s.left == count - turn * SEARCH_BITS && s.priority == .High }
+    }
+    assert s.priority == .Normal && s.left == count
+    assert scan(mut s, offered, verified, reserved, count, 0, 1, order, .Some(0)) == .Some(1)
+    set_bit(mut reserved, 1, true)
+    next_search(mut s, 2, count)
+    assert scan(mut s, offered, verified, reserved, count, 2, 1, order) == .Some(2)
+    set_bit(mut reserved, count - 1, false)
+    assert scan(mut s, offered, verified, reserved, count, count - 1, 2, order) == .Some(count - 1)
+}
+
+test "Fast suggestions only break ties; a choked peer ranks legal grants" {
+    let j = priority_job()?
+    let plan = Priorities.build(j.meta, [1, 3, 2, 2, 2])?
+    install_order(mut j, move plan)
+    let pool = Pool {}
+    let peer = ChannelState { token: 1, rates: Rates { sampled: 1 } }
+    peer.fetch.available = full_bitmap(5)
+    peer.fetch.suggested = [0, 4]
+    peer.fetch.choked = false
+    assert assign(mut peer, mut j, mut pool, 2) == .Assigned
+    assert peer.fetch.index == .Some(1)
+    let c = ChannelState { token: 2, rates: Rates { sampled: 1 } }
+    c.fetch.available = full_bitmap(5)
+    c.fetch.suggested = [0, 2]
+    c.fetch.allowed = [0, 4]
+    assert hinted(c.fetch, j) == .Some(4)
+    c.fetch.allowed.push(2)
+    assert assign(mut c, mut j, mut pool, 3) == .Assigned
+    assert c.fetch.index == .Some(2) && pool.slots == 2
+    let changed = j.with_priority(0, .High)?
+    install_order(mut j, move changed)
+    assert peer.fetch.index == .Some(1) && c.fetch.index == .Some(2) && j.reserved == [96]
+    assert pool.reserved == 8
+}
+
+test "a mirror completes all tiers without borrowing an active piece" {
+    let j = priority_job()?
+    let plan = Priorities.build(j.meta, [1, 3, 2, 2, 2])?
+    install_order(mut j, move plan)
+    let pool = Pool {}
+    set_bit(mut j.reserved, 1, true)
+    let assert .Ready(b) = web_batch(mut j, mut pool)
+    assert b.first == 2 && b.pieces.len() == 1
+    let assert .Searching = web_batch(mut j, mut pool)
+    let assert .Ready(c) = web_batch(mut j, mut pool)
+    assert c.first == 4 && c.pieces.len() == 1
+    let assert .Searching = web_batch(mut j, mut pool)
+    let assert .Ready(d) = web_batch(mut j, mut pool)
+    assert d.first == 0 && d.pieces.len() == 1
+    let assert .Ready(pad) = web_batch(mut j, mut pool)
+    assert pad.first == 3 && pad.pieces.len() == 1
+    let assert .Skip = web_batch(mut j, mut pool)
+    assert pool.slots == 4 && pool.reserved == 16 && j.reserved == [248]
+    abandon_batch(mut pool, mut j, b)
+    let assert .Ready(retry) = web_batch(mut j, mut pool)
+    assert retry.first == 2
+}
+
+test "a plan edit invalidates only this job's stalled admissions and maintains its budget" {
+    provide { std.sys.Host } {
+        let e = Engine.open(std.sys.SocketAddr.localhost(0))?
+        defer { let _ = try e.close() }
+        let job = priority_job()?
+        job.saved_copy("/m.torrent", .Rehash)
+        let cost = job.cost
+        assert cost == job.meta.resident_cost() + "/m.torrent".len()
+        e.add(move job)?
+        let other = mirror_fixture()?
+        let invalid = Priorities.build(other.meta, [])?
+        assert (try e.set_priorities(0, move invalid)).is_err()
+        assert e.jobs[0].pick_epoch == 1
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        add_peer(mut e, .Tcp(move fd), std.sys.SocketAddr.localhost(9), .None, .Ready, 42, 0)
+        e.peers[0].job = .Some(0)
+        e.peers[0].data.fetch.available = full_bitmap(5)
+        e.peers[0].data.fetch.choked = false
+        e.pool.reserved = DOWNLOAD_LIMIT
+        assert assign(mut e.peers[0].data, mut e.jobs[0], mut e.pool, 1) == .Full
+        assert e.pool.waiter.is_some()
+        e.web.blocked = .Some(0)
+        web_wake(mut e.web, 0)
+        e.web.due = SECOND
+        let high = e.jobs[0].with_priority(3, .High)?
+        e.set_priorities(0, move high)?
+        assert e.metadata_bytes == cost + 268 && e.pool.repick && e.pool.waiter.is_none()
+        assert e.web.blocked.is_none() && e.web.waiting.get(0) && e.web.due == 0
+        e.pool.reserved = 0
+        assert assign(mut e.peers[0].data, mut e.jobs[0], mut e.pool, 2) == .Assigned
+        assert e.peers[0].data.fetch.index == .Some(4)
+        e.pool.waiter = .Some(WaitingPiece { token: 7, index: 1 })
+        e.web.blocked = .Some(8)
+        let low = e.jobs[0].with_priority(3, .Low)?
+        e.set_priorities(0, move low)?
+        assert e.pool.waiter.is_some() && e.web.blocked == .Some(8)
+        assert e.peers[0].data.fetch.index == .Some(4) && e.jobs[0].reserved == [8]
+        e.jobs[0].mode = .Seed
+        e.jobs[0].state = .Seeding
+        e.compact_seed(0)
+        assert e.jobs[0].order.is_none() && e.jobs[0].cost == e.metadata_bytes && e.metadata_bytes <= cost
+    }
+}
+
+test "a full legacy library admits default downloads and refuses only net growth" {
+    provide { std.sys.Host } {
+        let e = Engine.open(std.sys.SocketAddr.localhost(0))?
+        defer { let _ = try e.close() }
+        let job = priority_job()?
+        e.metadata_bytes = METADATA_LIMIT - job.cost
+        e.add(move job)?
+        let refused = e.jobs[0].with_priority(0, .High)?
+        assert !e.accepts_priorities(0, refused)
+        assert (try e.set_priorities(0, move refused)).is_err()
+        assert e.metadata_bytes == METADATA_LIMIT && e.jobs[0].order.is_none()
+        let high = e.jobs[0].with_priority(0, .High)?
+        let charge = order_cost(high)
+        e.metadata_bytes -= charge
+        e.set_priorities(0, move high)?
+        assert e.metadata_bytes == METADATA_LIMIT
+        let low = e.jobs[0].with_priority(0, .Low)?
+        e.set_priorities(0, move low)?
+        assert e.metadata_bytes == METADATA_LIMIT
+        let normal = e.jobs[0].with_priority(0, .Normal)?
+        e.set_priorities(0, move normal)?
+        assert e.metadata_bytes == METADATA_LIMIT - charge && e.jobs[0].order.is_none()
+    }
+}
+
+priv fn competing_peer(mut e: Engine, token: u64, offered: u8, job: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Poll.register_fd(mut e.poll, fd.borrow(), std.sys.Token { raw: token }, interests(false))?
+    let i = e.peers.len()
+    add_peer(mut e, .Tcp(move fd), std.sys.SocketAddr.localhost(9), .None, .Ready, token, 0)
+    e.peers[i].job = .Some(job)
+    e.peers[i].data.fetch.choked = false
+    e.peers[i].data.fetch.available = [offered]
+}
+
+test "an unrelated release and moved cursor do not cost a waiting peer its turn" {
+    provide { std.sys.Host } {
+        let e = Engine.open(std.sys.SocketAddr.localhost(0))?
+        defer { let _ = try e.close() }
+        e.add(priority_job()?)?
+        let other = mirror_fixture()?
+        other.web = WebDownload {}
+        other.id = other.meta.id()
+        e.add(move other)?
+        let plan = e.jobs[0].with_priority(0, .Low)?
+        e.set_priorities(0, move plan)?
+        competing_peer(mut e, 10, 64, 0)?
+        competing_peer(mut e, 11, 128, 1)?
+        e.pool.slots = PEER_LIMIT
+        assert assign(mut e.peers[0].data, mut e.jobs[0], mut e.pool, 1) == .Searching
+        assert assign(mut e.peers[0].data, mut e.jobs[0], mut e.pool, 1) == .Full
+        e.jobs[0].pick_epoch += 1
+        e.pool.slots -= 1
+        e.pick_cursor = 1
+        schedule_downloads(mut e, 2)
+        assert e.pool.waiter.is_some() && e.pool.repick && e.pool.slots == PEER_LIMIT - 1
+        assert e.peers[1].data.fetch.index.is_none()
+        schedule_downloads(mut e, 3)
+        assert e.peers[0].data.fetch.index == .Some(1) && e.pool.slots == PEER_LIMIT
+        assert e.peers[1].data.fetch.index.is_none()
+        let assert .Some(w) = e.pool.waiter
+        assert w.token == 11
+    }
+}
+
+test "a waiting mirror that changes tiers scans only one budget per engine tick" {
+    provide { std.sys.Host } {
+        let e = Engine.open(std.sys.SocketAddr.localhost(0))?
+        defer { let _ = try e.close() }
+        e.add(priority_job()?)?
+        let custom = e.jobs[0].with_priority(0, .Low)?
+        e.set_priorities(0, move custom)?
+        e.jobs[0].web.phase = .Waiting
+        web_wake(mut e.web, 0)
+        e.pool.reserved = DOWNLOAD_LIMIT
+        web_admit(mut e, 1)
+        assert e.jobs[0].web.search.priority == .Normal && e.web.blocked.is_none()
+        web_admit(mut e, 2)
+        assert e.web.blocked == .Some(0)
+        e.pool.reserved = 0
+        e.jobs[0].pick_epoch += 1
+        schedule_downloads(mut e, 3)
+        web_admit(mut e, 3)
+        assert e.ranges.is_empty() && e.pool.repick && e.web.blocked == .Some(0)
+        assert e.jobs[0].web.search.priority == .Normal
+        schedule_downloads(mut e, 4)
+        assert e.ranges.len() == 1 && e.ranges[0].batch.first == 1
+        assert e.web.blocked.is_none()
+    }
+}
+
+test "repeated HAVEs cannot keep a freed slot away from a waiting mirror" {
+    provide { std.sys.Host } {
+        let e = Engine.open(std.sys.SocketAddr.localhost(0))?
+        defer { let _ = try e.close() }
+        e.add(priority_job()?)?
+        let custom = e.jobs[0].with_priority(0, .Low)?
+        e.set_priorities(0, move custom)?
+        competing_peer(mut e, 10, 64, 0)?
+        e.pool.slots = PEER_LIMIT
+        schedule_downloads(mut e, 1)
+        schedule_downloads(mut e, 2)
+        assert e.pool.waiter.is_some()
+        e.jobs[0].web.phase = .Waiting
+        web_wake(mut e.web, 0)
+        web_admit(mut e, 3)
+        web_admit(mut e, 4)
+        assert e.web.blocked == .Some(0)
+        e.pool.slots -= 1
+        // Each genuinely new piece resets the peer's search before it
+        // reaches normal priority. Keep its original offer throughout.
+        let pieces: Vec<u8> = [0, 2, 3, 4]
+        for i in pieces {
+            let have: Vec<u8> = [4, 0, 0, 0, i]
+            assert ordinary_message(mut e.peers[0].data, mut e.jobs[0], have, mut e.pool, 5)?
+            schedule_downloads(mut e, 5)
+            assert e.pool.repick && e.web.blocked == .Some(0)
+        }
+        assert e.pool.waiter.is_none() && e.peers[0].data.fetch.index.is_none()
+        schedule_downloads(mut e, 6)
+        assert e.ranges.len() == 1 && e.ranges[0].batch.first == 1
+        assert e.pool.slots == PEER_LIMIT && e.web.blocked.is_none()
+        let assert .Some(w) = e.pool.waiter
+        assert w.token == 10 && w.index == 2
+    }
+}

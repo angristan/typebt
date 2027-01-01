@@ -1,5 +1,29 @@
 namespace typebtd
 
+test "priority saves restore prior memory on failure and fence a published change" {
+    for at in 2..=3 {
+        provide { std.sim.SimDisk() } {
+            provide { std.sys.SimFs } {
+                let lib = Library { state: "", allowed: "/data" }
+                lib.manifest.transfers.push(Entry {
+                    id: "x", digest: "x", root: "/data", mode: "download", connect: "",
+                    announce: false, paused: true, publishing: false
+                })
+                assert !std.json.encode(lib.manifest).contains("priorities")
+                lib.manifest.transfers[0].priorities = [1, 2]
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+                assert (try save_order(mut lib, 0, [1, 3])).is_err()
+                assert lib.manifest.transfers[0].priorities == [1, 2]
+                assert lib.unconfirmed == (at == 3)
+                if at == 3 {
+                    let visible = std.json.decode<Manifest>(std.sys.Fs.read_text("/session.json")?)?
+                    assert visible.transfers[0].priorities == [1, 3]
+                } else { assert !std.sys.Fs.exists("/session.json")? }
+            }
+        }
+    }
+}
+
 test "failed manifest sync before rename keeps the old visible generation" {
     provide { std.sim.SimDisk() } {
         provide { std.sys.SimFs } {

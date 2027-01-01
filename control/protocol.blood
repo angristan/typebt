@@ -12,6 +12,17 @@ pub struct Import {
     pub dht: str = ""
 }
 
+@derive(std.Json)
+pub struct PriorityChange {
+    pub index: u64
+    pub priority: str
+    pub version: str
+}
+
+pub fn import_route(path: str) -> bool {
+    path == "/v1/transfers" || path == "/v1/transfers/paused"
+}
+
 pub fn hex(s: str, length: u64) -> bool {
     if s.len() != length { return false }
     for i in 0..s.len() {

@@ -200,7 +200,14 @@ dialog code{display:block;font:var(--xs)/1.5 var(--mono);color:var(--secondary);
 .file-rows{padding:0;margin:6px 0 0;list-style:none;font-size:var(--sm)}
 .file-rows li{display:grid;grid-template-columns:minmax(0,1fr) max-content;align-items:center;gap:8px;padding-block:7px;border-bottom:1px solid var(--line)}
 .file-rows small{display:block;color:var(--muted);font-size:var(--xs)}
-.file-rows li span:last-child{color:var(--secondary)}
+.file-rows li span:nth-child(2){color:var(--secondary)}
+.file-rows li:has(select){grid-template-columns:minmax(0,1fr) max-content max-content}
+.file-rows select{font:inherit;color:var(--ink);background:var(--well);border:1px solid var(--split);border-radius:var(--r);height:30px;padding-inline:6px}
+.file-rows select[aria-disabled=true]{color:var(--muted);pointer-events:none}
+@media(max-width:760px){
+  .file-rows li:has(select){grid-template-columns:minmax(0,1fr) max-content;gap:2px 8px}
+  .file-rows select{grid-area:1/2/3/3;height:38px;font-size:var(--label)}
+}
 .track.down{fill:var(--req)}
 .track{background:var(--well)}
 .trace-head #age{min-width:55px}

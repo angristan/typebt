@@ -50,8 +50,10 @@ function visible(){
 function integers(obj,keys){
   return keys.every(k=>Number.isSafeInteger(obj[k]) && obj[k]>=0);
 }
-function validFiles(files){
-  return Array.isArray(files)&&files.every(f=>typeof f.path==='string'&&typeof f.padding==='boolean'&&integers(f,['offset','length']));
+const priorities=['low','normal','high'];
+function validFiles(files,version){
+  return Array.isArray(files)&&files.every(f=>typeof f.path==='string'&&typeof f.padding==='boolean'&&integers(f,['offset','length'])&&
+    (version&&!f.padding&&f.length?priorities.includes(f.priority):f.priority===undefined));
 }
 function validIO(io){
   return io&&integers(io,['pending_bytes','buffered_bytes','pending_proofs','reads','unread_bytes','writes','uncommitted_bytes'])&&
@@ -86,7 +88,9 @@ function transfer(t){
       (p.protocol===undefined||['v1','v2'].includes(p.protocol))&&
       ['utp_rtt_us','utp_window','retransmissions','pending_bytes'].every(k=>p[k]===undefined||integers(p,[k]))&&
       typeof p.interested==='boolean'&&typeof p.unchoked==='boolean'&&integers(p,['pending','up_rate','down_rate','uploaded','downloaded']))||
-    !validFiles(t.files)||t.files.length!==(t.files_deferred===true?0:Math.min(t.file_count,128)))
+    (t.priority_version!==undefined&&(typeof t.priority_version!=='string'||!/^[a-f0-9]{16}$/.test(t.priority_version)||
+      t.file_count<2||t.state==='seeding'))||
+    !validFiles(t.files,t.priority_version)||t.files.length!==(t.files_deferred===true?0:Math.min(t.file_count,128)))
     throw Error('Invalid transfer');
   return {...t,title:t.name,up:t.up_rate,down:t.down_rate,paused:t.state==='paused',
     kind:t.file_count>1?'folder':/\.iso$/i.test(t.name)?'disc':'file',
@@ -97,7 +101,9 @@ function transfer(t){
 // Keep only chart fields. Each time bin takes its newest actual observation.
 // Missing seconds never contribute to totals, scales or readouts.
 const traces=new Map();
-let readOnly=null;
+// A successful edit can precede publication of the new priority version.
+const stalePriorities=new Map();
+let readOnly=null,pausedImport=false;
 function accept(snapshot){
   if(typeof snapshot.read_only!=='boolean')throw Error('Missing access mode');
   if(!integers(snapshot,['sequence','observed_ms'])||snapshot.observed_ms>8640000000000000)
@@ -106,7 +112,11 @@ function accept(snapshot){
   const ids=new Set(next.map(t=>t.id));
   if(ids.size!==next.length)throw Error('Duplicate hash');
   if(snapshot.sequence<sequence||snapshot.observed_ms<observed)traces.clear();
+  for(const id of stalePriorities.keys())if(!ids.has(id))stalePriorities.delete(id);
+  for(const t of next)if(stalePriorities.has(t.id)&&stalePriorities.get(t.id)!==t.priority_version)
+    stalePriorities.delete(t.id);
   readOnly=snapshot.read_only;
+  pausedImport=snapshot.paused_import===true;
   sequence=snapshot.sequence;
   observed=snapshot.observed_ms;
   data=next;

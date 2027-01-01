@@ -19,6 +19,8 @@ priv enum Msg {
     WebSeed
     Dht(str)
     Mode(bool)
+    StartPaused
+    Priority(str, Priority)
     Page(u64)
     Submit
     Change(str, str)
@@ -54,6 +56,7 @@ priv struct State {
     web_seed: bool = false
     dht: str = ""
     seed: bool = true
+    start_paused: bool = false
     viewer: bool = false
     online: bool = false
     connection: str = "Connecting…"
@@ -156,17 +159,37 @@ priv fn accept(mut s: State, move snap: Snapshot, now: u64) {
     if at != s.data.observed_ms || s.last_change == 0 { s.last_change = now }
     if s.viewer { snap.read_only = true }
     if snap.read_only {
+        s.start_paused = false
         s.queued = .None
         clear_discovery(mut s)
         if is_magnet(s) { s.metadata = "" }
         if s.panel is .AddForm || s.panel is .Confirm { s.panel = .Activity }
     }
+    let previous = selected_version(s)
     s.data = move snap
     reorder(mut s)
     reconcile(mut s)
-    if s.queued is .Some(req) && req.path != "transfers" && !req.path.starts_with("transfers/${s.selected}/") {
+    if previous != selected_version(s) {
+        s.generation += 1
+        s.page_error = ""
+    }
+    // Small sessions can resume sending the first page inline. Detach any
+    // old file request, but let the worker finish before sending another one.
+    if s.offset == 0 && (s.page.is_some() || !s.page_error.is_empty() || s.fetching.is_some()) {
+        for t in s.data.transfers {
+            if t.id == s.selected && !t.files.is_empty() {
+                s.page = .None
+                s.page_error = ""
+                s.fetching = .None
+                break
+            }
+        }
+    }
+    if s.queued is .Some(req) && !can_dispatch(s, req) {
+        s.notice = if req.path == "transfers/paused" { "Paused import is unavailable. Nothing was added." }
+            else if req.priority_version.is_some() { "File selection or priorities changed. Edit cancelled." }
+            else { "Selection changed. Action cancelled." }
         s.queued = .None
-        s.notice = "Selection changed. Action cancelled."
     }
     s.online = now - s.last_change < 5_000_000_000
     s.connection = if s.online { "" } else { "Snapshot unchanged. Retrying…" }
@@ -254,6 +277,10 @@ priv fn validate_import(s: State, metadata: str) -> Option<InvalidField> {
 
 priv fn submit_import(mut s: State) -> Option<InvalidField> {
     if !writable(s) || !(s.panel is .AddForm) { return .None }
+    if s.start_paused && (s.seed || !s.data.paused_import) {
+        s.notice = "Paused import is unavailable. Nothing was added."
+        return .None
+    }
     let magnet = is_magnet(s)
     let metadata = if magnet { magnet_topics(s.metadata) } else { s.metadata.clone() }
     if validate_import(s, metadata) is .Some(field) {
@@ -276,7 +303,8 @@ priv fn submit_import(mut s: State) -> Option<InvalidField> {
         return .Some(if s.root.len() >= s.metadata.len() { InvalidField.Root } else { InvalidField.Metadata })
     }
     s.notice = ""
-    s.queued = .Some(Request { path: "transfers", body: move body })
+    let path = if s.start_paused { "transfers/paused" } else { "transfers" }
+    s.queued = .Some(Request { path: move path, body: move body })
     .None
 }
 
@@ -305,12 +333,60 @@ priv fn reset_page(mut s: State, offset: u64) {
     s.page_error = ""
 }
 
+priv fn selected_version(s: State) -> Option<str> {
+    for t in s.data.transfers { if t.id == s.selected { return t.priority_version.clone() } }
+    .None
+}
+
+// Retain the old rows while refreshing so the native scroll range stays intact.
+// A retained page cannot supply a priority or an index for a new revision.
+priv fn page_current(t: Transfer, page: FilePage) -> bool {
+    page.priority_version == t.priority_version && page.file_count == t.file_count
+}
+
 priv fn need_page(s: State) -> bool {
-    if !s.online || !(s.panel is .Files) || s.page.is_some() || !s.page_error.is_empty() { return false }
+    if !s.online || !(s.panel is .Files) || !s.page_error.is_empty() { return false }
     for t in s.data.transfers {
-        if t.id == s.selected { return s.offset < t.file_count && (s.offset > 0 || t.files_deferred || t.files.is_empty()) }
+        if t.id != s.selected || s.offset >= t.file_count { continue }
+        if s.offset == 0 && !t.files.is_empty() { return false }
+        if s.page is .Some(page) { return !page_current(t, page) }
+        return true
     }
     false
+}
+
+priv fn priority_target(files: [Entry], index: u64, priority: str) -> bool {
+    if index >= files.len() { return false }
+    let f = files[index]
+    f.length > 0 && !f.padding && f.priority is .Some(current) && current != priority
+}
+
+priv fn set_priority(mut s: State, id: str, change: Priority) {
+    if !writable(s) || !(s.panel is .Files) || s.selected != id || change.index < s.offset ||
+        !valid_priority(change.priority) { return }
+    for t in s.data.transfers {
+        if t.id != id || change.index >= t.file_count { continue }
+        let .Some(version) = t.priority_version else { return }
+        if version != change.version { return }
+        let index = change.index - s.offset
+        if s.offset == 0 && !t.files.is_empty() {
+            if !priority_target(t.files, index, change.priority) { return }
+        } else {
+            let .Some(page) = s.page else { return }
+            if page.offset != s.offset || !page_current(t, page) || !priority_target(page.files, index, change.priority) { return }
+        }
+        s.queued = .Some(Request {
+            path: "transfers/$id/priority", body: std.json.encode(change), priority_version: t.priority_version.clone()
+        })
+        return
+    }
+}
+
+priv fn can_dispatch(s: State, req: Request) -> bool {
+    if req.path == "transfers" { return true }
+    if req.path == "transfers/paused" { return s.data.paused_import }
+    if !req.path.starts_with("transfers/${s.selected}/") { return false }
+    req.priority_version.is_none() || req.priority_version == selected_version(s)
 }
 
 priv fn writable(s: State) -> bool { !s.data.read_only && s.online && !s.writing && s.queued.is_none() }
@@ -322,6 +398,7 @@ priv fn update(mut s: State, move msg: Msg) {
         if s.writing { return }
         s.queued = .None
         if s.panel is .AddForm {
+            s.start_paused = false
             clear_discovery(mut s)
             if is_magnet(s) { s.metadata = "" }
         }
@@ -335,7 +412,9 @@ priv fn update(mut s: State, move msg: Msg) {
             s.reveal = true
         }
         .Find => ()
-        .Page(offset) => if s.panel is .Files { reset_page(mut s, offset) }
+        .Page(offset) => if s.panel is .Files {
+            if offset == s.offset { s.page_error = "" } else { reset_page(mut s, offset) }
+        }
         .Dismiss => s.notice = ""
         .Search(q) => { s.search = move q; reconcile(mut s); s.reveal = true }
         .Filter(f) => { s.filter = move f; reconcile(mut s); s.reveal = true }
@@ -367,8 +446,13 @@ priv fn update(mut s: State, move msg: Msg) {
         .Dht(addr) => if s.panel is .AddForm && !s.data.read_only { s.dht = move addr }
         .Mode(seed) => {
             s.seed = seed
-            if seed { s.web_seed = false }
+            if seed { s.web_seed = false; s.start_paused = false }
         }
+        .StartPaused => if s.panel is .AddForm && writable(s) && !s.seed && (s.data.paused_import || s.start_paused) {
+            s.start_paused = !s.start_paused
+            s.notice = ""
+        }
+        .Priority(id, change) => set_priority(mut s, id, change)
         .Submit => { let _ = submit_import(mut s) }
         .Change(id, action) => {
             if !writable(s) || s.selected != id { return }

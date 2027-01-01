@@ -188,9 +188,14 @@ function reasonBody(t){
     <div class="io-observation">${workDetails(t)}</div>
     <button class="link with-icon" data-jump="${target}">${action}${icon('right',15)}</button></div>`;
 }
+function filePriority(f,index,version){
+  if(!f.priority)return '';
+  return `<select aria-label="Priority for ${esc(f.path)}" data-priority="${index}" data-version="${version}" data-value="${f.priority}">
+    ${priorities.map(value=>`<option value="${value}">${value[0].toUpperCase()+value.slice(1)}</option>`).join('')}
+  </select>`;
+}
 function filesBody(t){
-  const offset=filePage?.offset??0;
-  const files=filePage?filePage.files:t.files;
+  const {offset,files,error,ready,version}=filePage;
   const size=128;
   const end=Math.min(offset+size,t.file_count);
   const step=(title,index,disabled=false)=>`<button class="control" data-offset="${index}" ${disabled||!online?'disabled':''}>${title}</button>`;
@@ -199,16 +204,17 @@ function filesBody(t){
       <span>${bytes(t.verified_bytes)} of ${bytes(t.size)} · ${progress(t)}</span></div>
     ${meter(t)}
     ${t.reused_pieces===undefined?'':`<p class="checkpoint">Reused ${count(t.reused_pieces)} ${t.reused_pieces===1?'piece':'pieces'} (${bytes(t.reused_bytes)}) from checkpoint.</p>`}
+    ${version?'<p class="checkpoint">Priority changes download order. All files still download. Verified pieces and work in progress are kept.</p>':''}
     ${t.file_count>size?`<div class="file-nav"><span role="status">Files ${count(offset+1)}–${count(end)} of ${count(t.file_count)}</span>
       ${step('Previous',Math.max(0,offset-size),!offset)}
       ${step('Next',end,end>=t.file_count)}</div>`:''}
-    ${filePage?.error?`<p role="alert">${esc(filePage.error)} ${step('Retry',offset)}</p>`:
-      !files?'<p role="status">Loading files…</p>':
-      !files.length&&t.file_count?'<p>Reconnect to load files.</p>':
+    <div role="status">${error?`<p role="alert">${esc(error)} ${step('Retry',offset)}</p>`:
+      ready&&!stalePriorities.has(t.id)?'':`<p>${!online?'Reconnect to load files.':files?'Refreshing files…':'Loading files…'}</p>`}</div>
+    ${!files?'':
       !files.length?'<p>No files reported.</p>':
-      `<ul class="file-rows">${files.map(f=>`<li><span><bdi>${esc(f.path)}</bdi>
+      `<ul class="file-rows">${files.map((f,i)=>`<li><span><bdi>${esc(f.path)}</bdi>
         <small>${f.padding?'Padding · ':''}Offset ${count(f.offset)} B</small></span>
-        <span title="${f.length} bytes">${bytes(f.length)}</span></li>`).join('')}</ul>`}
+        <span title="${f.length} bytes">${bytes(f.length)}</span>${filePriority(f,offset+i,version)}</li>`).join('')}</ul>`}
   </div>`;
 }
 function peerTransport(p){
