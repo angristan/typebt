@@ -1,0 +1,166 @@
+namespace session
+
+// Observations share the same monotonic time grid. Counts include traffic
+// from peers that arrived and departed between observations. Store only
+// intervals with traffic on the job and live gauges on the shared frame.
+priv const HISTORY_MS: u64 = 60_000
+
+@derive(std.Json)
+pub struct ActivityHistory {
+    pub id: str
+    pub action_version: str
+    pub observed_ms: u64
+    pub samples: Vec<ActivitySample>
+}
+
+@derive(std.Json)
+pub struct ActivitySample {
+    pub age_ms: u64
+    pub elapsed_ms: u64
+    pub peers: u64
+    pub interested: u64
+    pub unchoked: u64
+    pub requests: u64
+    pub uploaded: u64
+    pub downloaded: u64
+    pub up_rate: u64
+    pub down_rate: u64
+    pub pending: u64
+    pub pending_bytes: u64
+    pub reads: u64
+    pub unread_bytes: u64
+    pub upload_limited: bool
+    pub interface_held: bool
+}
+
+@derive(Copy, Eq)
+priv struct ActivityCounters {
+    requests: u64 = 0
+    uploaded: u64 = 0
+    downloaded: u64 = 0
+}
+
+@derive(Copy)
+priv struct ActivityDelta {
+    at_ms: u64
+    counts: ActivityCounters
+}
+
+priv struct ActivityRow {
+    generation: u64
+    peers: u64 = 0
+    interested: u64 = 0
+    unchoked: u64 = 0
+    pending: u64 = 0
+    pending_bytes: u64 = 0
+    reads: u64 = 0
+    unread_bytes: u64 = 0
+    upload_limited: bool = false
+}
+
+priv struct ActivityFrame {
+    start_ms: u64
+    at_ms: u64
+    next_generation: u64
+    held: bool
+    rows: Vec<ActivityRow> = []
+}
+
+priv struct ActivityLog {
+    last: Option<u64> = .None
+    frames: std.VecDeque<ActivityFrame> = std.VecDeque.new()
+}
+
+priv fn record_traffic(mut j: Job, at_ms: u64) {
+    if j.created_ms >= at_ms { return }
+    let totals = ActivityCounters {
+        requests: j.requests, uploaded: j.rates.uploaded, downloaded: j.rates.downloaded
+    }
+    let last = j.history_totals
+    if totals == last && j.traffic.is_empty() { return }
+    while j.traffic.front() is .Some(old) && at_ms - old.at_ms >= HISTORY_MS {
+        let _ = j.traffic.pop_front()
+    }
+    if totals == last {
+        // Release the backing store when a previously busy seed goes quiet.
+        if j.traffic.is_empty() { j.traffic = std.VecDeque.new() }
+        return
+    }
+    j.traffic.push_back(ActivityDelta { at_ms, counts: ActivityCounters {
+        requests: totals.requests - last.requests, uploaded: totals.uploaded - last.uploaded,
+        downloaded: totals.downloaded - last.downloaded
+    } })
+    j.history_totals = totals
+}
+
+priv fn record_frame(mut log: ActivityLog, mut jobs: Vec<Job>, next_generation: u64, o: Observations, start: u64) {
+    let at_ms = o.now / 1_000_000
+    while log.frames.front() is .Some(old) && at_ms - old.at_ms >= HISTORY_MS {
+        let _ = log.frames.pop_front()
+    }
+    let frame = ActivityFrame { start_ms: start / 1_000_000, at_ms, next_generation, held: o.held }
+    // A generation here owns a ready peer or an in-progress cache fill:
+    // at most PEER_LIMIT + FILL_LIMIT rows, independent of turnover.
+    let keys = o.live.keys_view()
+    let values = o.live.values_view()
+    for i in 0..keys.len() {
+        let a = values[i]
+        if a.connected == 0 && a.io.reads == 0 { continue }
+        frame.rows.push(ActivityRow {
+            generation: keys[i], peers: a.connected, interested: a.interested, unchoked: a.unchoked,
+            pending: a.pending, pending_bytes: a.io.pending_bytes, reads: a.io.reads,
+            unread_bytes: a.io.unread_bytes, upload_limited: a.upload_limited
+        })
+    }
+    for j in mut jobs { record_traffic(mut j, at_ms) }
+    log.frames.push_back(move frame)
+    log.last = .Some(o.now)
+}
+
+/// Call when starting the daemon and after polling. Never manufacture
+/// observations for missed deadlines or force a poll for a history reader.
+pub fn Engine.record_activity(mut e: Engine, now: u64) {
+    let .Some(last) = e.history.last else {
+        e.history.last = .Some(now)
+        return
+    }
+    if now < last || now - last < SECOND { return }
+    let batch = e.observations(now, false)
+    record_frame(mut e.history, mut e.jobs, e.next_generation, batch, last)
+}
+
+priv fn observation(f: ActivityFrame, j: Job, now_ms: u64, counts: ActivityCounters) -> ActivitySample {
+    let row = for value in f.rows {
+        if value.generation == j.generation { break value.clone() }
+    } else {
+        ActivityRow { generation: j.generation }
+    }
+    let elapsed_ms = f.at_ms - std.num.max(f.start_ms, j.created_ms)
+    ActivitySample {
+        age_ms: now_ms - f.at_ms, elapsed_ms, interface_held: f.held,
+        peers: row.peers, interested: row.interested, unchoked: row.unchoked,
+        requests: counts.requests, uploaded: counts.uploaded, downloaded: counts.downloaded,
+        up_rate: std.sys.telemetry_mul_div(counts.uploaded, 1000, elapsed_ms),
+        down_rate: std.sys.telemetry_mul_div(counts.downloaded, 1000, elapsed_ms),
+        pending: row.pending, pending_bytes: row.pending_bytes, reads: row.reads,
+        unread_bytes: row.unread_bytes, upload_limited: row.upload_limited
+    }
+}
+
+/// Merge two ordered queues of at most sixty entries. Only frames from
+/// the current transfer generation count, even for a same-hash reimport.
+pub fn Engine.activity_history(e: Engine, j: Job, now: u64) -> Vec<ActivitySample> {
+    let now_ms = now / 1_000_000
+    let rows = Vec.with_capacity<ActivitySample>(e.history.frames.len())
+    let index: u64 = 0
+    for i in 0..e.history.frames.len() {
+        let assert .Some(f) = e.history.frames.get(i)
+        if j.generation >= f.next_generation || j.created_ms >= f.at_ms ||
+            now_ms < f.at_ms || now_ms - f.at_ms >= HISTORY_MS { continue }
+        while j.traffic.get(index) is .Some(d) && d.at_ms < f.at_ms { index += 1 }
+        let counts = if j.traffic.get(index) is .Some(d) && d.at_ms == f.at_ms { d.counts }
+            else { ActivityCounters {} }
+        rows.push(observation(f, j, now_ms, counts))
+    }
+    rows
+}

@@ -150,6 +150,11 @@ priv fn route(mut s: Server, mut lib: Library, mut e: session.Engine,
             }
             return change(mut lib, mut e, parts[3], parts[4], version)
         }
+        if parts[4] == "history" {
+            let .Some(index) = e.find(parts[3]) else { return problem(404, "Unknown transfer.") }
+            let observed = std.num.max(0, std.sys.Clock.wall().ns / 1_000_000).to_u64()
+            return activity_history(e, e.jobs[index], observed, std.sys.Clock.now())
+        }
         if parts[4].starts_with("files?offset=") {
             let at = std.num.parse_u64(parts[4][13..].clone()) catch {
                 std.Malformed { .. } | std.Overflow { .. } => return problem(400, "Invalid offset.")
@@ -262,6 +267,7 @@ priv fn process(mut s: Server, mut lib: Library, mut e: session.Engine)
     needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, swarmnet.Device }
     fails { std.sys.IoError } {
     let now = std.sys.Clock.now()
+    e.record_activity(now)
     for k in 0..e.notifications.len() {
         let key = e.notifications[k]
         if key <= 1 {

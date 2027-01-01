@@ -147,40 +147,184 @@ priv fn value(p: Point, lane: u64) -> u64 {
         0 => p.peers
         1 => p.interested
         2 => p.down
-        _ => p.up
+        3 => p.up
+        _ => p.requests
     }
 }
 
-priv fn chart(s: State, t: Transfer, compact: bool, mut v: ui.View<Msg>) {
-    let labels: [str; 4] = ["Peers", "Interested", "Down", "Up"]
-    let colors: [u32; 4] = [s.colors.track, s.colors.want, s.colors.down, s.colors.up]
-    let readings: [u64; 4] = [t.peers, t.interested, t.down_rate, t.up_rate]
+priv fn peak_for(points: [Point], lane: u64) -> u64 {
+    let peak: u64 = 1
+    for p in points {
+        let n = if lane < 2 { std.num.max(p.peers, p.interested) } else { value(p, lane) }
+        peak = std.num.max(peak, n)
+    }
+    peak
+}
+
+// Plot monotonic ages directly. Wall time can jump or fall below the oldest
+// sample's age, and a delayed observation represents only one measured point.
+priv fn chart_points(s: State) -> Vec<Point> {
+    let points: Vec<Point> = []
+    if s.activity.history is .Some(h) {
+        for p in h.samples {
+            points.push(Point { at: p.age_ms, peers: p.peers, interested: p.interested,
+                down: p.down_rate, up: p.up_rate, requests: p.requests, sent: p.uploaded > 0, received: p.downloaded > 0 })
+        }
+    } else if !advertised(s) {
+        for p in s.history {
+            let slot = s.data.observed_ms / 1000 - p.at / 1000
+            if slot < 60 { points.push(Point { at: slot * 1000, peers: p.peers, interested: p.interested, down: p.down, up: p.up }) }
+        }
+    }
+    points
+}
+
+priv fn coverage(s: State, count: u64) -> str {
+    let unit = if count == 1 { "sample" } else { "samples" }
+    if !advertised(s) { return "Local · $count $unit in 60 s" }
+    if !s.online || s.activity.failed { return "Daemon history unavailable · retrying" }
+    if s.activity.history.is_none() { return "Loading daemon history…" }
+    if count == 0 { return "Daemon · no samples in 60 s" }
+    let partial = if count < 60 { " · partial" } else { "" }
+    "Daemon · $count $unit in 60 s$partial"
+}
+
+priv fn lane_active(p: Point, lane: u64) -> bool {
+    value(p, lane) > 0 || lane == 2 && p.received || lane == 3 && p.sent
+}
+
+priv fn lane_text(p: Point, lane: u64) -> str {
+    let n = value(p, lane)
+    if lane != 2 && lane != 3 { return "$n" }
+    if n == 0 && lane_active(p, lane) { return "<1 B/s" }
+    rate(n)
+}
+
+priv fn history_detail(s: State) -> str {
+    let .Some(h) = s.activity.history else { return "" }
+    if h.samples.is_empty() { return "" }
+    for p in h.samples {
+        if p.age_ms / 1000 != s.activity.seconds_ago { continue }
+        let text = "${p.elapsed_ms} ms interval · ${p.unchoked} unchoked · ${bytes(p.pending_bytes)} queued"
+        if p.reads > 0 {
+            let unit = if p.reads == 1 { "read" } else { "reads" }
+            text.push(" · ${p.reads} $unit (${bytes(p.unread_bytes)} left)")
+        }
+        if p.upload_limited { text.push(" · Upload limited") }
+        if p.interface_held { text.push(" · Interface held") }
+        return text
+    }
+    if s.activity.seconds_ago == 0 {
+        return "No sample this second. Latest: ${age(h.samples[h.samples.len() - 1].age_ms)} ago."
+    }
+    "No sample in this second."
+}
+
+// All five lanes share one pointer target and one tab stop. A drag can
+// cross rows; the selected second stays relative to the newest observation.
+priv fn scrubber(mut v: ui.View<Msg>, seconds: u64, text: str) {
+    let action = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    v.button_box("scrub", "", .Fill, .Fill, action, .Scrub(0))
+    v.describe_label("Transfer activity. Upload requests per interval. Left and right change the second. End returns to now. $text")
+    v.describe_range((59 - seconds).to_f32(), 0.0, 59.0, true, true)
+    v.on_drag { event =>
+        if event.kind is .Cancel { return .None }
+        let index = std.num.min(59, (event.ratio_x() * 60.0).to_u64())
+        .Some(.Scrub(59 - index))
+    }
+    v.on_key(.Left, ui.Mods {}, .Scrub(std.num.min(seconds + 1, 59)))
+    v.on_key(.Right, ui.Mods {}, .Scrub(if seconds == 0 { 0 } else { seconds - 1 }))
+    v.on_key(.Home, ui.Mods {}, .Scrub(59))
+    v.on_key(.End, ui.Mods {}, .Scrub(0))
+}
+
+priv fn chart(s: State, compact: bool, mut v: ui.View<Msg>) {
+    let labels: [str; 5] = ["Connected", "Interested", "Down", "Up", "Requests"]
+    let colors: [u32; 5] = [s.colors.track, s.colors.want, s.colors.down, s.colors.up, s.colors.check]
+    let points = chart_points(s)
+    let daemon = advertised(s)
     let width = std.f32.max(90.0, v.width() - 838.0)
-    let height: f32 = if compact { 21.0 } else { 24.0 }
-    v.col("history", ui.Box { gap: if compact { 3.0 } else { 7.0 } }) { mut v =>
-        for i in 0..4 {
-            let peak: u64 = 1
-            for p in s.history { peak = std.num.max(peak, value(p, i)) }
-            v.row(labels[i], ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                cell(mut v, "label", labels[i], 78.0, s.colors.muted)
-                v.canvas("plot", ui.Size { w: width, h: height }) { mut c, _time =>
-                    let line = ui.canvas.StrokeStyle { width: 1.0, ink: rgb(s.colors.line) }
-                    c.line(pt(0.0, height - 1.0), pt(width, height - 1.0), line)
-                    let dx = width / 60.0
-                    for p in s.history {
-                        let age = s.data.observed_ms / 1000 - p.at / 1000
-                        if age >= 60 || value(p, i) == 0 { continue }
-                        let x = width - (age.to_f32() + 0.5) * dx
-                        let h = (height - 3.0) * value(p, i).to_f32() / peak.to_f32()
-                        c.line(pt(x, height - 1.0), pt(x, height - 2.0 - h), ui.canvas.StrokeStyle { width: dx * 0.8, ink: rgb(colors[i]) })
-                    }
-                }
-                label(mut v, if i < 2 { "${readings[i]}" } else { rate(readings[i]) }, 13.0, if i >= 2 && readings[i] == 0 { s.colors.muted } else { s.colors.ink }, true)
+    let height: f32 = if daemon { 19.0 } else if compact { 21.0 } else { 24.0 }
+    let lanes: Vec<u64> = if daemon { [0, 1, 4, 2, 3] } else { [0, 1, 2, 3] }
+    let gap: f32 = if daemon { 2.0 } else if compact { 3.0 } else { 5.0 }
+    let count = points.len()
+    let seconds = s.activity.seconds_ago
+    let selected: Option<Point> = for p in points {
+        if p.at / 1000 == seconds { break .Some(p) }
+    } else { .None }
+    let stamp = if !daemon { "Latest" } else if selected is .Some(p) { "${age(p.at)} ago" }
+        else if seconds == 0 { "Now" } else { "$seconds s ago" }
+    let note = history_detail(s)
+    v.col("history", ui.Box { gap }) { mut v =>
+        v.row("coverage", ui.Box { justify: .SpaceBetween }) { mut v =>
+            label(mut v, coverage(s, count), 12.0, if s.activity.failed { s.colors.alert } else { s.colors.muted })
+            if count > 0 {
+                cell(mut v, "latest", stamp, if width < 200.0 { 80.0 } else { 115.0 }, s.colors.muted, 12.0)
             }
         }
-        v.row("time", ui.Box { pad: ui.Insets.xy(88.0, 0.0), justify: .SpaceBetween }) { mut v =>
-            label(mut v, "60s ago", 12.0, s.colors.muted)
-            label(mut v, "Latest", 12.0, s.colors.muted)
+        v.row("lanes", ui.Box { gap: 10.0 }) { mut v =>
+            v.col("labels", ui.Box { w: .fixed(78.0), gap }) { mut v =>
+                for i in lanes {
+                    v.row(labels[i], ui.Box { h: .fixed(height), align: .Center }) { mut v =>
+                        label(mut v, labels[i], 13.0, s.colors.muted)
+                    }
+                }
+            }
+            let size = lanes.len().to_f32() * (height + gap) - gap
+            v.stack("plot", ui.Box { w: .fixed(width), h: .fixed(size) }) { mut v =>
+                if daemon && count > 0 {
+                    let description = stamp.clone()
+                    if selected is .Some(p) {
+                        for i in lanes { description.push(", ${labels[i]} ${lane_text(p, i)}") }
+                    }
+                    scrubber(mut v, seconds, "$description. $note")
+                }
+                v.col("series", ui.Box { gap }) { mut v =>
+                    v.decorative()
+                    for i in lanes {
+                        let peak = peak_for(points, i)
+                        v.canvas_static(labels[i], ui.Size { w: width, h: height }) { mut c =>
+                            let line = ui.canvas.StrokeStyle { width: 1.0, ink: rgb(s.colors.line) }
+                            c.line(pt(0.0, height - 1.0), pt(width, height - 1.0), line)
+                            let dx = width / 60.0
+                            for p in points {
+                                let x = width - ((p.at / 1000).to_f32() + 0.5) * dx
+                                let h = if lane_active(p, i) {
+                                    std.f32.max(1.5, (height - 4.0) * value(p, i).to_f32() / peak.to_f32())
+                                } else { 0.0 }
+                                // A short baseline tick records zero; gaps have no ink.
+                                c.line(pt(x, height - 1.0), pt(x, height - 3.0 - h),
+                                    ui.canvas.StrokeStyle { width: dx * 0.8, ink: rgb(colors[i]) })
+                            }
+                            if seconds != 0 && count > 0 {
+                                let x = width - (seconds.to_f32() + 0.5) * dx
+                                c.line(pt(x, 0.0), pt(x, height), ui.canvas.StrokeStyle { width: 1.0, ink: rgb(s.colors.ink) })
+                            }
+                        }
+                    }
+                }
+            }
+            v.col("values", ui.Box { gap }) { mut v =>
+                for i in lanes {
+                    v.row(labels[i], ui.Box { h: .fixed(height), align: .Center }) { mut v =>
+                        let text = if selected is .Some(p) { lane_text(p, i) } else { "—" }
+                        let active = selected is .Some(p) && lane_active(p, i)
+                        label(mut v, text, 13.0, if active { s.colors.ink } else { s.colors.muted }, true)
+                    }
+                }
+            }
+        }
+        v.row("time", ui.Box {}) { mut v =>
+            v.rect("offset", ui.Box { w: .fixed(88.0) })
+            v.row("axis", ui.Box { w: .fixed(width), justify: .SpaceBetween }) { mut v =>
+                label(mut v, "60 s ago", 12.0, s.colors.muted)
+                if daemon && width >= 300.0 { label(mut v, "Upload requests per interval", 12.0, s.colors.muted) }
+                label(mut v, if s.online && (!daemon || s.activity.history.is_some()) { "Now" } else { "Last" }, 12.0, s.colors.muted)
+            }
+        }
+        if !note.is_empty() {
+            let st = v.style(ui.Style { color: .Some(rgb(s.colors.muted)), font: font(12.0, false) })
+            v.text_box("note", note, .Fill, .Hug, st)
         }
     }
 }
@@ -258,7 +402,7 @@ priv fn activity(s: State, t: Transfer, mut v: ui.View<Msg>) {
                 v.button_box("inspect", "$name  →", .Hug, .fixed(24.0), link, .Open(move panel))
             }
         }
-        chart(s, t, compact, mut v)
+        chart(s, compact, mut v)
     }
     if !work.is_empty() {
         let style = v.style(ui.Style { color: .Some(rgb(s.colors.ink)), font: font(12.0, true) })

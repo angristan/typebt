@@ -15,6 +15,7 @@ priv struct Command {
 priv fn command(args: [str]) -> Command needs { std.sys.Fs, std.sys.Stdio } fails { Usage, std.sys.IoError } {
     let cmd = Command { path: "/v1/snapshot" }
     let i: u64 = 1
+    let history = args[0] == "history"
     let add = args[0] == "add"
     let offset: Option<u64> = .None
     let version = ""
@@ -36,10 +37,10 @@ priv fn command(args: [str]) -> Command needs { std.sys.Fs, std.sys.Stdio } fail
             cmd.post = true
             i = 4
         }
-    } else if control.action(args[0]) {
+    } else if history || control.action(args[0]) {
         if args.len() < 2 || !control.transfer_id(args[1]) { fail Usage {} }
         cmd.path = "/v1/transfers/${args[1]}/${args[0]}"
-        cmd.post = true
+        cmd.post = !history
         i = 2
     } else if args[0] == "limits" {
         cmd.path = "/v1/limits"
@@ -48,10 +49,11 @@ priv fn command(args: [str]) -> Command needs { std.sys.Fs, std.sys.Stdio } fail
     } else if args[0] != "status" { fail Usage {} }
     while i < args.len() {
         match args[i] {
-            "--json" if args[0] != "metrics" => cmd.json = true
-            "--viewer" if !cmd.post => cmd.viewer = true
+            "--json" if args[0] != "metrics" && !(history && cmd.json) => cmd.json = true
+            "--viewer" if !cmd.post && !(history && cmd.viewer) => cmd.viewer = true
             "--state" if i + 1 < args.len() && cmd.state.is_empty() => {
                 i += 1
+                if history && (args[i].is_empty() || args[i].starts_with("--")) { fail Usage {} }
                 cmd.state = args[i].clone()
             }
             "--download" if add => opts.mode = "download"
@@ -215,7 +217,9 @@ priv fn remote(args: [str]) -> u8
     }
     let response = control.request(cmd.state, op, cmd.path, cmd.body)?
     if response.status != 200 { return remote_error(response)? }
-    if cmd.json || args[0] == "metrics" {
+    if args[0] == "history" {
+        show_history(response.body, args[1], cmd.json)?
+    } else if cmd.json || args[0] == "metrics" {
         std.sys.Stdio.write_out(response.body)?
         if cmd.json { std.sys.Stdio.write_out("\n")? }
     } else if cmd.post {

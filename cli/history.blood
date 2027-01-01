@@ -1,0 +1,46 @@
+namespace typebt
+
+priv fn history_text(body: [u8], id: str) -> str fails { std.sys.IoError } {
+    let bad = "invalid transfer history from daemon"
+    let page = std.json.decode_bytes<session.ActivityHistory>(body) catch { _ => fail std.sys.io(.Invalid, bad) }
+    if page.id != id || !control.hex(page.action_version, 16) || page.samples.len() > 60 {
+        fail std.sys.io(.Invalid, bad)
+    }
+    let out = "Transfer $id · observed ${page.observed_ms} ms since epoch\n"
+    if page.samples.is_empty() {
+        out.push("No samples in the last 60 seconds.\n")
+        return out
+    }
+    out.push("Oldest first · peers: connected/interested/unchoked · bytes and accepted upload requests per window\n")
+    let previous: Option<u64> = .None
+    for s in page.samples {
+        if s.age_ms >= 60_000 || s.elapsed_ms == 0 || s.elapsed_ms > std.u64.MAX / 1_000_000 ||
+            s.unchoked > s.interested || s.interested > s.peers ||
+            s.up_rate != std.sys.telemetry_mul_div(s.uploaded, 1000, s.elapsed_ms) ||
+            s.down_rate != std.sys.telemetry_mul_div(s.downloaded, 1000, s.elapsed_ms) {
+            fail std.sys.io(.Invalid, bad)
+        }
+        if previous is .Some(age) {
+            if s.elapsed_ms < 1000 || age < s.age_ms + s.elapsed_ms { fail std.sys.io(.Invalid, bad) }
+            let gap = age - s.age_ms - s.elapsed_ms
+            if gap > 0 { out.push("  Gap: $gap ms without counters\n") }
+        }
+        out.push("${s.age_ms} ms ago · ${s.elapsed_ms} ms window · ${s.peers}/${s.interested}/${s.unchoked}")
+        out.push(" · new requests: ${s.requests} · ↓ ${s.downloaded} B (${s.down_rate} B/s) · ↑ ${s.uploaded} B (${s.up_rate} B/s)")
+        out.push(" · ${s.pending_bytes} B queued (${s.pending} pending) · reads: ${s.reads} (${s.unread_bytes} B left)")
+        if s.upload_limited { out.push(" · upload limited") }
+        if s.interface_held { out.push(" · interface held") }
+        out.push("\n")
+        previous = .Some(s.age_ms)
+    }
+    if previous is .Some(age) && age >= 1000 { out.push("  Latest observation is $age ms old.\n") }
+    out
+}
+
+priv fn show_history(body: [u8], id: str, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        std.sys.Stdio.write_out(body)?
+    } else {
+        std.sys.Stdio.write_out(history_text(body, id)?)?
+    }
+}

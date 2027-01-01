@@ -271,7 +271,7 @@ def idle(proc, seconds, tracker=None):
     return result
 
 
-def verify(data, ids, many, announce, served=False):
+def verify(data, ids, many, announce, uploads=None):
     rows = data["transfers"]
     check(data["read_only"] and len(rows) == len(ids), "wrong snapshot scope or count")
     for row, expected in zip(rows, ids):
@@ -285,10 +285,11 @@ def verify(data, ids, many, announce, served=False):
             check(row["tracker_success"] > 0 and row["tracker_failure"] == 0,
                   "unhealthy tracker in snapshot")
         check(row["file_count"] == (FILES if many else 1) and row["peers"] == row["downloaded"] == 0
-              and row["uploaded"] == (BLOCK if served else 0),
+              and row["uploaded"] == (uploads[expected] if uploads else 0),
               "unexpected file count or peer activity")
-        if served:
-            check(row["requests"] == 1 and row["up_rate"] == 0 and row["seed_read_bytes"] == BLOCK
+        if uploads:
+            check(row["requests"] == 1 and row["up_rate"] == row["down_rate"] == 0
+                  and row["seed_read_bytes"] == PIECE
                   and all(type(row["io"][k]) is int for k in AGES), "wrong post-upload state")
             check(row["reason"] == reason(row["io"]["request_age_ms"]), "wrong last-request age")
     return dict(rows=len(rows), first_id=rows[0]["id"] if rows else None,
@@ -322,23 +323,99 @@ def reason(ms):
     raise AssertionError("upload still active")
 
 
-def serve_all(state, ids):
+def serve_all(state, uploads):
     """Request and verify a single real block from each default fixture."""
     status, body, _ = get(state, "/v1/snapshot")
     check(status == 200, "missing listener")
     port = json.loads(body)["transfers"][0]["listen_port"]
     start = clock()
-    for i, key in enumerate(ids):
-        prefix = hashlib.shake_256(f"typebt-library-v1:sample-{i:05d}.bin".encode()).digest(BLOCK)
+    for i, (key, length) in enumerate(uploads.items()):
+        prefix = hashlib.shake_256(f"typebt-library-v1:sample-{i:05d}.bin".encode()).digest(length)
         with connect(port) as sock:
             wire = Wire(sock)
             wire.handshake(bytes.fromhex(key), LEECH_ID, True)
             check(wire.receive() == b"\x05\xc0", "incomplete seed")
             wire.message(b"\x02")
             check(wire.receive() == b"\x01", "missing unchoke")
-            wire.message(struct.pack("!BIII", 6, 0, 0, BLOCK))
+            wire.message(struct.pack("!BIII", 6, 0, 0, length))
             check(wire.receive() == b"\x07" + bytes(8) + prefix, "wrong upload")
-    return dict(seconds=clock() - start, bytes=len(ids) * BLOCK)
+    return dict(seconds=clock() - start, bytes=sum(uploads.values()))
+
+
+def check_history(pid, state, uploads, ready_at, started, expired):
+    """Reconcile lifetime counters with a retained or fully expired upload burst."""
+    status, body, _ = get(state, "/v1/snapshot")
+    check(status == 200, "post-upload snapshot unavailable")
+    data = json.loads(body)
+    check(data["activity_history"] is True, "no history capability")
+    verify(data, uploads.keys(), False, False, uploads)
+    status, body, _ = get(state, "/metrics")
+    check(status == 200, "post-upload counters unavailable")
+    metrics = dict(line.split() for line in body.decode().splitlines() if line.startswith("typebt_"))
+    total = sum(uploads.values())
+    check(int(metrics["typebt_requests_total"]) == len(uploads)
+          and int(metrics["typebt_uploaded_bytes_total"]) == total
+          and int(metrics["typebt_downloaded_bytes_total"]) == 0
+          and int(metrics["typebt_seed_read_bytes_total"]) == PIECE * len(uploads),
+          "aggregate request or payload mismatch")
+    retained = int(metrics["typebt_history_traffic_intervals"])
+    frames = int(metrics["typebt_history_frames"])
+    check(1 <= frames <= 60, "history frame count outside bounds")
+    intervals = 0
+    sizes, latencies, counts = [], [], []
+    before = cpu(pid)
+    start = clock()
+    for row in data["transfers"]:
+        length = uploads[row["id"]]
+        # A retained interval starts at the preceding frame, even if that
+        # frame expired during the sweep. Allow for millisecond truncation.
+        coverage = min(60000, int((clock() - ready_at) * 1000))
+        status, body, elapsed = get(state, f"/v1/transfers/{row['id']}/history")
+        check(status == 200 and len(body) <= 65536, "history unavailable or over budget")
+        history = json.loads(body)
+        check(history["id"] == row["id"] and history["action_version"] == row["action_version"],
+              "wrong generation")
+        samples = history["samples"]
+        check(2 <= len(samples) <= 60 and samples[0]["age_ms"] + samples[0]["elapsed_ms"] >= coverage,
+              "incomplete or oversized history")
+        latest = samples[-1]
+        check(latest["age_ms"] < 2000 and latest["requests"] == latest["uploaded"] == 0
+              and latest["peers"] == latest["pending"] == latest["reads"] == 0,
+              "missing recent quiet interval")
+        previous = None
+        requests = uploaded = 0
+        for sample in samples:
+            age, window = sample["age_ms"], sample["elapsed_ms"]
+            check(0 <= age < 60000 and window > 0, "invalid observation time")
+            if previous is not None:
+                check(previous - age == window >= 1000, "missing or overlapping interval")
+            previous = age
+            check(0 <= sample["requests"] <= 1 and 0 <= sample["uploaded"] <= length
+                  and sample["up_rate"] == sample["uploaded"] * 1000 // window
+                  and sample["downloaded"] == sample["down_rate"] == 0, "invalid activity")
+            requests += sample["requests"]
+            uploaded += sample["uploaded"]
+            intervals += bool(sample["requests"] or sample["uploaded"])
+        if expired:
+            check(requests == uploaded == 0, "expired traffic still visible")
+            check(all(s["peers"] == s["pending"] == s["reads"] == 0 for s in samples),
+                  "expired peer or read still visible")
+        else:
+            check(clock() - started < 60, "history expired during measurement")
+            check(requests == 1 and uploaded == length, "missing or repeated traffic")
+        sizes.append(len(body))
+        latencies.append(elapsed)
+        counts.append(len(samples))
+    seconds = clock() - start
+    runtime = cpu(pid) - before
+    check(intervals == retained, "retained interval count disagrees with histories")
+    latencies.sort()
+    return dict(transfers=len(uploads), requests=0 if expired else len(uploads),
+                bytes=0 if expired else total, intervals=intervals,
+                frames_before=frames, min_samples=min(counts), max_samples=max(counts),
+                median_bytes=statistics.median(sizes), p50_s=statistics.median(latencies),
+                p99_s=latencies[(len(uploads) * 99 - 1) // 100], max_s=latencies[-1],
+                cpu_s=runtime / 1e9, seconds=seconds)
 
 
 def advance(rows, elapsed, replacements):
@@ -352,12 +429,12 @@ def advance(rows, elapsed, replacements):
             row["reason"] = text
 
 
-def refresh(pid, state, ids, many, announce, pairs, served=False):
+def refresh(pid, state, ids, many, announce, pairs, uploads=None):
     """Interleave a full reader and an incremental reader in the same process."""
     status, body, _ = get(state, "/v1/snapshot")
     check(status == 200, "initial snapshot failure")
     seed = json.loads(body)
-    verify(seed, ids, many, announce, served)
+    verify(seed, ids, many, announce, uploads)
     cursor, sequence = seed["cursor"], seed["sequence"]
     expected = {key: i for i, key in enumerate(ids)}
     rows = seed["transfers"]
@@ -377,8 +454,8 @@ def refresh(pid, state, ids, many, announce, pairs, served=False):
             updates = data["transfers"]
             if mode == "full":
                 check("base_cursor" not in data and "elapsed_ms" not in data, "expected full snapshot")
-                verify(data, ids, many, announce, served)
-                if served:
+                verify(data, ids, many, announce, uploads)
+                if uploads:
                     gap = updates[0]["io"]["request_age_ms"] - rows[0]["io"]["request_age_ms"]
                     check(gap >= 0 and all(row["io"][k] + gap == update["io"][k]
                                            for row, update in zip(rows, updates) for k in AGES),
@@ -388,8 +465,8 @@ def refresh(pid, state, ids, many, announce, pairs, served=False):
             else:
                 check(data["base_cursor"] == cursor, "incremental reader lost its place")
                 check(type(data["elapsed_ms"]) is int and data["elapsed_ms"] >= 0, "bad interval")
-                check(announce or served or not updates, "unexpected quiet update")
-                if served:
+                check(announce or uploads or not updates, "unexpected quiet update")
+                if uploads:
                     advance(rows, data["elapsed_ms"], {row["id"] for row in updates})
                 seen = set()
                 for row in updates:
@@ -397,13 +474,13 @@ def refresh(pid, state, ids, many, announce, pairs, served=False):
                     check(key in expected and key not in seen, "wrong replacement")
                     seen.add(key)
                     pos = expected[key]
-                    if served:
+                    if uploads:
                         check(row == rows[pos], "unexpected post-upload change")
                     check(row["tracker_success"] >= rows[pos]["tracker_success"], "announce count fell")
                     rows[pos] = row
                 cursor = data["cursor"]
             trials[mode].append(dict(seconds=elapsed, bytes=len(body), rows=len(updates), cpu_ns=runtime))
-    verify(seed, ids, many, announce, served)
+    verify(seed, ids, many, announce, uploads)
     return {mode: dict(median={k: statistics.median(r[k] for r in results) for k in results[0]},
                        samples=results) for mode, results in trials.items()}
 
@@ -437,9 +514,14 @@ def measure(proc, start, state, ids, many, options, tracker, seconds):
                              **verify(json.loads(cli.stdout), ids, many, bool(tracker)))
     if options.after_upload and ids:
         signal.alarm(options.deadline + options.after_upload + 5 * options.refresh)
-        result["uploads"] = serve_all(state, ids)
+        uploads = {key: BLOCK - i if options.history else BLOCK for i, key in enumerate(ids)}
+        started = clock()
+        result["uploads"] = serve_all(state, uploads)
         result["cooldown"] = idle(proc, options.after_upload, None)
-        result["post_refresh"] = refresh(proc.pid, state, ids, False, False, options.refresh, served=True)
+        if options.history:
+            result["history"] = check_history(proc.pid, state, uploads, checked, started,
+                                              expired=options.after_upload >= 65)
+        result["post_refresh"] = refresh(proc.pid, state, ids, False, False, options.refresh, uploads)
     return result
 
 
@@ -495,6 +577,8 @@ def main():
     parser.add_argument("--refresh", type=int, default=0, help="paired full and incremental reads after idle")
     parser.add_argument("--after-upload", type=int, metavar="SECONDS",
                         help="also measure refreshes this long after serving one block per seed")
+    parser.add_argument("--history", action="store_true",
+                        help="check every seed's history before or after uploads expire")
     parser.add_argument("--deadline", type=int, help="fixture and readiness deadline per case (seconds)")
     parser.add_argument("--many", nargs="+", type=int, default=[])
     options = parser.parse_args()
@@ -511,6 +595,8 @@ def main():
         PIECE = 32
     if options.counts is None:
         options.counts = [1000, 10000]
+    if options.history and (not options.after_upload or 30 < options.after_upload < 65 or not any(options.counts)):
+        parser.error("--history needs a populated case and --after-upload 3..30 or 65..180")
     if options.deadline is None:
         options.deadline = 600 if options.dense else 180
         if options.images:
@@ -533,7 +619,8 @@ def main():
     print(json.dumps(dict(daemon_sha256=hashlib.sha256(options.binary.read_bytes()).hexdigest(),
                           announce=options.announce, images=options.images, deadline_s=options.deadline,
                           piece_bytes=PIECE, bytes_per_transfer=SIZE, idle_s=options.idle,
-                          refresh_pairs=options.refresh, after_upload_s=options.after_upload)), flush=True)
+                          refresh_pairs=options.refresh, after_upload_s=options.after_upload,
+                          history=options.history)), flush=True)
     cases = [(n, False) for n in dict.fromkeys([0, *options.counts])]
     cases.extend((n, True) for n in options.many)
     for count, many in cases:

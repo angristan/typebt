@@ -161,7 +161,14 @@ test('real daemon: operator lifecycle, speed limits, file pagination, viewer and
   assert.equal(await $('.tracker dd').last().innerText(),String(probes[0].addr.port));
   assert.ok(detail.includes('Queries: 1 · Replies: 0')&&!detail.includes(bootstrap));
   await capture('dht-retry');
+  const history=page.waitForResponse(r=>r.url().endsWith('/history'));
   await $('#tab0').click();
+  const past=await (await history).json();
+  assert.ok(past.samples.length>0&&past.samples.every(s=>s.requests===0&&s.peers===0));
+  await $('.track.requests rect.zero').first().waitFor({state:'attached'});
+  const lastSlot=59-Math.floor(past.samples.at(-1).age_ms/1000);
+  await $('#scrub').fill(String(lastSlot));
+  assert.equal(await $('[data-read=requests]').innerText(),'0');
   await page.getByText('No connected peers. Demand is unknown.',{exact:true}).waitFor();
   assert.equal(await $('.finding p').count(),1);
   const paused=page.waitForResponse(async r=>r.url().startsWith(`${origin}/v1/snapshot?since=`)&&
@@ -279,6 +286,7 @@ test('real daemon: operator lifecycle, speed limits, file pagination, viewer and
   await page.setViewportSize({width:320,height:640});
   await $('.record').first().click();
   assert.equal(await page.evaluate(()=>document.body.scrollWidth),320);
+  await $('.track.requests rect').first().waitFor({state:'attached'});
   await capture('viewer-narrow');
   await $('#tab3').click();
   await page.getByRole('button',{name:'Next',exact:true}).click();

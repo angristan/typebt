@@ -1,6 +1,7 @@
 namespace ribbon
 
 priv fn read_failed(mut s: State, move message: str) {
+    s.activity = Activity {}
     s.resync = true
     s.connection = move message
     s.online = false
@@ -8,6 +9,10 @@ priv fn read_failed(mut s: State, move message: str) {
 }
 
 priv fn receive(mut s: State, move reply: Reply, now: u64) {
+    if reply is .History {
+        if move reply is .History(result) { receive_history(mut s, move result) }
+        return
+    }
     s.reading = false
     if std.mem.replace(mut s.fetching, .None) is .Some(request) {
         // Authentication and connection failures apply to the session.
@@ -35,7 +40,7 @@ priv fn receive(mut s: State, move reply: Reply, now: u64) {
         return
     }
     match move reply {
-        .Files | .PageFailed => ()
+        .Files | .PageFailed | .History => ()
         .Data(data) => accept(mut s, move data, now)
         .LimitsChanged => {
             s.resync = true
@@ -105,6 +110,7 @@ priv fn pump(mut s: State, requests: std.sync.Sink<Request>, replies: std.sync.C
         if std.mem.replace(mut s.queued, .None) is .Some(req) {
             if s.online && !s.data.read_only && can_dispatch(s, req) {
                 redraw = true
+                s.activity = Activity {}
                 s.writing = requests.try_send(move req).is_ok()
                 s.notice = if !s.writing { "Worker unavailable" }
                     else if s.panel is .AddForm && is_magnet(s) { "" } else { "Working…" }
@@ -117,13 +123,19 @@ priv fn pump(mut s: State, requests: std.sync.Sink<Request>, replies: std.sync.C
             s.reading = requests.try_send(Request { page: true, path: move path }).is_ok()
             if s.reading { s.fetching = .Some(requested_page(s)) }
             else { read_failed(mut s, "Worker unavailable"); redraw = true }
-        } else if now >= s.next {
+        } else if now >= s.next && !(s.activity.read is .Due && history_visible(s)) {
             s.reading = requests.try_send(poll_request(s)).is_ok()
             if !s.reading {
                 read_failed(mut s, "Worker unavailable")
                 redraw = true
             }
             s.next = now + 1_000_000_000
+        } else if !redraw && history_request(mut s) is .Some(req) {
+            // Even when every snapshot takes over a second, allow one
+            // history read after presenting it. A write can interrupt it
+            // immediately; a late poll can interrupt it after 100 ms.
+            if requests.try_send(move req).is_ok() { s.next = std.num.max(s.next, now + 100_000_000) }
+            else { receive_history(mut s, .None); redraw = true }
         }
     }
     redraw
@@ -188,23 +200,24 @@ priv fn captured_priorities(s: State, scene: ui.Scene<Msg>, page: FilePage) -> s
 }
 
 @derive(Copy)
-priv enum Capture { None, Activity, Limits, Files, Priorities, Dark, Add, AddError, Magnet, Trackers, Peers, CompactPeers }
+priv enum Capture { None, Activity, CompactActivity, Limits, Files, Priorities, Dark, Add, AddError, Magnet, Trackers, Peers, CompactPeers }
 
 priv fn run(move target: Endpoint, path: str, viewer: bool, capture: Capture) -> u8
     needs { ui.WindowHost, std.sys.Stdio, std.sys.Threads, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let peers = capture is .Peers || capture is .CompactPeers
     let add = capture is .Add || capture is .AddError || capture is .Magnet
     let files = capture is .Files || capture is .Priorities
-    let compact = capture is .Limits || capture is .Priorities || capture is .CompactPeers || add || capture is .Trackers
+    let compact = capture is .CompactActivity || capture is .Limits || capture is .Priorities || capture is .CompactPeers || add || capture is .Trackers
     let width: f32 = if compact { 960.0 } else { 1320.0 }
     let height: f32 = if compact { 640.0 } else { 840.0 }
     let window = ui.Window.open(width, height, "TypeBT · Transfers", .Light,
         .Standard { min_w_pt: 960.0, min_h_pt: 640.0 })
     if !window.is_open() { return 2 }
     defer window.close()
-    let input = std.sync.Channel.new<Request>(1)
+    // At most one history read and one ordinary request can overlap.
+    let input = std.sync.Channel.new<Request>(2)
     let requests = input.sink()
-    let replies = std.sync.Channel.new<Reply>(1)
+    let replies = std.sync.Channel.new<Reply>(2)
     let arg = Worker { target: move target, path: path.clone(), input: move input, output: replies.sink() }
     let thread = match start(move arg) {
         .Ok(t) => move t
@@ -220,6 +233,7 @@ priv fn run(move target: Endpoint, path: str, viewer: bool, capture: Capture) ->
     let s = State { viewer }
     if capture is .Dark { update(mut s, .Theme); update(mut s, .Sort("up")) }
     let dark = false
+    let snapshots: u64 = 0
     let started = std.sys.Clock.now()
     let status: u8 = if capture is .None { 0 } else { 4 }
     let scene = ui.Scene.open<Msg>(256, width, height)
@@ -227,7 +241,9 @@ priv fn run(move target: Endpoint, path: str, viewer: bool, capture: Capture) ->
     let events = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     loop {
         let now = std.sys.Clock.now()
+        let before = s.data.observed_ms
         if pump(mut s, requests, replies, now) {
+            if before != s.data.observed_ms { snapshots += 1 }
             if capture is .Limits && writable(s) && !(s.panel is .Limits) {
                 // Older review fixtures have no limits. Never submit the preview.
                 if !s.data.limits.is_set() {
@@ -280,6 +296,9 @@ priv fn run(move target: Endpoint, path: str, viewer: bool, capture: Capture) ->
             else if add { s.panel is .AddForm }
             else if capture is .Trackers { s.panel is .Trackers && !s.selected.is_empty() }
             else if peers { s.panel is .Peers && !s.selected.is_empty() }
+            else if advertised(s) {
+                s.data.transfers.is_empty() || snapshots >= 3 && s.activity.history.is_some() && s.activity.read is .Idle
+            }
             else { s.history.len() >= 3 || s.data.transfers.is_empty() }
             if s.online && ready {
                 let page = ""
@@ -292,6 +311,9 @@ priv fn run(move target: Endpoint, path: str, viewer: bool, capture: Capture) ->
                     if capture is .Priorities { page.push(captured_priorities(s, scene, p)) }
                 }
                 std.sys.Stdio.eprintln("captured transfers=${s.data.transfers.len()} read_only=${s.data.read_only}$page")
+                if s.panel is .Activity && s.activity.history is .Some(h) {
+                    std.sys.Stdio.eprintln("daemon samples=${h.samples.len()}")
+                }
                 status = 0
                 break
             }
@@ -316,6 +338,7 @@ pub fn main() -> u8 {
             match args[4] {
                 "--limits" => .Limits
                 "--peers" => .Peers
+                "--compact-activity" => .CompactActivity
                 "--compact-peers" => .CompactPeers
                 "--files" => .Files
                 "--priorities" => .Priorities

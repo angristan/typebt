@@ -187,10 +187,14 @@ th[aria-sort]{color:var(--ink)}
 .track-key{color:var(--secondary)}
 .track{display:block;height:100%;max-width:100%;width:100%;fill:var(--track)}
 .track.want{fill:var(--want)}
+.track.requests{fill:var(--check)}
 .track.up{fill:var(--sent)}
 .track .zero{fill:var(--rest)}
 .lanes output{text-align:right;font-size:var(--sm);white-space:nowrap}
 .cursor-area{position:absolute;grid-column:2/3;grid-row:1/5;inset:0;align-self:stretch}
+.recorded .lanes{grid-template-rows:repeat(5,var(--row)) auto}
+.recorded .cursor-area{grid-row:1/6}
+#sample-note{margin-top:5px;color:var(--secondary)}
 .cursor{width:1px;position:absolute;top:-3px;bottom:-2px;background:var(--ink);pointer-events:none;opacity:0}
 .cursor-area:hover .cursor,.cursor-area:focus-within .cursor{opacity:.86}
 #scrub{background:none;display:block;width:100%;height:100%;padding:0;margin:0;appearance:none;cursor:crosshair;outline-offset:2px}

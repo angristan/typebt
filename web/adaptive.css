@@ -48,6 +48,12 @@
   .activity{padding-block:14px}
   .trace{--row:17px;--gap:3px}
 }
+@media(min-width:761px) and (max-height:979px),(min-width:1051px){
+  .trace.recorded{--row:20px;--gap:3px}
+}
+@media(min-width:761px) and (max-height:640px){
+  .trace.recorded{--row:17px;--gap:2px}
+}
 @media(max-width:760px){
   :root{--edge:17px}
   .toolbar{display:flex;position:relative;min-height:59px}

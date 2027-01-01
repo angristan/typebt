@@ -80,6 +80,9 @@ pub struct Job {
     pub cache_misses: u64 = 0
     pub canceled: u64 = 0
     pub requests: u64 = 0
+    priv created_ms: u64 = 0
+    priv history_totals: ActivityCounters = ActivityCounters {}
+    priv traffic: std.VecDeque<ActivityDelta> = std.VecDeque.new()
     priv activity_times: ActivityTimes = ActivityTimes {}
     pub tracker_status: str = "Discovery off"
     pub tracker_success: u64 = 0

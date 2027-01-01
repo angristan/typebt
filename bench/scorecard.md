@@ -246,6 +246,41 @@ dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
   build/typebtd --counts 10000 --idle 2 --refresh 24 --after-upload 65
 ```
 
+### Last-minute activity on 10,000 seeds
+
+The [history probe](library.md) connected once to each seed, checked one
+block of a different length per transfer, disconnected and left the daemon
+alone for three seconds. All three runs recovered exactly **10,000 requests
+and 113,845,000 uploaded bytes**, including the individual totals for every
+ID. Each history held 59 or 60 observations. The byte counts also matched
+the session counters. The seed read 163,840,000 logical bytes per run because
+it verified each complete 16 KiB piece before serving part of it.
+
+| Run | Idle CPU (% of one core) | Extra PSS per 1,000 (MiB) | History GET p50 / p99 (ms) | All histories (s) | Daemon CPU during sweep (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.129 | 2.336 | 0.126 / 0.393 | 3.628 | 0.495 |
+| 2 | 0.110 | 2.330 | 0.101 / 0.408 | 3.266 | 0.425 |
+| 3 | 0.116 | 2.338 | 0.097 / 0.356 | 2.986 | 0.403 |
+
+Idle CPU covers 120 seconds before the snapshot and upload workloads.
+PSS compares the populated daemon after 120 seconds with an empty
+one after five seconds.
+The history request timer stops at body receipt over a local Unix socket.
+The full sweep includes Python decoding and validation. Each client
+normally reads only its selected transfer. These runs used a shared Linux
+host, 32 KiB files and no trackers. A separate pair of sweeps using
+`--idle 2 --refresh 4` checked both 1,000 and 10,000 seeds. Three seconds
+after the burst, the histories contained every request and byte. With
+`--after-upload 65`, all traffic had expired from the histories and the
+retained interval gauge was zero. Lifetime counters still matched every
+upload. Release daemon SHA-256:
+`0d7d3cba0d30665ca2de5256d7b855ba095835230f202763a739d51f4df4617f`.
+
+```sh
+dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
+  build/typebtd --counts 10000 --idle 120 --refresh 16 --after-upload 3 --history
+```
+
 ## Sustained replacement and replay
 
 One [turnover trial](README.md#sustained-cache-turnover) per piece size

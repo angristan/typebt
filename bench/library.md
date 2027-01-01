@@ -27,6 +27,14 @@ dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
 # Give each seed a real upload history before the second measurement
 dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
   build/typebtd --counts 10000 --idle 2 --refresh 24 --after-upload 65
+
+# Close each connection after one block, then read all 10,000 histories
+dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
+  build/typebtd --counts 10000 --idle 60 --refresh 4 --after-upload 3 --history
+
+# After expiry, the lifetime counters must still include all 10,000 uploads
+dogrun --no-cache --packages python3 -- python3 -I -B bench/library.py \
+  build/typebtd --counts 10000 --idle 2 --refresh 4 --after-upload 65 --history
 ```
 
 ## Full image profile
@@ -137,11 +145,34 @@ body size and triggers independent first and last ID file-page checks.
   not sustained idle CPU with an open window.
 - `--after-upload SECONDS` adds a second set of pairs after the quiet
   run. Use `--refresh` and the default 32 KiB seeds with discovery off.
-  An isolated TCP peer connects to every seed in turn, requests its first
-  piece and checks all 16 KiB against the generator. `uploads` includes
+  An isolated TCP peer connects to every seed in turn and checks the
+  requested prefix against the generator. The default request covers
+  the entire first piece (16 KiB). `uploads` includes
   connection setup. `cooldown` measures the 3–180 seconds after the last
   peer disconnects. The payload pool can retain data throughout this
   window. `post_refresh` checks all three event ages against full reads
   and requires a replacement whenever the displayed reason changes.
   During the first minute that reason can change every second. A 65 s
   wait measures older events; longer runs can cross minute boundaries.
+- `--history` requires a populated case and `--after-upload 3..30` or
+  `65..180`.
+  Seed `i` (starting at zero) serves `16384 - i` bytes so a swap between
+  IDs changes both expected totals. Each cache miss still reads a full
+  16 KiB piece. The driver checks one request per ID, bytes sent and
+  bytes read in snapshots and aggregate metrics, then repeats the
+  per-ID checks during `post_refresh`.
+  Between cooldown and `post_refresh` it reads each history once in
+  upload order, checks the ID and action version, and recomputes rates
+  from each interval's bytes and duration. Contiguous intervals must
+  reach back to readiness or the rolling 60-second cutoff, whichever
+  is later, and end with a quiet interval less than two seconds old
+  (two nominal sampling periods). Older idle frames can expire
+  during the sweep. At 3–30 seconds all uploads must remain in the
+  window. At 65–180 seconds the window must contain only quiet samples,
+  even though the snapshot and lifetime metrics still include all uploads.
+  Both cases check the interval count against the aggregate gauge.
+  `p50_s`, `p99_s` (nearest rank)
+  and `max_s` cover each Unix socket request through body receipt.
+  `seconds` includes client decoding and validation. `cpu_s` measures
+  daemon CPU during the whole sweep. Normal inspectors read a single
+  selected transfer per refresh.

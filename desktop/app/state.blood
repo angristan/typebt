@@ -10,6 +10,7 @@ priv enum Msg {
     Find
     Select(str)
     Step(bool)
+    Scrub(u64)
     Open(Panel)
     Metadata(str)
     Root(str)
@@ -37,6 +38,9 @@ priv struct Point {
     interested: u64
     down: u64
     up: u64
+    requests: u64 = 0
+    sent: bool = false
+    received: bool = false
 }
 
 priv struct State {
@@ -48,6 +52,7 @@ priv struct State {
     search: str = ""
     selected: str = ""
     reveal: bool = false
+    activity: Activity = Activity {}
     history: Vec<Point> = []
     draft: LimitDraft = LimitDraft {}
     panel: Panel = .Activity
@@ -135,6 +140,7 @@ priv fn choose(mut s: State, id: str) {
         s.selected = id.clone()
         s.revision += 1
         s.reveal = true
+        s.activity = Activity {}
         s.history.clear()
         reset_page(mut s, 0)
         if !(s.panel is .AddForm || s.panel is .Limits) { s.panel = .Activity }
@@ -175,6 +181,7 @@ priv fn merge_delta(mut current: Snapshot, mut snap: Snapshot) -> bool {
     let .Set(count) = snap.transfer_count else { return false }
     let .Set(elapsed) = snap.elapsed_ms else { return false }
     if snap.limits.is_set() != current.limits.is_set() { return false }
+    if (snap.activity_history is .Set(true)) != (current.activity_history is .Set(true)) { return false }
     if count != current.transfers.len() || snap.sequence <= current.sequence { return false }
     let changes = Map.new<str, u64>()
     for i in 0..snap.transfers.len() { changes.insert(snap.transfers[i].id.clone(), i) }
@@ -214,6 +221,9 @@ priv fn accept(mut s: State, move snap: Snapshot, now: u64) {
             read_failed(mut s, "Invalid daemon snapshot")
             return
         }
+    }
+    if changed || snap.read_only != s.daemon_read_only || snap.sequence < s.data.sequence {
+        s.activity = Activity {}
     }
     s.resync = false
     s.daemon_read_only = snap.read_only
@@ -267,6 +277,13 @@ priv fn accept(mut s: State, move snap: Snapshot, now: u64) {
     s.online = now - s.last_change < 5_000_000_000
     if !s.online { s.resync = true }
     s.connection = if s.online { "" } else { "Snapshot unchanged. Retrying…" }
+    if advertised(s) {
+        s.history.clear()
+        if !history_visible(s) { s.activity = Activity {} }
+        s.activity.read = .Due
+        return
+    }
+    s.activity = Activity {}
     let history: Vec<Point> = []
     for p in s.history {
         if p.at < at && at - p.at < 60000 && at / 1000 != p.at / 1000 { history.push(p) }
@@ -506,6 +523,9 @@ priv fn update(mut s: State, move msg: Msg) {
     } else if (s.queued.is_some() || s.writing) && (s.panel is .AddForm || s.panel is .Limits) { return }
     match move msg {
         .Theme => s.colors = if s.colors.dark { Palette {} } else { dark_palette() }
+        .Scrub(seconds) => {
+            if history_visible(s) && seconds < 60 { s.activity.seconds_ago = seconds }
+        }
         .Sort(key) => {
             s.descending = if key == s.sort_key { !s.descending } else { key != "name" && key != "state" }
             s.sort_key = move key
@@ -534,9 +554,14 @@ priv fn update(mut s: State, move msg: Msg) {
             s.queued = .Some(Request { path: "limits", body: std.json.encode(limits) })
         }
         .Open(p) => {
-            if p is .Limits { open_limits(mut s); return }
+            if p is .Limits {
+                open_limits(mut s)
+                if s.panel is .Limits { s.activity = Activity {} }
+                return
+            }
             if (p is .AddForm || p is .Confirm) && !writable(s) { return }
             if p is .Files { reset_page(mut s, 0) }
+            if !(p is .Activity) { s.activity = Activity {} }
             s.panel = move p
             s.notice = ""
         }
@@ -577,6 +602,7 @@ priv fn update(mut s: State, move msg: Msg) {
                 let version: Option<str> = if t.action_version.is_some() { t.action_version.clone() }
                     else if t.can_select_files && (action == "resume" || action == "recheck") { t.priority_version.clone() }
                     else { .None }
+                s.activity = Activity {}
                 s.queued = .Some(Request { path: "transfers/$id/$action",
                     body: if version.is_some() { "{\"version\":${std.json.encode(version)}}" } else { "" },
                     revision: .Some(s.revision) })

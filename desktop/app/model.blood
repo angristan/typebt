@@ -131,6 +131,7 @@ priv struct Snapshot {
     sequence: u64
     observed_ms: u64
     read_only: bool
+    activity_history: std.FieldPatch<bool> = .Unchanged
     paused_import: std.FieldPatch<bool> = .Unchanged
     interface: std.FieldPatch<str> = .Unchanged
     interface_status: std.FieldPatch<str> = .Unchanged
@@ -231,7 +232,7 @@ priv fn event_limit(io: TransferIO) -> u64 {
 
 priv fn valid_envelope(snap: Snapshot) -> bool {
     let n = snap.transfers.len()
-    if snap.limits.is_clear() { return false }
+    if snap.activity_history.is_clear() || snap.limits.is_clear() { return false }
     if snap.limits is .Set(limits) && (!valid_cursor(limits.version) || limits.upload_kib_s > MAX_KIB_S ||
         limits.download_kib_s > MAX_KIB_S) { return false }
     if n > 10000 { return false }
@@ -256,10 +257,11 @@ priv fn valid_envelope(snap: Snapshot) -> bool {
 priv fn decode(body: str) -> Option<Snapshot> {
     let snap = std.json.decode<Snapshot>(body) catch { std.json.Bad {} => return .None }
     if !valid_envelope(snap) { return .None }
+    let versioned = !snap.cursor.is_unchanged() || snap.activity_history is .Set(true)
     let ids = Set.new<str>()
     for t in snap.transfers {
-        if !snap.cursor.is_unchanged() && t.action_version.is_none() { return .None }
-        if !snap.cursor.is_unchanged() && std.text.ascii_lower_str(t.id) != t.id { return .None }
+        if versioned && t.action_version.is_none() { return .None }
+        if versioned && std.text.ascii_lower_str(t.id) != t.id { return .None }
         if !valid_selection(t) || !valid_priorities(t, t.files) { return .None }
         if t.files_deferred && !t.files.is_empty() { return .None }
         if t.heading.is_empty() != t.inspect.is_empty() { return .None }

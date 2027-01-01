@@ -108,6 +108,7 @@ priv fn run_control(state: str, mut lib: Library, mut engine: session.Engine,
         save(mut lib)?
     }
     std.sys.Stdio.write_out("control http://${server.authority}\nlistening ${engine.bind.text()}\n")?
+    engine.record_activity(std.sys.Clock.now())
     while std.sys.Signals.try_recv(signals)?.is_none() {
         let busy = advance(mut lib, mut engine)?
         engine.tick(if busy { 0 } else { 200_000_000 })?

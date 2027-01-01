@@ -316,52 +316,68 @@ function sourcesBody(t){
     </div>`;
 }
 function activityChart(t){
-  const points=samples(t.id);
+  const points=chartPoints(t);
   const coverage=points.filter(Boolean).length;
   const tracks=[
     ['peers','Connected',v=>v],['want','Interested',v=>v],
+    ...(daemonHistory?[['requests','Requests',count]]:[]),
     ['down','Download',rate],['up','Upload',rate]
   ];
   const row=([key,label,fmt])=>{
     const values=points.map(p=>p?.[key]);
     const peak=Math.max(...points.map(p=>p?.[key==='want'?'peers':key]??0));
+    const traffic=key==='up'||key==='down';
+    const nonzero=(v,i)=>v>0||(traffic&&points[i]?.[key==='up'?'uploaded':'downloaded']>0);
     const bars=values.map((v,i)=>{
       if(v===undefined)return '';
-      const h=peak?Math.max(v?2:1,Math.round(v/peak*25)):1;
+      const active=nonzero(v,i);
+      const h=active?Math.max(2,Math.round(v/Math.max(1,peak)*25)):1;
       const gap=key==='peers'||key==='want'||narrow.matches?0:1.6;
-      return `<rect class="${v?'':'zero'}" x="${i*10+gap/2}" y="${26-h}" width="${10-gap}" height="${h}"/>`;
+      return `<rect class="${active?'':'zero'}" x="${i*10+gap/2}" y="${26-h}" width="${10-gap}" height="${h}"/>`;
     }).join('');
-    return `<span class="track-key" title="Scale: 0 to ${fmt(peak)}">${label}</span>
+    const title=key==='requests'?'Accepted upload requests per interval. ':'';
+    const scale=coverage?(traffic&&peak===0&&values.some(nonzero)?'&lt;1 B/s':fmt(peak)):'—';
+    return `<span class="track-key" title="${title}Scale: 0 to ${scale}">${label}</span>
       <svg class="track ${key}" viewBox="0 0 600 26" preserveAspectRatio="none" shape-rendering="crispEdges" aria-hidden="true">${bars}</svg>
-      <output aria-live="off" data-read="${key}">${fmt(points.at(-1)[key])}</output>`;
+      <output aria-live="off" data-read="${key}">—</output>`;
   };
-  return `<div class="trace">
-    <div class="trace-head"><b>Peer activity</b><span>↑ Peak ${rate(Math.max(...points.map(p=>p?.up??0)))}<span class="sep"> · </span><span id="age" title="Seconds observed in the last minute">${coverage}/60 s</span></span></div>
+  const maxUp=Math.max(...points.map(p=>p?.up??0));
+  const peak=!coverage?'—':maxUp===0&&points.some(p=>p?.uploaded)?'&lt;1 B/s':rate(maxUp);
+  const live=online&&(!daemonHistory||activityPage?.status==='ready');
+  return `<div class="trace${daemonHistory?' recorded':''}">
+    <div class="trace-head"><b>${daemonHistory?'Daemon history':'Peer activity · This tab'}</b><span>↑ Peak ${peak}<span class="sep"> · </span><span id="age" title="Observations in the last minute"></span></span></div>
     <div class="lanes">
       ${tracks.map(row).join('')}
       <div class="cursor-area">
         <div class="cursor"></div>
-        <input type="range" min="0" max="59" value="59" aria-label="Inspect a second of transfer activity" aria-valuetext="Latest observation" id="scrub">
+        <input type="range" min="0" max="59" value="59" aria-label="Inspect a second of transfer activity" ${daemonHistory?'aria-describedby="sample-note"':''} id="scrub">
       </div>
-      <div class="axis"><span>−60s</span><span>−45s</span><span>−30s</span><span>−15s</span><span>${online?'Now':'Last'}</span></div>
+      <div class="axis"><span>−60s</span><span>−45s</span><span>−30s</span><span>−15s</span><span>${live?'Now':'Last'}</span></div>
     </div>
+    ${daemonHistory?'<div id="sample-note"></div>':''}
   </div>`;
 }
 function bindHistory(t){
   const range=$('#scrub');
   if(!range)return;
-  const points=samples(t.id);
+  const points=chartPoints(t);
+  const page=activityPage;
   function seek(i){
-    const p=points[i];
     range.value=i;
-    const age=i===59?'Latest observation':`${59-i} s ago`;
-    $('#age').textContent=!p?'No data':i===59?`${points.filter(Boolean).length}/60 s`:age;
+    // Closing a focused inspector fires blur after discarding its page.
+    if(!range.isConnected||page!==activityPage)return;
+    const p=points[i];
+    const age=daemonHistory&&p?`${count(p.age_ms)} ms ago`:i===59?'Latest observation':`${59-i} s ago`;
+    const n=points.filter(Boolean).length;
+    $('#age').textContent=i===59?(daemonHistory?`${n} ${n===1?'sample':'samples'}`:`${n}/60 s`):p?age:'No data';
     $('.cursor').style.left=((i+.5)/60*100)+'%';
     for(const output of $$('[data-read]')){
       const key=output.dataset.read;
-      output.textContent=!p?'—':['up','down'].includes(key)?rate(p[key]):p[key];
+      output.textContent=!p?'—':['up','down'].includes(key)?historyRate(p,key):count(p[key]);
     }
-    range.setAttribute('aria-valuetext',!p?`${age}, no observation`:`${age}, ${p.peers} connected, ${p.want} interested, ${rate(p.down)} download, ${rate(p.up)} upload`);
+    const requests=daemonHistory&&p?`, ${p.requests} new upload requests`:'';
+    if(daemonHistory)$('#sample-note').textContent=sampleNote(p,i===59);
+    range.setAttribute('aria-valuetext',!p?`${age}, no observation`:`${age}, ${p.peers} connected, ${p.want} interested${requests}, ${historyRate(p,'down')} download, ${historyRate(p,'up')} upload`);
   }
   const pointer=e=>{
     const r=range.getBoundingClientRect();

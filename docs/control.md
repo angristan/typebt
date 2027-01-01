@@ -48,6 +48,7 @@ upgrades and compressed bodies are unsupported.
 | `GET /v1/limits` | Both session speed limits and their current version |
 | `POST /v1/limits` | `{"ok":true}` after accepting both limits together |
 | `GET /v1/transfers/ID/files?offset=N` | Up to 128 files starting at zero-based index N |
+| `GET /v1/transfers/ID/history` | Up to 60 observations of demand, payload and queues, oldest first |
 | `GET /metrics` | Prometheus text when `--metrics` is enabled |
 | `POST /v1/transfers` | `{"ok":true}` after saving and admitting the transfer |
 | `POST /v1/transfers/paused` | Imports a download in the paused state |
@@ -419,7 +420,8 @@ and desktop clients poll once a second while connected. The CLI asks for
 a full list each time you run `status`.
 
 A snapshot contains `sequence`, `observed_ms` (Unix milliseconds),
-`read_only`, `paused_import`, `limits`, `transfers`, `transfer_count` and `cursor`.
+`read_only`, `paused_import`, `activity_history`, `limits`, `transfers`,
+`transfer_count` and `cursor`.
 The sequence advances across all clients and resets on restart. Gaps are
 normal. `transfer_count` is the size of the whole library, up to 10,000.
 The cursor is an opaque string of 16 lowercase hex digits. Older daemons
@@ -459,6 +461,57 @@ The daemon keeps the latest 64 snapshot cursors across clients and one
 change record per transfer. A client can miss a response or reuse a
 recent cursor. Updates report current state; intermediate changes
 between observations can be absent. [Measurement procedure](../bench/library.md).
+
+### Inspect transfer history
+
+When a snapshot advertises `activity_history: true`, both viewer and
+operator can read `GET /v1/transfers/ID/history`. Use the transfer's full
+control ID. The CLI reads the same endpoint:
+
+```sh
+typebt history "$id" --state DIR --viewer
+typebt history "$id" --state DIR --viewer --json
+```
+
+The daemon records activity even with no clients connected. It retains
+observations in memory for 60 seconds. A pause or recheck preserves
+history. Removing the transfer or restarting the daemon clears it. An
+empty `samples` array means no retained observations, which is normal
+just after adding a transfer. An unknown ID returns 404.
+
+The response contains `id`, the **current** `action_version`, `observed_ms`
+(Unix milliseconds at the read) and `samples` in chronological order.
+The history request does not advance the snapshot sequence. Each sample
+contains:
+
+| Fields | Meaning |
+| --- | --- |
+| `age_ms`, `elapsed_ms` | Age of the interval end at the read (0–59,999 ms) and duration of the interval. Both use a monotonic clock. |
+| `requests` | Upload block requests accepted during the interval, including requests later canceled. |
+| `uploaded`, `downloaded` | Payload bytes sent to the local transport or received during the interval. Short-lived connections count. |
+| `up_rate`, `down_rate` | Bytes per second over this interval, rounded down. One byte in 1,100 ms gives `0` B/s. |
+| `peers`, `interested`, `unchoked` | Connected peers, the subset interested in our pieces, and the interested peers with an upload slot, all at the end of the interval. |
+| `pending`, `pending_bytes` | Unfinished upload requests and the payload bytes awaiting local transport at the end of the interval. |
+| `reads`, `unread_bytes` | In-progress cache fills and their remaining logical bytes at the end of the interval. |
+| `upload_limited`, `interface_held` | Whether upload work was waiting for session credit or a rate-limited slot, and whether the session was on interface hold, at the end of the interval. |
+
+The daemon samples on the first engine turn at least a second after the
+preceding observation. A transfer's first interval can be shorter. If a
+turn takes three seconds, one sample reports the counters for those
+three seconds. It gives no intermediate peer counts. For successive
+samples `older` and `newer`, any positive difference
+`older.age_ms - newer.age_ms - newer.elapsed_ms` is time without counter
+coverage. A negative result indicates overlapping intervals. Never fill
+missing observations with zeros or use wall time to position samples.
+
+The graphical clients read only the selected transfer while Activity is
+open. They check the ID and action version against the current selection.
+The connected and interested lanes use the same vertical scale. Requests
+show counts per interval, while download and upload show rates. A short
+baseline mark means measured zero. Blank space means no observation in
+that second. History read failures leave the library controls available
+while the session snapshot is healthy. Older daemons omit the capability;
+the clients then build a local four-lane chart from snapshots.
 
 ### Interpret an observation
 
@@ -680,6 +733,7 @@ generation on the daemon; the client may disconnect before delivery.
 | Question | Measurements |
 | --- | --- |
 | Are peers requesting data? | `typebt_peers`, `typebt_interested_peers`, `typebt_requests_total`, `typebt_upload_pending`, `typebt_proofs_pending` |
+| How much activity is retained? | `typebt_history_frames` counts shared observations in memory. `typebt_history_traffic_intervals` counts transfer intervals with at least one request or payload byte. Neither gauge counts inspector reads. |
 | What limits apply? | `typebt_upload_limit_bytes_per_second` and `typebt_download_limit_bytes_per_second` show the configured rates in bytes/s, zero when unlimited. |
 | How many transfers are waiting on a limit? | `typebt_upload_limited_transfers` and `typebt_download_limited_transfers` count waits even when another condition takes precedence in `upload_state`. |
 | How many readers can send requests? | `typebt_upload_slot_limit` gives the session maximum (64 with unlimited speed). `typebt_upload_slot_waiters` counts interested readers queued by that limit. |

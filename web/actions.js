@@ -1,6 +1,8 @@
 function renderInspector(){
   const t=selectedItem();
   const open=expanded && !!t && !document.body.classList.contains('empty');
+  if(open&&view===0&&daemonHistory)syncActivity(t);
+  else resetActivity();
   if(!open||view!==3||filePage?.id!==t.id)resetFiles();
   $('#inspector').hidden=!open;
   document.body.classList.toggle('detail',open);

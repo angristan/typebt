@@ -1,5 +1,11 @@
 namespace ribbon
 
+priv fn exchange(target: Endpoint, path: str, req: Request, input: std.sync.Channel<Request>) -> Reply
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let auth = ""
+    exchange_session(target, path, req, input, mut auth)?
+}
+
 // Loaded only in the temporary workspace assembled by tests/live.py.
 test "disposable Unix daemon accepts desktop commands and preserves the payload" {
     provide { std.sys.Host, std.os.Libc } {

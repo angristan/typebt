@@ -150,7 +150,7 @@ const timeline=[],traces=new Map();
 // A successful edit can precede publication of the new priority version.
 const stalePriorities=new Map();
 let limits=null,awaitingLimits=null;
-let readOnly=null,pausedImport=false,cursor=null,positions=new Map();
+let readOnly=null,pausedImport=false,daemonHistory=false,cursor=null,positions=new Map();
 const aging=new Set();
 function trackAges(t){
   if(t.io&&eventAges.some(k=>t.io[k]!=null))aging.add(t);
@@ -166,6 +166,7 @@ function recordHistory(){
   for(const t of data){
     up+=t.up;
     down+=t.down;
+    if(daemonHistory)continue;
     let series=traces.get(t.id);
     if(!series){
       series=[];
@@ -195,6 +196,9 @@ function samples(id){
 function accept(snapshot,since){
   const {base_cursor:base,cursor:next,transfer_count:total,transfers,elapsed_ms:elapsed}=snapshot;
   const delta=base!==undefined;
+  const history=snapshot.activity_history===true;
+  if((snapshot.activity_history!==undefined&&typeof snapshot.activity_history!=='boolean')||
+    (delta&&history!==daemonHistory))throw Error('Invalid history capability');
   if(typeof snapshot.read_only!=='boolean'||(snapshot.paused_import!==undefined&&typeof snapshot.paused_import!=='boolean'))
     throw Error('Invalid capabilities');
   if((snapshot.interface!==undefined||snapshot.interface_status!==undefined)&&
@@ -220,8 +224,8 @@ function accept(snapshot,since){
   const rows=transfers.map(transfer);
   const indices=new Map();
   for(const t of rows){
-    if(next!==undefined&&!t.action_version)throw Error('Missing action version');
-    if(next!==undefined&&!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(t.id))throw Error('Invalid transfer ID');
+    if((history||next!==undefined)&&!t.action_version)throw Error('Missing action version');
+    if((history||next!==undefined)&&!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(t.id))throw Error('Invalid transfer ID');
     if(indices.has(t.id)||(delta&&!positions.has(t.id)))throw Error('Invalid transfer identity');
     indices.set(t.id,indices.size);
   }
@@ -242,7 +246,9 @@ function accept(snapshot,since){
   for(const t of rows)trackAges(t);
   for(const [id,version] of stalePriorities)
     if(data[positions.get(id)]?.priority_version!==version)stalePriorities.delete(id);
-  if(snapshot.sequence<sequence||snapshot.observed_ms<observed)resetHistory();
+  if(snapshot.sequence<sequence||snapshot.observed_ms<observed||history!==daemonHistory)resetHistory();
+  if(snapshot.sequence<=sequence||snapshot.read_only!==readOnly||history!==daemonHistory)resetActivity();
+  daemonHistory=history;
   limits=caps??null;
   if(limits?.version!==awaitingLimits)awaitingLimits=null;
   readOnly=snapshot.read_only;

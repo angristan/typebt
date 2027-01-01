@@ -29,6 +29,7 @@ pub linear struct Engine {
     priv next_token: u64 = 1
     priv pool: Pool = Pool {}
     priv next_sample: u64 = 0
+    priv history: ActivityLog = ActivityLog {}
     priv event_time: u64 = 0
     priv removed: Totals = Totals {}
     pub notifications: Vec<u64> = []
@@ -122,6 +123,7 @@ pub fn Engine.add(mut engine: Engine, move job: Job) fails { std.sys.IoError } {
     index_job(mut engine.by_id, job.meta, engine.jobs.len())
     engine.metadata_bytes += job.cost
     job.generation = engine.next_generation
+    job.created_ms = job.rates.sampled / 1_000_000
     engine.next_generation += 1
     if tracker_ready(job, 0) { tracker_wake(mut engine.trackers, engine.jobs.len()) }
     if job.web.phase != .Off { web_wake(mut engine.web, engine.jobs.len()) }

@@ -268,6 +268,7 @@ pub fn Engine.metrics(e: Engine, now: u64) -> std.bytes.Bytes {
     metric(mut out, "interface_bound", "gauge", "The required swarm listener binding is active.",
         if e.interface_bound() { 1 } else { 0 })
     metric(mut out, "interface_holds_total", "counter", "Swarm stops after losing a required binding.", e.holds)
+    metric(mut out, "history_frames", "gauge", "Shared activity observations retained in memory.", e.history.frames.len())
     let totals = e.removed.clone()
     let checking: u64 = 0
     let seeding: u64 = 0
@@ -288,6 +289,7 @@ pub fn Engine.metrics(e: Engine, now: u64) -> std.bytes.Bytes {
     let buffer_waiters: u64 = 0
     let choked_partials: u64 = 0
     let slot_waiters: u64 = 0
+    let traffic: u64 = 0
     for a in batch.live.values_view() {
         buffer_waiters += a.buffer_waiters
         choked_partials += a.choked_partials
@@ -301,6 +303,7 @@ pub fn Engine.metrics(e: Engine, now: u64) -> std.bytes.Bytes {
     }
     for j in e.jobs {
         tally(mut totals, j)
+        traffic += j.traffic.len()
         if transferring(j) {
             let a = batch.live.take_or(j.generation, Activity {})
             a.held = batch.held
@@ -340,6 +343,7 @@ pub fn Engine.metrics(e: Engine, now: u64) -> std.bytes.Bytes {
     out.push_str("typebt_transfers{state=\"downloading\"} $downloading\ntypebt_transfers{state=\"paused\"} $paused\n")
     out.push_str("typebt_transfers{state=\"error\"} $errors\ntypebt_transfers{state=\"complete\"} $complete\n")
     upload_gauges(mut out, states)
+    metric(mut out, "history_traffic_intervals", "gauge", "Retained transfer intervals with requests or payload.", traffic)
     metric(mut out, "upload_limit_bytes_per_second", "gauge", "Session upload limit in bytes/s, zero when unlimited.", e.pool.upload.rate)
     metric(mut out, "download_limit_bytes_per_second", "gauge", "Session download limit in bytes/s, zero when unlimited.", e.pool.download.rate)
     metric(mut out, "upload_limited_transfers", "gauge", "Transfers waiting for upload credit or a rate-limited slot.", limited_up)

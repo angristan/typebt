@@ -1,0 +1,103 @@
+namespace typebt
+
+priv const HISTORY_ID: str = "0123456789abcdef0123456789abcdef01234567"
+
+test "history takes a single transfer and read-only options" {
+    provide { std.sys.Host } {
+        let id = HISTORY_ID
+        let cmd = command(["history", HISTORY_ID, "--state", "dir", "--viewer", "--json"])?
+        assert cmd.path == "/v1/transfers/$id/history"
+        assert !cmd.post && cmd.body.is_empty() && cmd.viewer && cmd.json && cmd.state == "dir"
+        let v2 = "${id}0123456789abcdef01234567"
+        let owner = command(["history", v2.clone(), "--state", "dir"])?
+        assert owner.path == "/v1/transfers/$v2/history"
+        assert !owner.post && !owner.viewer && !owner.json
+        let bad: Vec<Vec<str>> = [
+            ["history"], ["history", HISTORY_ID], ["history", HISTORY_ID, "--state", "--viewer"],
+            ["history", "ABCDEF0123456789abcdef0123456789abcdef01", "--state", "dir"],
+            ["history", "$id/..", "--state", "dir"],
+            ["history", HISTORY_ID, "--state", "dir", "--offset", "0"],
+            ["history", HISTORY_ID, "--state", "dir", "--version", "0123456789abcdef"],
+            ["history", HISTORY_ID, "--state", "dir", "--viewer", "--viewer"],
+            ["history", HISTORY_ID, "--state", "dir", "--json", "--json"],
+            ["history", HISTORY_ID, "--state", "dir", "--state", "other"]
+        ]
+        for args in bad {
+            let result: Option<Command> = try command(args)
+            assert result.is_none()
+        }
+    }
+}
+
+priv fn history_sample(age: u64, elapsed: u64) -> session.ActivitySample {
+    session.ActivitySample {
+        age_ms: age, elapsed_ms: elapsed, peers: 3, interested: 2, unchoked: 1,
+        requests: 0, uploaded: 0, downloaded: 0, up_rate: 0, down_rate: 0,
+        pending: 0, pending_bytes: 0, reads: 0, unread_bytes: 0,
+        upload_limited: false, interface_held: false
+    }
+}
+
+priv fn history_body(samples: Vec<session.ActivitySample>) -> str {
+    std.json.encode(session.ActivityHistory { id: HISTORY_ID, action_version: "0123456789abcdef", observed_ms: 90000, samples: samples.clone() })
+}
+
+test "history distinguishes measured zero, missed observations and an empty log" {
+    let empty = history_text(history_body([]), HISTORY_ID)?
+    assert empty.contains(HISTORY_ID) && empty.contains("No samples")
+    let recent = history_sample(20, 3020)
+    recent.requests = 4
+    recent.uploaded = 52
+    recent.downloaded = 70
+    recent.up_rate = 17
+    recent.down_rate = 23
+    recent.pending_bytes = 700
+    recent.pending = 1
+    recent.reads = 2
+    recent.unread_bytes = 99
+    recent.upload_limited = true
+    let text = history_text(history_body([history_sample(3040, 50), move recent]), HISTORY_ID)?
+    assert text.contains("3040 ms ago · 50 ms window · 3/2/1 · new requests: 0 · ↓ 0 B (0 B/s) · ↑ 0 B (0 B/s)")
+    assert !text.contains("Gap:") && text.contains("\n20 ms ago · 3020 ms window")
+    assert text.contains("new requests: 4 · ↓ 70 B (23 B/s) · ↑ 52 B (17 B/s) · 700 B queued (1 pending) · reads: 2 (99 B left) · upload limited")
+    let tail = history_sample(1200, 1100)
+    tail.downloaded = 1
+    let sparse = history_text(history_body([history_sample(3800, 1000), move tail]), HISTORY_ID)?
+    assert sparse.contains("↓ 1 B (0 B/s)") && sparse.contains("Gap: 1500 ms without counters")
+    assert sparse.contains("Latest observation is 1200 ms old.") && sparse.contains("accepted upload requests")
+    let normal = history_text(history_body([history_sample(1000, 50), history_sample(0, 1000)]), HISTORY_ID)?
+    assert !normal.contains("Gap:")
+}
+
+test "history rejects wrong transfers, invalid windows and out of order samples" {
+    assert (try history_text(history_body([]), "${HISTORY_ID}0123456789abcdef01234567")).is_err()
+    assert (try history_text(history_body([history_sample(60_000, 1)]), HISTORY_ID)).is_err()
+    assert (try history_text(history_body([history_sample(0, 0)]), HISTORY_ID)).is_err()
+    assert (try history_text(history_body([history_sample(0, std.u64.MAX)]), HISTORY_ID)).is_err()
+    let bad = history_sample(0, 1000)
+    bad.up_rate = 500
+    assert (try history_text(history_body([bad.clone()]), HISTORY_ID)).is_err()
+    bad.uploaded = 500
+    bad.downloaded = 1
+    assert (try history_text(history_body([move bad]), HISTORY_ID)).is_err()
+    assert (try history_text(history_body([history_sample(2000, 1), history_sample(900, 1101)]), HISTORY_ID)).is_err()
+    assert (try history_text(history_body([history_sample(2000, 1), history_sample(900, 1)]), HISTORY_ID)).is_err()
+    let reversed = history_body([history_sample(0, 1000), history_sample(1000, 1000)])
+    assert (try history_text(reversed, HISTORY_ID)).is_err()
+    let invalid = history_sample(0, 1000)
+    invalid.unchoked = 3
+    assert (try history_text(history_body([move invalid]), HISTORY_ID)).is_err()
+    let missing = history_body([history_sample(0, 1000)]).replace("\"requests\":0,", "")
+    assert (try history_text(missing, HISTORY_ID)).is_err()
+}
+
+test "history preserves exact JSON bytes and only shows known fields in human output" {
+    provide { std.sys.Stdio.Capture } {
+        let body = " { \"path\": \"/private/content\", \"id\": \"$HISTORY_ID\", \"action_version\": \"0123456789abcdef\", \"observed_ms\": 1, \"samples\": [] } "
+        show_history(body, HISTORY_ID, true)?
+        assert std.sys.Stdio.Capture.stdout_text()? == body
+        std.sys.Stdio.Capture.clear_stdout()
+        show_history(body, HISTORY_ID, false)?
+        assert std.sys.Stdio.Capture.stdout_text()? == "Transfer $HISTORY_ID · observed 1 ms since epoch\nNo samples in the last 60 seconds.\n"
+    }
+}

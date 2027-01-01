@@ -21,6 +21,7 @@ priv struct Priority {
 
 priv struct Request {
     revision: Option<u64> = .None
+    history: bool = false
     page: bool = false
     path: str = "snapshot"
     since: str = ""
@@ -29,6 +30,7 @@ priv struct Request {
 
 priv enum Reply {
     Data(Snapshot)
+    History(Option<History>)
     Files(FilePage)
     PageFailed
     LimitsChanged
@@ -68,7 +70,7 @@ priv fn credential(path: str) -> str needs { std.os.Libc, std.sys.Fs } fails { s
 }
 
 priv fn wire(host: str, token: str, req: Request) -> std.bytes.Bytes {
-    let method = if req.page || req.path == "snapshot" { "GET" } else { "POST" }
+    let method = if req.history || req.page || req.path == "snapshot" { "GET" } else { "POST" }
     let query = if req.path == "snapshot" && !req.since.is_empty() { "?since=${req.since}" } else { "" }
     let out = std.bytes.Bytes.new()
     out.push_str("$method /v1/${req.path}$query HTTP/1.1\r\nHost: $host\r\nConnection: close\r\nAuthorization: Bearer $token\r\n")
@@ -82,6 +84,7 @@ priv fn wire(host: str, token: str, req: Request) -> std.bytes.Bytes {
 }
 
 priv fn interpret(status: str, body: str, token: str, req: Request) -> Reply {
+    if req.history { return history_reply(status, body) }
     if req.path == "limits" {
         if status == "409" { return .LimitsChanged }
         if status == "403" { return .Failed("Only an operator can change speed limits.") }
@@ -113,23 +116,26 @@ priv fn interpret(status: str, body: str, token: str, req: Request) -> Reply {
 
 priv fn bad_response() -> std.sys.IoError { std.sys.io(.Invalid, "daemon response") }
 
-priv fn wait_socket(mut poll: std.sys.Poller, deadline: u64, input: std.sync.Channel<Request>)
+priv fn wait_socket(mut poll: std.sys.Poller, deadline: u64, input: std.sync.Channel<Request>, history: bool)
     needs { std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
     let ready: Vec<std.sys.PollEvent> = []
-    // Closing the window interrupts a blocked read or write within one poll slice.
+    // Closing the window interrupts any exchange. Ordinary requests also
+    // interrupt optional history reads within one UI frame.
+    let slice: u64 = if history { 16_000_000 } else { 100_000_000 }
     loop {
         let now = std.sys.Clock.now()
-        if input.is_closed() || now >= deadline { fail std.sys.io(.TimedOut, "daemon") }
-        if std.sys.Poll.wait(mut poll, mut ready, .Some(std.num.min(deadline - now, 100_000_000)))? > 0 { return }
+        if input.is_closed() || now >= deadline || history && input.len() > 0 { fail std.sys.io(.TimedOut, "daemon") }
+        if std.sys.Poll.wait(mut poll, mut ready, .Some(std.num.min(deadline - now, slice)))? > 0 { return }
     }
 }
 
 // One request per connection. Never follow redirects, forward credentials to a
 // proxy, or replay a write whose acknowledgement might have been lost.
-priv fn exchange(target: Endpoint, path: str, req: Request, input: std.sync.Channel<Request>) -> Reply
+priv fn exchange_session(target: Endpoint, path: str, req: Request, input: std.sync.Channel<Request>, mut auth: str) -> Reply
     needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let fd = match target {
-        .Tcp(addr) => std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+        .Tcp(addr) => std.sys.Net.connect(addr, .Some(if req.history { std.os.Timespec { sec: 0, nsec: 150_000_000 } }
+            else { std.os.Timespec { sec: 1, nsec: 0 } }))?
         .Local(state) => {
             if !state.starts_with("/") || std.sys.Fs.resolve(state)? != state {
                 fail std.sys.io(.Denied, "absolute state directory required")
@@ -153,9 +159,13 @@ priv fn exchange(target: Endpoint, path: str, req: Request, input: std.sync.Chan
         }
     }
     let token = credential(path)?
+    // Keep only a fingerprint on the worker. A rotated credential invalidates
+    // both queued history reads and responses already in flight.
+    if req.path == "snapshot" { auth = std.enc.hex_str(std.crypto.sha256(token)) }
+    if req.history && auth != std.enc.hex_str(std.crypto.sha256(token)) { return .History(.None) }
     let request = wire(host, token, req)
     let reading = req.page || req.path == "snapshot"
-    let deadline = std.sys.Clock.now() + if reading { 5_000_000_000 } else { 30_000_000_000 }
+    let deadline = std.sys.Clock.now() + if req.history { 750_000_000 } else if reading { 5_000_000_000 } else { 30_000_000_000 }
     std.sys.Net.set_nonblocking(fd, true)?
     let poll = std.sys.Poll.open()?
     defer { let _ = try std.sys.Poll.close(mut poll) }
@@ -163,7 +173,7 @@ priv fn exchange(target: Endpoint, path: str, req: Request, input: std.sync.Chan
     std.sys.Poll.register_fd(mut poll, fd.borrow(), key, std.sys.Interest.of(.Writable))?
     let sent: u64 = 0
     while sent < request.len() {
-        wait_socket(mut poll, deadline, input)?
+        wait_socket(mut poll, deadline, input, req.history)?
         let n = std.sys.Net.send_from(fd, request, sent) catch {
             std.sys.IoError { kind: .WouldBlock, .. } => continue
             err => fail err
@@ -177,7 +187,7 @@ priv fn exchange(target: Endpoint, path: str, req: Request, input: std.sync.Chan
     let size: Option<u64> = .None
     let status = ""
     loop {
-        wait_socket(mut poll, deadline, input)?
+        wait_socket(mut poll, deadline, input, req.history)?
         let n = std.sys.Net.recv_upto(fd, mut data, 65536) catch {
             std.sys.IoError { kind: .WouldBlock, .. } => continue
             err => fail err
@@ -205,6 +215,7 @@ priv fn exchange(target: Endpoint, path: str, req: Request, input: std.sync.Chan
             }
             start = sep + 4
         }
+        if req.history && (data.len() - start > HISTORY_LIMIT || (size ?? 0) > HISTORY_LIMIT) { fail bad_response() }
         if data.len() - start > 32 * 1024 * 1024 { fail bad_response() }
         if size is .Some(expected) {
             if data.len() - start == expected { break }
@@ -212,6 +223,7 @@ priv fn exchange(target: Endpoint, path: str, req: Request, input: std.sync.Chan
         } else if n == 0 { break }
     }
     let body = data.to_str_range(start, data.len()) catch { _ => fail bad_response() }
+    if req.history && credential(path)? != token { return .History(.None) }
     interpret(status, body, token, req)
 }
 
@@ -224,10 +236,12 @@ priv linear struct Worker {
 
 priv fn work(move worker: Worker) needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let Worker { input, output, target, path } = move worker
+    let auth = ""
     loop {
         let req = input.recv() catch { std.sync.ChannelClosed {} => break }
-        let result = exchange(target, path, req, input) catch {
-            std.sys.IoError {} => if req.page || req.path == "snapshot" { Reply.Failed("Check daemon and 0600 token file. Retrying…") }
+        let result = exchange_session(target, path, req, input, mut auth) catch {
+            std.sys.IoError {} => if req.history { Reply.History(.None) }
+                 else if req.page || req.path == "snapshot" { Reply.Failed("Check daemon and 0600 token file. Retrying…") }
                  else { Reply.Failed("No confirmation. Check the session before retrying.") }
         }
         if output.send(move result).is_err() { break }

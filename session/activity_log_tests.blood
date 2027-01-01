@@ -1,0 +1,164 @@
+namespace session
+
+test "activity covers real monotonic intervals and preserves disconnected traffic" {
+    provide { std.sys.Host, NoDevice } {
+        let e = Engine.open(std.sys.SocketAddr.localhost(0))?
+        defer { let _ = try e.close() }
+        e.record_activity(999_999)
+        let job = race_fixture()?
+        job.rates.sampled = 180_000_000
+        e.add(move job)?
+        e.jobs[0].requests = 3
+        e.jobs[0].rates.uploaded = 4100
+        e.jobs[0].rates.downloaded = 821
+        // A pause clears the snapshot rates. Bytes already accepted in
+        // this interval must still appear in the next history observation.
+        e.suspend(0)
+        e.record_activity(SECOND)
+        assert e.activity_history(e.jobs[0], SECOND).is_empty()
+        e.record_activity(SECOND + 999_999)
+        e.record_activity(SECOND)
+        e.record_activity(2 * SECOND)
+        e.jobs[0].requests += 1
+        e.jobs[0].rates.uploaded += 8011
+        e.record_activity(5 * SECOND + 1_000_000)
+        e.record_activity(6 * SECOND + 1_000_000)
+        let rows = e.activity_history(e.jobs[0], 6 * SECOND + 200_999_999)
+        assert rows.len() == 3 && rows[0].age_ms == 5200 && rows[0].elapsed_ms == 820
+        assert rows[0].requests == 3 && rows[0].peers == 0 && rows[0].uploaded == 4100
+        assert rows[0].up_rate == 5000 && rows[0].down_rate == 1001
+        assert rows[1].age_ms == 1199 && rows[1].elapsed_ms == 4001 && rows[1].requests == 1
+        assert rows[1].uploaded == 8011 && rows[1].up_rate == 2002 && rows[1].downloaded == 0
+        assert rows[2].age_ms == 199 && rows[2].elapsed_ms == 1000 && rows[2].requests == 0
+        assert rows[2].up_rate == 0 && rows[2].down_rate == 0 && !rows[2].interface_held
+        assert e.activity_history(e.jobs[0], 61 * SECOND).len() == 2
+        assert e.activity_history(e.jobs[0], 67 * SECOND).is_empty()
+    }
+}
+
+test "activity records queue depth, interest, holds and wide byte counters" {
+    provide { std.sys.Host, NoDevice } {
+        let e = Engine.open(std.sys.SocketAddr.localhost(0))?
+        defer { let _ = try e.close() }
+        e.add(race_fixture()?)?
+        let o = Observations { now: SECOND }
+        let a = Activity { connected: 5, interested: 3, unchoked: 2, pending: 25, upload_limited: true }
+        a.io.pending_bytes = 401_000
+        a.io.reads = 2
+        a.io.unread_bytes = 30_000
+        o.live.insert(1, move a)
+        e.jobs[0].rates.downloaded = std.u64.MAX
+        record_frame(mut e.history, mut e.jobs, 2, o, 0)
+        record_frame(mut e.history, mut e.jobs, 2, Observations { now: 2 * SECOND, held: true }, SECOND)
+        let point = e.activity_history(e.jobs[0], SECOND)[0]
+        assert point.age_ms == 0 && point.down_rate == std.u64.MAX && point.upload_limited
+        assert point.peers == 5 && point.interested == 3 && point.unchoked == 2
+        assert point.pending == 25 && point.pending_bytes == 401_000
+        assert point.reads == 2 && point.unread_bytes == 30_000 && !point.interface_held
+        let idle = e.activity_history(e.jobs[0], 2 * SECOND)[1]
+        assert idle.interface_held && idle.peers == 0 && idle.downloaded == 0 && idle.pending == 0
+        assert e.activity_history(e.jobs[0], 2 * SECOND - 1).len() == 1
+    }
+}
+
+test "reimport and same-millisecond additions never inherit an older observation" {
+    provide { std.sys.Host, NoDevice } {
+        let e = Engine.open(std.sys.SocketAddr.localhost(0))?
+        defer { let _ = try e.close() }
+        e.record_activity(0)
+        e.add(race_fixture()?)?
+        e.jobs[0].requests = 20
+        e.record_activity(SECOND)
+        assert e.activity_history(e.jobs[0], SECOND)[0].requests == 20
+        e.remove(0)
+        e.add(race_fixture()?)?
+        assert e.activity_history(e.jobs[0], SECOND).is_empty()
+        e.jobs[0].created_ms = 2000
+        e.jobs[0].requests = 2
+        e.record_activity(2 * SECOND)
+        assert e.activity_history(e.jobs[0], 2 * SECOND).is_empty()
+        e.record_activity(3 * SECOND)
+        let rows = e.activity_history(e.jobs[0], 3 * SECOND)
+        assert rows.len() == 1 && rows[0].requests == 2 && rows[0].elapsed_ms == 1000
+    }
+}
+
+test "quiet history shares sixty ticks and discards obsolete samples after a stall" {
+    provide { std.sys.Host, NoDevice } {
+        let e = Engine.open(std.sys.SocketAddr.localhost(0))?
+        defer { let _ = try e.close() }
+        e.add(race_fixture()?)?
+        for i in 0..151 { e.record_activity(i * SECOND) }
+        let rows = e.activity_history(e.jobs[0], 151 * SECOND - 1)
+        assert rows.len() == 60 && rows[0].age_ms == 59_999 && rows[59].age_ms == 999
+        for i in 0..60 {
+            let assert .Some(f) = e.history.frames.get(i)
+            assert f.rows.is_empty() && f.at_ms == (91 + i) * 1000
+        }
+        e.record_activity(240 * SECOND)
+        assert e.history.frames.len() == 1
+        let recent = e.activity_history(e.jobs[0], 240 * SECOND)
+        assert recent.len() == 1 && recent[0].elapsed_ms == 90_000
+    }
+}
+
+test "short connections to many transfers preserve every increment and release idle queues" {
+    provide { std.sys.Host, NoDevice } {
+        let e = Engine.open(std.sys.SocketAddr.localhost(0))?
+        defer { let _ = try e.close() }
+        e.record_activity(0)
+        e.jobs = Vec.filled(1024, race_fixture()?)
+        e.next_generation = e.jobs.len() + 1
+        for i in 0..e.jobs.len() {
+            e.jobs[i].generation = i + 1
+            e.jobs[i].requests = 1
+            e.jobs[i].rates.uploaded = i + 1
+        }
+        e.record_activity(SECOND)
+        e.record_activity(2 * SECOND)
+        let assert .Some(first) = e.history.frames.front()
+        assert first.rows.is_empty()
+        for job in e.jobs {
+            let history = e.activity_history(job, 2 * SECOND)
+            assert job.traffic.len() == 1 && history.len() == 2
+            assert history[0].requests == 1 && history[0].uploaded == job.generation
+            assert history[1].requests == 0 && history[1].uploaded == 0
+        }
+        for i in 3..=72 {
+            e.jobs[0].rates.downloaded += i
+            e.record_activity(i * SECOND)
+        }
+        assert e.jobs[0].traffic.len() == 60
+        let rows = e.activity_history(e.jobs[0], 73 * SECOND)
+        assert rows.len() == 59 && rows[0].downloaded == 14 && rows[58].downloaded == 72
+        assert e.jobs[1].traffic.is_empty() && e.jobs[1].traffic.capacity() == 0
+        e.record_activity(150 * SECOND)
+        let recent = e.activity_history(e.jobs[0], 150 * SECOND)
+        assert recent.len() == 1 && recent[0].elapsed_ms == 78_000 && recent[0].downloaded == 0
+        assert e.jobs[0].traffic.capacity() == 0
+    }
+}
+
+test "active history and its baseline follow a swap removal and a forced recheck" {
+    provide { std.sys.Host, NoDevice } {
+        let e = Engine.open(std.sys.SocketAddr.localhost(0))?
+        defer { let _ = try e.close() }
+        e.record_activity(0)
+        e.add(race_fixture()?)?
+        let other = race_fixture()?
+        other.meta = torrent.inspect("d4:infod6:lengthi7e4:name1:y12:piece lengthi7e6:pieces20:xxxxxxxxxxxxxxxxxxxxee")?
+        e.add(move other)?
+        e.jobs[0].requests = 11
+        e.jobs[1].requests = 4
+        e.jobs[1].rates.uploaded = 20
+        e.record_activity(SECOND)
+        e.jobs[1].rates.uploaded += 3
+        e.remove(0)
+        e.recheck(0)
+        e.jobs[0].requests += 1
+        e.record_activity(2 * SECOND)
+        let rows = e.activity_history(e.jobs[0], 2 * SECOND)
+        assert rows.len() == 2 && rows[0].requests == 4 && rows[0].uploaded == 20
+        assert rows[1].requests == 1 && rows[1].uploaded == 3
+    }
+}

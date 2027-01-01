@@ -225,6 +225,94 @@ def render(client, lab, directory, name, count=10, *, capture=None):
     print(name + ": " + summary)
 
 
+def history_recovery(client, lab, directory):
+    """Serve a real viewer snapshot with a scripted, sparse history on loopback."""
+    snapshot = lab.request("snapshot", viewer=True)
+    snapshot["activity_history"] = True
+    row = snapshot["transfers"][0]
+    route = f"/v1/transfers/{row['id']}/history"
+    samples = []
+    for i in range(37):
+        if 19 <= i < 24:
+            continue
+        requests = (i * 3) % 7 if i < 35 else 0
+        elapsed = 7200 if i == 24 else 1200
+        samples.append(dict(
+            age_ms=(36 - i) * 1200 + 420, elapsed_ms=elapsed,
+            peers=4 + i % 4 if i < 36 else 0, interested=i % 4, unchoked=i % 4, requests=requests,
+            uploaded=requests * BLOCK, downloaded=0, up_rate=requests * BLOCK * 1000 // elapsed,
+            down_rate=0, pending=0, pending_bytes=0, reads=0, unread_bytes=0,
+            upload_limited=False, interface_held=False,
+        ))
+    history = dict(id=row["id"], action_version=row["action_version"], samples=samples)
+    token = directory / "history-token"
+    token.write_text(os.urandom(32).hex())
+    paths = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.headers.get("Authorization") != "Bearer " + token.read_text():
+                return self.send_error(403)
+            paths.append(self.path)
+            now = time.time_ns() // 1_000_000
+            if self.path.startswith("/v1/snapshot"):
+                if name == "compact-activity":
+                    # Every successful poll returns after the next one is due.
+                    # The history request must still reach the worker.
+                    time.sleep(1.05)
+                payload = dict(snapshot, observed_ms=now, cursor=f"{len(paths):016x}")
+            elif self.path == route:
+                if paths.count(route) == 1:
+                    # No headers: the history deadline must release the worker.
+                    self.connection.settimeout(2)
+                    self.rfile.read(1)
+                    return
+                # The wall clock may step back after the matching snapshot.
+                payload = dict(history, observed_ms=now - 10000)
+                if paths.count(route) == 2:
+                    payload["samples"] = samples[1:]
+                if paths.count(route) == 3:
+                    if name == "compact-activity":
+                        # A valid response authenticated with the previous token
+                        # must not populate the chart after rotation.
+                        token.write_text(os.urandom(32).hex())
+                    else:
+                        payload["samples"] = samples[::-1]
+            else:
+                return self.send_error(404)
+            body = json.dumps(payload).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, args=(0.05,))
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}"
+            for name in ("history", "compact-activity"):
+                png = directory / (name + ".png")
+                args = [client, url, token, "--headless-render", png]
+                if name == "compact-activity":
+                    args.append("--compact-activity")
+                paths.clear()
+                result = subprocess.run(args, timeout=15, stderr=subprocess.PIPE, text=True)
+                check(result.returncode == 0 and "daemon samples=32" in result.stderr.splitlines(),
+                      f"{name}: history did not recover")
+                check(len(paths) == 8 and paths[1::2] == [route] * 4 and
+                      all(p.startswith("/v1/snapshot") for p in paths[::2]),
+                      "expected one selected history request per snapshot")
+                check(png.is_file(), f"missing {name} capture")
+        finally:
+            server.shutdown()
+            thread.join()
+    print("Desktop Activity: timeout, token rotation, invalid order and recovery with 32 daemon samples")
+
+
 def dht_download(node, lab, digest):
     """Script the daemon's read-only KRPC exchange on private loopback."""
     route = f"transfers/{digest}"
@@ -615,6 +703,7 @@ def exercise(client, lab, port, directory, peer_binary):
         render(client, lab, directory, "files")
     lab.wait(lambda rows: not rows[0]["peer_list"])
     render(client, lab, directory, "viewer")
+    history_recovery(client, lab, directory)
     saved = lab.request("snapshot").get("limits")
     if saved:
         # Match the usual capture draft. The preview must still show an
@@ -687,7 +776,7 @@ def main():
         if args.review:
             review = DESKTOP / ".tools/review"
             review.mkdir(exist_ok=True)
-            names = ["activity", "dark", "files", "viewer", "add", "add-error", "magnet", "limits", "priorities", "sharing"]
+            names = ["history", "compact-activity", "activity", "dark", "files", "viewer", "add", "add-error", "magnet", "limits", "priorities", "sharing"]
             if args.native_actions:
                 names.extend(["trackers", "dht"])
             if args.utp_peers:

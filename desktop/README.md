@@ -24,8 +24,20 @@ Use **Ctrl/Cmd+F** to search and **↑/↓** to change selection.
 Select a column heading to sort, then select it again to reverse the order.
 Use the sidebar to switch themes for this session. The inspector
 shows the daemon's reason, peer and tracker details, and files in pages of
-128. Activity keeps up to 60 seconds of observations for the selection.
-Blank time before the first sample means there is no history. **Add torrent**
+128.
+
+**Activity** reads [the last minute](../docs/control.md#inspect-transfer-history)
+from the daemon, including time before you selected the transfer. Drag
+across the lanes or focus the chart and use **←/→** to inspect a second.
+**Home** moves to the oldest second and **End** returns to the latest.
+The connected and interested counts share a scale. Requests count upload
+requests accepted in the selected interval. The detail line shows its
+duration, open slots among interested peers, queued bytes and any reads
+in progress. A short mark means zero. A blank second has no observation.
+Older daemons show a local chart for the current selection without a
+request count.
+
+**Add torrent**
 takes an absolute torrent path or a magnet link. Use an absolute data
 directory. Both paths must be under the daemon's allowed root.
 Press **Ctrl/Cmd+Enter** to submit. **Escape** cancels the form before dispatch.
@@ -153,6 +165,10 @@ that requests and verifies blocks. Ten real session rows include uploads,
 waiting downloads, a paused transfer and a deliberately damaged seed. The
 first row has 129 files. The test checks the daemon's counters for one full
 snapshot and at least two incremental refreshes in each activity view.
+It also runs a local viewer fixture with sparse samples, a delayed response,
+an out-of-order history, a clock step and a credential change. The compact
+fixture takes longer than the poll interval to serve every snapshot. Both
+views must recover and display the latest history.
 The harness checks deferred files, both pages and
 the switch to session-wide deferral at 65 transfers. It stops the daemon
 and removes the fixture directory on exit.
@@ -160,6 +176,7 @@ and removes the fixture directory on exit.
 With `--review`, these 2640×1680 PNGs remain under `desktop/.tools/review/`:
 
 - `activity.png`: operator controls and a live upload.
+- `history.png` (2640×1680) and `compact-activity.png` (1920×1280): scripted viewer history.
 - `dark.png`: dark theme sorted by upload speed.
 - `files.png`: read-only file inspector after fetching offset 0.
 - `priorities.png`: a paused download with one skipped file and twelve visible controls at 1920×1280.

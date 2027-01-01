@@ -103,7 +103,7 @@ priv fn snapshot(mut history: SnapshotHistory, e: session.Engine, access: Access
     let body = std.bytes.Bytes.with_capacity(if base == 0 { 256 + 1024 * e.jobs.len() } else { 512 })
     let batch = e.observations(now, true)
     body.push_str("{\"sequence\":${history.sequence},\"observed_ms\":$observed_ms,\"read_only\":${access == .Viewer},\"paused_import\":true,")
-    body.push_str("\"cursor\":\"$cursor\",\"transfer_count\":${e.jobs.len()},")
+    body.push_str("\"cursor\":\"$cursor\",\"transfer_count\":${e.jobs.len()},\"activity_history\":true,")
     body.push_str("\"limits\":${std.json.encode(limit_view(e, limit_version))},")
     if base != 0 { body.push_str("\"base_cursor\":\"$since\",\"elapsed_ms\":$elapsed,") }
     if e.interface_required() {
@@ -127,5 +127,14 @@ priv fn snapshot(mut history: SnapshotHistory, e: session.Engine, access: Access
     if base == 0 { count_snapshot(mut history.full, rows, body.len()) }
     else { count_snapshot(mut history.delta, rows, body.len()) }
     remember_cursor(mut history, access, move cursor, tick_ms)
+    Reply { body: move body }
+}
+
+priv fn activity_history(e: session.Engine, j: session.Job, observed_ms: u64, now: u64) -> Reply {
+    let body = std.bytes.Bytes.new()
+    body.push_str(std.json.encode(session.ActivityHistory {
+        id: j.id.clone(), action_version: j.action_version.clone(), observed_ms,
+        samples: e.activity_history(j, now)
+    }))
     Reply { body: move body }
 }

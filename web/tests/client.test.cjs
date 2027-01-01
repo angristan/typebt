@@ -71,6 +71,8 @@ test('TypeBT local lab',async t=>{
         }
         if(req.method()==='GET'&&api.page&&url.pathname.endsWith('/files'))
           return api.page(route,Number(url.searchParams.get('offset')));
+        if(req.method()==='GET'&&api.history&&/^\/v1\/transfers\/(?:[a-f0-9]{40}|[a-f0-9]{64})\/history$/.test(url.pathname))
+          return api.history(route,url.pathname.split('/')[3],readOnly);
         if(req.method()!=='POST'){issues.push('unexpected request');return route.abort()}
         api.writes.push([url.pathname,req.postDataJSON()]);
         if(url.pathname==='/v1/limits'&&api.limitWrite)return api.limitWrite(route);
@@ -99,6 +101,217 @@ test('TypeBT local lab',async t=>{
     assert.equal(api.since,since);
   }
   const caps={upload_kib_s:64,download_kib_s:4096,version:'0123456789abcdef'};
+  const point=(age_ms,values={})=>({age_ms,elapsed_ms:1000,peers:0,interested:0,unchoked:0,
+    requests:0,uploaded:0,downloaded:0,up_rate:0,down_rate:0,pending:0,pending_bytes:0,
+    reads:0,unread_bytes:0,upload_limited:false,interface_held:false,...values});
+  const log=(t,samples)=>({id:t.id,action_version:t.action_version,observed_ms:Date.now(),samples});
+  await example('daemon history uses earlier demand, queue evidence, measured zero and gaps',async(p,$,api)=>{
+    const row=api.items[0];
+    Object.assign(row,{action_version:a,up_rate:0,heading:'Upload limit',inspect:'peers',
+      reason:'Waiting for upload credit before serving the next request.',upload_limited:true});
+    const full={cursor:a,transfer_count:1,paused_import:true,activity_history:true,limits:caps};
+    const points=[point(59999,{elapsed_ms:55}),point(5025,{interface_held:true}),point(2050,{elapsed_ms:2975,
+      peers:4,interested:1,unchoked:1,requests:12,uploaded:30464,up_rate:10240,reads:2,unread_bytes:16384}),
+      point(1025),point(25,{peers:1,interested:1,unchoked:1,pending:2,pending_bytes:32768,upload_limited:true})];
+    const calls=[];
+    api.history=(route,id,viewer)=>{
+      calls.push([id,viewer]);
+      return route.fulfill({json:log(row,points)});
+    };
+    await tick(p,api,null,full);
+    await $('#age').getByText('5 samples').waitFor();
+    assert.deepEqual(calls,[[row.id,false]]);
+    assert.equal(await p.evaluate(()=>traces.size),0);
+    assert.equal(await $('.track.requests rect').count(),5);
+    assert.equal(await $('.track.requests rect.zero').count(),4);
+    assert.equal(await $('.track.want rect').nth(2).getAttribute('height'),'6');
+    assert.equal(await $('[data-read=requests]').innerText(),'0');
+    assert.match(await $('#sample-note').innerText(),/^25 ms ago · 1,000 ms interval .*32\.0 KiB queued · Upload limited/);
+    await $('#scrub').fill('57');
+    assert.equal(await $('[data-read=up]').innerText(),'10.0 KiB/s');
+    assert.equal(await $('[data-read=requests]').innerText(),'12');
+    assert.match(await $('#scrub').getAttribute('aria-valuetext'),/2,050 ms ago, 4 connected, 1 interested, 12 new upload requests/);
+    assert.match(await $('#sample-note').innerText(),/2,975 ms interval · 1 unchoked · 0 B queued · 2 reads \(16.0 KiB left\)/);
+    await $('#scrub').press('ArrowLeft');
+    assert.equal(await $('[data-read=up]').innerText(),'—');
+    assert.match(await $('#sample-note').innerText(),/No sample/);
+    await $('#scrub').fill('54');
+    assert.match(await $('#sample-note').innerText(),/Interface held/);
+    await $('#scrub').press('Home');
+    assert.match(await $('#sample-note').innerText(),/55 ms interval/);
+    await $('#scrub').press('End');
+    points.push(point(0)); // invalid: 25 ms between samples
+    await tick(p,api,a,{...full,cursor:b,base_cursor:a,transfers:[]});
+    await $('#sample-note').getByText(/Stale/).waitFor();
+    assert.ok(await $('#act').isEnabled());
+    assert.equal(await $('#age').textContent(),'5 samples');
+    points.splice(0,points.length);
+    await tick(p,api,b,{...full,cursor:c,base_cursor:b,transfers:[]});
+    await $('#sample-note').getByText(/No samples in the last minute/).waitFor();
+    assert.equal(await $('[data-read=requests]').innerText(),'—');
+    assert.equal(await p.evaluate(()=>document.activeElement.id),'scrub');
+    await $('#tab1').click();
+    await tick(p,api,c,{...full,cursor:a,base_cursor:c,transfers:[]});
+    assert.equal(calls.length,3);
+    await $('#collapse').click();
+    await tick(p,api,a,{...full,cursor:b,base_cursor:a,transfers:[]});
+    assert.equal(calls.length,3);
+  },{n:1});
+  await example('daemon history rejects stale selections, actions and credentials',async(p,$,api)=>{
+    const [first,second]=api.items;
+    first.action_version=a;
+    second.action_version=b;
+    second.id='f'.repeat(64);
+    const full={cursor:a,transfer_count:2,paused_import:true,activity_history:true};
+    const delayed=[];
+    const calls=[];
+    api.history=(route,id,viewer)=>{
+      calls.push([id,viewer]);
+      if(!viewer&&calls.length<=3)return new Promise(done=>delayed.push(async()=>{
+        await route.fulfill({status:401,json:{ok:false,error:'Denied'}}).catch(()=>{});
+        done();
+      }));
+      const current=id===first.id?first:second;
+      return route.fulfill({json:log(current,[point(1,{requests:viewer?12:5})])});
+    };
+    await tick(p,api,null,full);
+    await p.waitForFunction(()=>activityPage?.controller);
+    await $('#rows button').nth(1).click();
+    await p.waitForFunction(id=>activityPage?.controller&&activityPage.id===id,second.id);
+    second.action_version=c;
+    await tick(p,api,a,{...full,cursor:b,base_cursor:a,transfers:[second]});
+    await p.waitForFunction(version=>activityPage?.controller&&activityPage.version===version,c);
+    api.snapshot=full;
+    await p.evaluate(hash=>location.hash=hash,'token='+viewer);
+    await $('#viewer').waitFor();
+    await $('[data-read=requests]').getByText('12').waitFor();
+    await p.evaluate(()=>stopReading());
+    assert.equal(delayed.length,3);
+    for(const release of delayed)await release();
+    assert.deepEqual(calls,[[first.id,false],[second.id,false],[second.id,false],[first.id,true]]);
+    assert.equal(await $('[data-read=requests]').innerText(),'12');
+    assert.equal(await $('#name').textContent(),first.name);
+    assert.ok(await $('#viewer').isVisible());
+    assert.ok(await $('#act').isDisabled());
+  },{n:2});
+  await example('history failures are local and recovery requires another snapshot',async(p,$,api)=>{
+    const row=api.items[0];
+    row.action_version=a;
+    const full={activity_history:true};
+    let response={...log(row,[point(3)]),id:fixture(1).id};
+    let reads=0;
+    api.history=route=>{reads++;return response?route.fulfill({json:response}):route.abort()};
+    await tick(p,api,null,full);
+    await $('#sample-note').getByText(/unavailable/).waitFor();
+    for(const bad of [{action_version:b},{samples:[point(60000)]},{samples:[point(55,{elapsed_ms:0})]},
+      {samples:[point(600,{peers:1,interested:2})]},{samples:[point(0,{unchoked:1})]},
+      {samples:[point(100,{reads:-1})]},{samples:[point(1,{upload_limited:1})]},
+      {samples:[point(0),point(1500)]},{samples:[point(2050),point(1000,{elapsed_ms:1100})]},
+      {samples:[point(2050),point(1000,{elapsed_ms:999})]},
+      {samples:[point(0,{up_rate:50})]},{samples:[point(0,{downloaded:100})]},
+      {samples:[point(58,{pending_bytes:'0'})]},{samples:[point(10,{up_rate:undefined})]},
+      {observed_ms:-1},{samples:Array(61).fill(point(0))},null]){
+      response=bad&&{...log(row,[point(0)]),...bad};
+      const before=reads;
+      await tick(p,api,null,full);
+      await p.waitForFunction(()=>!activityPage?.controller);
+      assert.equal(reads,before+1);
+      assert.ok(await $('#act').isEnabled());
+      assert.equal(await $('.track.requests rect').count(),0);
+      assert.match(await $('#sample-note').innerText(),/unavailable/);
+    }
+    response=log(row,[point(1100,{requests:7})]);
+    await tick(p,api,null,full);
+    await $('#age').getByText('1 sample',{exact:true}).waitFor();
+    assert.equal(await $('[data-read=requests]').innerText(),'—');
+    assert.match(await $('#sample-note').innerText(),/Latest: 1,100 ms ago/);
+    await $('#scrub').fill('58');
+    assert.equal(await $('[data-read=requests]').innerText(),'7');
+    api.offline=true;
+    await tick(p,api,null,full);
+    assert.match(await $('#sample-note').innerText(),/Stale/);
+    assert.ok(await $('#act').isDisabled());
+    api.offline=false;
+    const last=reads;
+    await tick(p,api,null,{activity_history:'true'});
+    assert.ok(await $('#act').isDisabled());
+    await tick(p,api,null,{});
+    assert.ok(await $('#act').isEnabled());
+    assert.equal(await $('.track.requests').count(),0);
+    assert.equal(reads,last);
+  },{n:1});
+  await example('a newer snapshot supersedes delayed history and preserves tiny transfers',async(p,$,api)=>{
+    const row=api.items[0];
+    row.action_version=a;
+    const full={activity_history:true};
+    let release,started;
+    const holding=new Promise(done=>started=done);
+    api.history=route=>new Promise(done=>{
+      release=async()=>{
+        await route.fulfill({status:401,json:{error:'No longer current'}}).catch(()=>{});
+        done();
+      };
+      started();
+    });
+    await tick(p,api,null,full);
+    await holding;
+    await $('#sample-note').getByText(/Loading activity/).waitFor();
+    const sample=point(120,{elapsed_ms:1100,uploaded:1,downloaded:1,requests:1});
+    let calls=0;
+    api.history=route=>{calls++;return route.fulfill({json:log(row,[sample])})};
+    await tick(p,api,null,full);
+    await $('[data-read=up]').getByText('<1 B/s').waitFor();
+    await release();
+    assert.ok(await $('#act').isEnabled());
+    assert.equal(await $('[data-read=down]').innerText(),'<1 B/s');
+    assert.equal(await $('.track.up rect.zero,.track.down rect.zero').count(),0);
+    assert.match(await $('.trace-head').innerText(),/Peak <1 B\/s/);
+    await p.evaluate(()=>Object.defineProperty(document,'hidden',{value:true,configurable:true}));
+    await tick(p,api,null,full);
+    assert.equal(calls,1);
+    await p.evaluate(()=>{delete document.hidden;document.dispatchEvent(new Event('visibilitychange'))});
+    await p.waitForFunction(()=>activityPage?.status==='ready');
+    assert.equal(calls,2);
+    await $('#act').click();
+    await p.waitForFunction(()=>!pending&&online&&activityPage?.status==='ready');
+    assert.equal(calls,3);
+    assert.deepEqual(api.writes,[[`/v1/transfers/${row.id}/pause`,{version:a}]]);
+  },{n:1});
+  for(const [width,height] of [[1280,800],[761,660],[320,640]])await example(`daemon history at ${width}`,async(p,$,api)=>{
+    const row=api.items[0];
+    Object.assign(row,{action_version:a,up_rate:0,heading:'Waiting for requests',inspect:'peers',
+      reason:'One interested peer has an upload slot. No new requests are queued.'});
+    const samples=Array.from({length:60},(_,i)=>{
+      const peers=i<12?1:i<38?4:2;
+      const interested=i<8?0:i<15?1:i<33?3:1;
+      const requests=i>10&&i<50?(i*7%11+2)*(i<14?1:interested):0;
+      const up=requests*16384,down=i<30?((i*3)%10)*8192:0;
+      return point((59-i)*1000+120,{peers,interested,unchoked:interested,requests,
+        uploaded:up,up_rate:up,downloaded:down,down_rate:down});
+    }).filter((_,i)=>i<38||i>40);
+    api.history=route=>route.fulfill({json:log(row,samples)});
+    await tick(p,api,null,{activity_history:true});
+    if(width===320){
+      await $('#menu').click();
+      await $('#theme').click();
+      await p.keyboard.press('Escape');
+      await $('.record').first().click();
+    }
+    await $('#age').getByText('57 samples').waitFor();
+    assert.equal(await $('#panel').evaluate(el=>el.scrollWidth-el.clientWidth),0);
+    assert.equal(await p.evaluate(()=>document.body.scrollWidth),width);
+    if(process.env.REVIEW)await $('#inspector').screenshot({path:`build/web-review/history-${width}.png`});
+    await $('#scrub').press('Home');
+    assert.equal(await $('#panel').evaluate(el=>el.scrollWidth-el.clientWidth),0);
+    await $('#scrub').press('ArrowRight');
+    assert.ok(await $('#sample-note').isVisible());
+    await $('#scrub').press('Escape');
+    assert.ok(await $('#inspector').isHidden());
+    assert.ok(await p.evaluate(()=>document.activeElement===rowTarget()));
+    await p.keyboard.press('Enter');
+    await $('#age').getByText('57 samples').waitFor();
+    assert.equal(await $('#scrub').inputValue(),'59');
+  },{width,height,n:1});
   await example('session limits validate with the entire snapshot, including peer flags',async(p,$,api)=>{
     assert.ok(await $('#limits').isHidden());
     const row={...api.items[0],action_version:a};

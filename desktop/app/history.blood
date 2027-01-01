@@ -1,0 +1,90 @@
+namespace ribbon
+
+@derive(std.Json)
+priv struct Sample {
+    age_ms: u64
+    elapsed_ms: u64
+    peers: u64
+    interested: u64
+    unchoked: u64
+    requests: u64
+    uploaded: u64
+    downloaded: u64
+    up_rate: u64
+    down_rate: u64
+    pending: u64
+    pending_bytes: u64
+    reads: u64
+    unread_bytes: u64
+    upload_limited: bool
+    interface_held: bool
+}
+
+@derive(std.Json)
+priv struct History {
+    id: str
+    action_version: str
+    observed_ms: u64
+    samples: Vec<Sample>
+}
+
+priv const HISTORY_LIMIT: u64 = 65536
+
+priv fn history_reply(status: str, body: str) -> Reply {
+    if status != "200" || body.len() > HISTORY_LIMIT { return .History(.None) }
+    let h = std.json.decode<History>(body) catch { std.json.Bad {} => return .History(.None) }
+    if (h.id.len() != 40 && h.id.len() != 64) || !hex(h.id) || std.text.ascii_lower_str(h.id) != h.id ||
+        !valid_cursor(h.action_version) || h.samples.len() > 60 { return .History(.None) }
+    let previous: Option<u64> = .None
+    for p in h.samples {
+        if p.age_ms >= 60000 || p.elapsed_ms == 0 || p.elapsed_ms > MAX_AGE_MS ||
+            p.unchoked > p.interested || p.interested > p.peers ||
+            p.up_rate != std.sys.telemetry_mul_div(p.uploaded, 1000, p.elapsed_ms) ||
+            p.down_rate != std.sys.telemetry_mul_div(p.downloaded, 1000, p.elapsed_ms) { return .History(.None) }
+        if previous is .Some(age) && (p.elapsed_ms < 1000 || age < p.age_ms + p.elapsed_ms) { return .History(.None) }
+        previous = .Some(p.age_ms)
+    }
+    .History(.Some(move h))
+}
+
+// One opportunity per accepted snapshot. Keep the outstanding read separate
+// from the page/snapshot slot so the next command can interrupt its poll.
+@derive(Copy)
+priv enum HistoryRead { Idle, Due, Pending }
+
+priv struct Activity {
+    read: HistoryRead = .Idle
+    failed: bool = false
+    history: Option<History> = .None
+    seconds_ago: u64 = 0
+}
+
+priv fn advertised(s: State) -> bool { s.data.activity_history is .Set(true) }
+
+priv fn history_visible(s: State) -> bool {
+    advertised(s) && s.online && s.panel is .Activity && !s.selected.is_empty() &&
+        !s.writing && s.queued.is_none()
+}
+
+priv fn history_request(mut s: State) -> Option<Request> {
+    if !(s.activity.read is .Due) || !history_visible(s) { return .None }
+    s.activity.read = .Pending
+    .Some(Request { history: true, path: "transfers/${s.selected}/history" })
+}
+
+priv fn receive_history(mut s: State, move result: Option<History>) {
+    if !(s.activity.read is .Pending) { return }
+    let seconds_ago = s.activity.seconds_ago
+    s.activity = Activity { failed: true, seconds_ago }
+    if !history_visible(s) { return }
+    let .Some(h) = move result else { return }
+    // The single worker delivers replies in order. Wall time can move
+    // backwards between the snapshot and this separate observation.
+    if h.id != s.selected { return }
+    for t in s.data.transfers {
+        if t.id == h.id && t.action_version is .Some(version) && version == h.action_version {
+            s.activity = Activity { history: .Some(move h), seconds_ago }
+            return
+        }
+    }
+}

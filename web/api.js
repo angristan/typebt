@@ -67,6 +67,8 @@ function reconnect(message=''){
   authError=message;
   session++;
   resetFiles();
+  resetActivity();
+  daemonHistory=false;
   stalePriorities.clear();
   readOnly=null;pausedImport=false;limits=null;awaitingLimits=null;
   if(dialog.open)dialog.close();
@@ -143,6 +145,7 @@ async function mutate(action,t,body,cancel){
   stopReading();
   $('#swarm').replaceChildren();
   pending=true;
+  if(activityPage)renderInspector();
   controls();
   if(button)button.textContent=cancel?'Resolving…':'Working…';
   if(form)form.textContent='';

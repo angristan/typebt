@@ -1,0 +1,282 @@
+namespace ribbon
+
+priv fn with_history(body: str) -> str {
+    body.replace(r#""sequence":"#, r#""activity_history":true,"sequence":"#)
+}
+
+priv fn history_body() -> str {
+    let first = r#"{"age_ms":59999,"elapsed_ms":30,"peers":8,"interested":2,"unchoked":1,"requests":3,"uploaded":11,"downloaded":12,"up_rate":366,"down_rate":400,"pending":0,"pending_bytes":0,"reads":0,"unread_bytes":0,"upload_limited":false,"interface_held":false}"#
+    let last = first.replace("59999", "4").replace(":30", ":3100").replace(":3,", ":0,")
+        .replace(":11,", ":1,").replace(":12,", ":0,").replace(":366,", ":0,").replace(":400,", ":0,")
+    "{\"id\":\"0123456789abcdef0123456789abcdef01234567\",\"action_version\":\"0123456789abcdef\",\"observed_ms\":12346,\"samples\":[$first,$last]}"
+}
+
+test "daemon samples predate selection, share a peer scale and preserve sparse zero readings" {
+    for viewer in [false, true] {
+        let s = State { viewer }
+        deliver(mut s, with_history(full_body(example(), 1)), 10)
+        let assert .Some(req) = history_request(mut s)
+        let get = wire("typebt", "fixture", req).to_str() ?? ""
+        assert get.starts_with("GET /v1/transfers/${s.selected}/history HTTP/1.1")
+        assert get.contains("Authorization: Bearer fixture") && !get.contains("Content-Length")
+        assert history_request(mut s).is_none()
+        receive(mut s, interpret("200", history_body(), "fixture", req), 11)
+        let points = chart_points(s)
+        assert s.online && writable(s) != viewer && s.history.is_empty()
+        assert points.len() == 2 && points[0].at == 59999 && points[1].at == 4
+        assert peak_for(points, 0) == 8 && peak_for(points, 1) == 8
+        assert value(points[0], 4) == 3 && value(points[1], 4) == 0
+        assert coverage(s, points.len()) == "Daemon · 2 samples in 60 s · partial"
+        assert history_request(mut s).is_none()
+        deliver(mut s, with_history(idle_body()), 12)
+        assert history_request(mut s).is_some()
+        let empty = "{\"id\":\"${s.selected}\",\"action_version\":\"0123456789abcdef\",\"observed_ms\":14000,\"samples\":[]}"
+        receive(mut s, history_reply("200", empty), 13)
+        assert chart_points(s).is_empty() && coverage(s, 0).contains("no samples")
+    }
+}
+
+test "unavailable history leaves the snapshot and actions usable until the next successful poll" {
+    let good = history_body()
+    for bad in [
+        good.replace("59999", "60000"), good.replace("59999", "3103"), good.replace("59999", "0"),
+        good.replace(":366,", ":500,"), good.replace(":400,", ":0,"),
+        good.replace(":3100,", ":18446744073710,"), good.replace(":3100,", ":999,").replace(r#""uploaded":1,"#, r#""uploaded":0,"#),
+        good.replace(":30,", ":0,"), good.replace(":8,", ":1,"), good.replace(":2,", ":0,"),
+        good.replace(":11,", ":-1,"), good.replace(":11,", ":18446744073709551616,"),
+        good.replace("false", "0"), good.replace("interface_held", "unknown"),
+        good.replace("0123456789abcdef", "0123456789abcdEf"), good.replace("observed_ms", "when"),
+        good.replace("action_version", "version"), good.replace("01234567", "123"), "{}"
+    ] { assert history_reply("200", bad) is .History(.None) }
+    assert history_reply("200", good.replace("59999", "3104")) is .History(.Some)
+    for status in ["401", "403", "404", "503", "206"] {
+        let s = State {}
+        deliver(mut s, with_history(full_body(example(), 1)), 10)
+        let assert .Some(req) = history_request(mut s)
+        receive(mut s, interpret(status, good, "fixture", req), 11)
+        assert s.online && writable(s) && coverage(s, 0).contains("unavailable")
+        assert !s.resync && history_request(mut s).is_none()
+        deliver(mut s, with_history(idle_body()), 12)
+        assert history_request(mut s).is_some()
+        receive(mut s, history_reply("200", good.replace("12346", "14001")), 13)
+        assert !s.activity.failed && chart_points(s).len() == 2
+    }
+}
+
+test "selection, role, action version and tab changes invalidate outstanding daemon history" {
+    let body = with_history(full_body(two_rows(), 2))
+    for mode in ["select", "tab", "role", "version", "id", "failed", "snapshot"] {
+        let s = State {}
+        deliver(mut s, body, 10)
+        let id = s.selected.clone()
+        assert history_request(mut s).is_some()
+        let reply = history_body()
+        match mode {
+            "select" => { update(mut s, .Step(true)); assert s.selected != id; update(mut s, .Step(false)) }
+            "tab" => { update(mut s, .Open(.Peers)); update(mut s, .Open(.Activity)) }
+            "role" => deliver(mut s, body.replace("aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb").replace(r#""read_only":false"#, r#""read_only":true"#), 11)
+            "snapshot" => deliver(mut s, body.replace("aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"), 11)
+            "failed" => read_failed(mut s, "Disconnected")
+            "id" => reply = reply.replace("01234567\"", "98765432\"")
+            _ => reply = reply.replace("abcdef\"", "abcde0\"")
+        }
+        if mode == "role" { assert s.online && s.data.read_only }
+        receive(mut s, history_reply("200", reply), 12)
+        assert s.selected == id && s.activity.history.is_none()
+        update(mut s, .Open(.Peers))
+        assert history_request(mut s).is_none()
+    }
+}
+
+test "overdue snapshots leave a bounded turn for daemon history" {
+    let requests = std.sync.Channel.new<Request>(2)
+    defer requests.release()
+    let sink = requests.sink()
+    defer sink.release()
+    let replies = std.sync.Channel.new<Reply>(2)
+    defer replies.release()
+    let s = State {}
+    let _ = pump(mut s, sink, replies, 1)
+    let now: u64 = 1
+    for body in [full_body(example(), 1), idle_body()] {
+        let assert .Ok(snapshot) = requests.try_recv()
+        assert snapshot.path == "snapshot"
+        assert replies.try_send(interpret("200", with_history(body), "fixture", snapshot)).is_ok()
+        now += 1_100_000_000
+        assert pump(mut s, sink, replies, now)
+        let _ = pump(mut s, sink, replies, now + 16_000_000)
+        assert s.online && !s.reading && s.activity.read is .Pending
+        assert requests.try_recv() is .Ok(read) && read.history
+        let _ = pump(mut s, sink, replies, now + 32_000_000)
+        assert requests.len() == 0
+        // A stalled optional read must still yield to the regular poll.
+        let late = s.data.sequence == 11
+        if late {
+            let _ = pump(mut s, sink, replies, now + 200_000_000)
+            assert s.reading && requests.len() == 1
+            assert replies.try_send(.History(.None)).is_ok()
+        } else {
+            assert replies.try_send(history_reply("200", history_body())).is_ok()
+        }
+        now += 210_000_000
+        assert pump(mut s, sink, replies, now)
+        assert s.reading && requests.len() == 1 && s.online
+        assert s.activity.failed == late && s.activity.history.is_some() != late
+    }
+}
+
+test "history never holds a write slot or consumes a write acknowledgement" {
+    let requests = std.sync.Channel.new<Request>(2)
+    defer requests.release()
+    let sink = requests.sink()
+    defer sink.release()
+    let replies = std.sync.Channel.new<Reply>(2)
+    defer replies.release()
+    let s = State { next: 100 }
+    deliver(mut s, with_history(full_body(example(), 1)), 10)
+    let _ = pump(mut s, sink, replies, 11)
+    assert !s.reading && s.activity.read is .Pending
+    update(mut s, .Change(s.selected.clone(), "pause"))
+    let _ = pump(mut s, sink, replies, 12)
+    assert s.writing && requests.len() == 2
+    assert requests.try_recv() is .Ok(read) && read.history
+    assert requests.try_recv() is .Ok(write) && write.path.ends_with("/pause")
+    assert replies.try_send(history_reply("200", history_body())).is_ok()
+    let _ = pump(mut s, sink, replies, 13)
+    assert s.writing && s.activity.history.is_none() && requests.len() == 0
+    assert replies.try_send(.Accepted).is_ok()
+    let _ = pump(mut s, sink, replies, 14)
+    assert !s.writing && s.reading && requests.try_recv() is .Ok(req) && req.path == "snapshot"
+}
+
+test "old daemons never receive a history request and reselecting starts a new local chart" {
+    let s = State {}
+    deliver(mut s, full_body(two_rows(), 2), 10)
+    assert !advertised(s) && history_request(mut s).is_none() && chart_points(s).len() == 1
+    update(mut s, .Step(true))
+    assert chart_points(s).is_empty()
+    deliver(mut s, with_history(full_body(two_rows(), 2)).replace("aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"), 11)
+    assert history_request(mut s).is_some()
+    receive(mut s, .History(.None), 12)
+    assert s.activity.failed && writable(s)
+    update(mut s, .Step(false))
+    assert history_request(mut s).is_none()
+    deliver(mut s, with_history(full_body(two_rows(), 2)).replace("aaaaaaaaaaaaaaaa", "cccccccccccccccc"), 13)
+    assert history_request(mut s).is_some()
+    receive(mut s, history_reply("200", history_body()), 14)
+    assert chart_points(s).len() == 2
+    deliver(mut s, full_body(two_rows(), 2), 15)
+    assert history_request(mut s).is_none() && chart_points(s).len() == 1
+}
+
+test "the five Activity lanes and timing evidence fit the compact and standard inspectors" {
+    let s = State {}
+    deliver(mut s, with_history(full_body(example(), 1)), 10)
+    assert history_request(mut s).is_some()
+    receive(mut s, history_reply("200", history_body()), 11)
+    let widths: [f32; 2] = [960.0, 1320.0]
+    for width in widths {
+        let scene = ui.Scene.open<Msg>(256, width, if width == 960.0 { 640.0 } else { 840.0 })
+        let shell = ui.FakeShell {}
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+        let details = ui.key("root").child("main").child("inspector").child("details-${s.selected}-0")
+        let chart = details.child("activity").child("history")
+        let assert .Some(area) = scene.rect_of(details)
+        let assert .Some(time) = scene.rect_of(chart.child("time"))
+        let assert .Some(axis) = scene.rect_of(chart.child("time").child("axis"))
+        assert time.y + time.h <= area.y + area.h && time.x + time.w <= width && time.h < 24.0
+        let assert .Some(note) = scene.rect_of(chart.child("note"))
+        assert note.y + note.h <= area.y + area.h && note.x + note.w <= width
+        for lane in ["Connected", "Interested", "Requests", "Down", "Up"] {
+            let assert .Some(plot) = scene.rect_of(chart.child("lanes").child("plot").child("series").child(lane))
+            assert axis.x == plot.x && axis.w == plot.w
+            assert plot.w >= 90.0 && plot.y + plot.h <= time.y && plot.x + plot.w < width
+        }
+    }
+}
+
+test "the history window accepts sixty real intervals and both hash lengths" {
+    let assert .History(.Some(h)) = history_reply("200", history_body())
+    h.id.push("0123456789abcdef01234567")
+    let p = h.samples[0].clone()
+    h.samples.clear()
+    for i in 0..60 {
+        p.age_ms = 59999 - i * 1000
+        p.elapsed_ms = if i == 0 { 1 } else { 1000 }
+        p.up_rate = p.uploaded * 1000 / p.elapsed_ms
+        p.down_rate = p.downloaded * 1000 / p.elapsed_ms
+        p.requests = std.u64.MAX
+        h.samples.push(p.clone())
+    }
+    let body = std.json.encode(h)
+    assert history_reply("200", body) is .History(.Some)
+    p.age_ms = 0
+    h.samples.push(move p)
+    assert history_reply("200", std.json.encode(h)) is .History(.None)
+    assert history_reply("200", body.replace(r#""age_ms":999,"#, r#""age_ms":999,"age_ms":0,"#)) is .History(.None)
+    assert history_reply("200", body.replace("999,", "18446744073709551615,")) is .History(.None)
+    let off = with_history(full_body(example(), 1)).replace(r#""activity_history":true"#, r#""activity_history":false"#)
+    let s = State {}
+    deliver(mut s, off, 1)
+    assert s.online && !advertised(s) && history_request(mut s).is_none()
+    assert decode(off.replace(r#""activity_history":false"#, r#""activity_history":null"#)).is_none()
+}
+
+test "history uses the request order across wall clock jumps and rejects capability changes on deltas" {
+    let s = State {}
+    deliver(mut s, with_history(full_body(example(), 1)), 10)
+    assert history_request(mut s).is_some()
+    receive(mut s, history_reply("200", history_body().replace("12346", "20")), 11)
+    assert s.activity.history.is_some() && s.online && writable(s)
+    let id = s.selected.clone()
+    deliver(mut s, idle_body(), 12)
+    assert !s.online && s.resync && !writable(s)
+    assert s.data.sequence == 7 && s.selected == id && s.activity.history.is_none()
+    deliver(mut s, full_body(example(), 1), 13)
+    assert s.online && !advertised(s)
+    deliver(mut s, with_history(idle_body()), 14)
+    assert !s.online && s.resync && s.data.sequence == 7 && history_request(mut s).is_none()
+}
+
+test "the same native scrubber follows clicks, drags and keys across all five lanes" {
+    let s = State {}
+    deliver(mut s, with_history(full_body(example(), 1)), 10)
+    assert history_request(mut s).is_some()
+    receive(mut s, history_reply("200", history_body()), 11)
+    let points = chart_points(s)
+    assert lane_text(points[1], 3) == "<1 B/s" && lane_text(points[1], 2) == "0 B/s"
+    assert lane_active(points[1], 3) && !lane_active(points[1], 2)
+    assert history_detail(s) == "3100 ms interval · 1 unchoked · 0 B queued"
+    let scene = ui.Scene.open<Msg>(256, 960.0, 640.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let details = ui.key("root").child("main").child("inspector").child("details-${s.selected}-0")
+    let target = details.child("activity").child("history").child("lanes").child("plot").child("scrub")
+    let assert .Some(box) = scene.rect_of(target)
+    let y = box.y + 5.0
+    scene.input_with(mut s, .Down { x: box.x + 0.5, y }, draw, on)
+    scene.input_with(mut s, .Up { x: box.x + 0.5, y }, draw, on)
+    assert s.activity.seconds_ago == 59 && history_detail(s).starts_with("30 ms interval")
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Key { key: .Right }, draw, on)
+    assert s.activity.seconds_ago == 58 && history_detail(s) == "No sample in this second."
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Key { key: .End }, draw, on)
+    assert s.activity.seconds_ago == 0
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let x = box.x + box.w * 0.51
+    scene.input_with(mut s, .Down { x, y }, draw, on)
+    assert s.activity.seconds_ago == 29
+    scene.input_with(mut s, .Move { x: box.x - 6.0, y: y + box.h }, draw, on)
+    assert s.activity.seconds_ago == 59
+    scene.input_with(mut s, .Up { x: box.x + box.w + 10.0, y }, draw, on)
+    assert s.activity.seconds_ago == 0
+    scene.input_with(mut s, .Key { key: .Home }, draw, on)
+    assert s.activity.seconds_ago == 59
+    deliver(mut s, with_history(idle_body()), 12)
+    assert history_request(mut s).is_some()
+    receive(mut s, history_reply("200", history_body()), 13)
+    assert s.activity.seconds_ago == 59 && history_detail(s).starts_with("30 ms interval")
+    update(mut s, .Open(.Peers))
+    assert s.activity.seconds_ago == 0 && s.activity.history.is_none()
+}
